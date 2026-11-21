@@ -16,7 +16,7 @@ from tauceti_tools.cli import main
 from tauceti_tools.credentials import app_setup
 from tauceti_tools.doctor import Finding
 from tauceti_tools.project import CANONICAL, ConfigError, load
-from tauceti_tools.templates import ASSETS, configuration_pr, materialize, write_project
+from tauceti_tools.templates import ASSETS, configuration_pr, materialize, run_script, write_project
 
 
 class SetupFixture(unittest.TestCase):
@@ -316,6 +316,22 @@ class SetupPRTests(SetupFixture):
                 self.assertTrue(directory.exists())
                 self.assertEqual(self.git("-C", str(directory), "log", "-1", "--format=%s").strip(),
                                  "Configure shared Tau Ceti project tooling")
+
+
+class RunScriptTests(unittest.TestCase):
+    def test_shell_scripts_start_the_bash_found_on_path(self):
+        # On Windows a bare "bash" is looked up in System32 before PATH, which starts the WSL
+        # launcher when WSL is installed, even when Git Bash is first on PATH.
+        for found, expected in (("/opt/first-on-path/bash", "/opt/first-on-path/bash"), (None, "bash")):
+            with self.subTest(found=found), patch("tauceti_tools.templates.bootstrap", return_value=None), \
+                    patch("tauceti_tools.templates.shutil.which", return_value=found) as which, \
+                    patch("tauceti_tools.templates.subprocess.call", return_value=0) as call:
+                self.assertEqual(run_script("lake-cache-get.sh", ["."]), 0)
+                command = call.call_args.args[0]
+                self.assertEqual(command[0], expected)
+                self.assertEqual(Path(command[1]).name, "lake-cache-get.sh")
+                self.assertEqual(command[2:], ["."])
+                which.assert_called_once_with("bash")
 
 
 if __name__ == "__main__":
