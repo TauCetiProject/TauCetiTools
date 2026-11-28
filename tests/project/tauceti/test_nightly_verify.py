@@ -75,10 +75,22 @@ class NightlyVerification(unittest.TestCase):
         self.assertEqual(caller['needs'], 'admit')
         self.assertEqual(caller['if'], "needs.admit.outputs.main == 'true'")
         self.assertFalse(caller['concurrency']['cancel-in-progress'])
-        # Admitted runs share one group; any other run gets a group of its own.
+        # Admitted runs of main share one group, and each toolchain tag has its own, so a tag run
+        # never displaces a queued nightly or another tag; any other run gets a group of its own.
+        # The caller without toolchain-tag runs predates the `tag` input.
         group = caller['concurrency']['group']
-        self.assertEqual(group, "${{ needs.admit.outputs.main == 'true' && 'nightly-verify' || "
-                                "format('nightly-verify-not-admitted-{0}', github.run_id) }}")
+        dispatch = SCHEDULE[True].get('workflow_dispatch') or {}
+        tagged = 'tag' in (dispatch.get('inputs') or {})
+        if tagged:
+            self.assertEqual(group, "${{ needs.admit.outputs.main == 'true' && (needs.admit.outputs.tag "
+                                    "&& format('nightly-verify-{0}', needs.admit.outputs.tag) || "
+                                    "'nightly-verify') || format('nightly-verify-not-admitted-{0}', "
+                                    "github.run_id) }}")
+            self.assertEqual(caller['with']['tag'], '${{ needs.admit.outputs.tag }}')
+            self.assertTagRunsAreAdmittedAndMainGetsItsSnapshotTag()
+        else:
+            self.assertEqual(group, "${{ needs.admit.outputs.main == 'true' && 'nightly-verify' || "
+                                    "format('nightly-verify-not-admitted-{0}', github.run_id) }}")
         admit = SCHEDULE['jobs']['admit']
         self.assertEqual(admit['outputs']['main'], '${{ steps.ref.outputs.main }}')
         script = next(s for s in admit['steps'] if s.get('id') == 'ref')['run']
@@ -90,6 +102,37 @@ class NightlyVerification(unittest.TestCase):
                                capture_output=True, text=True,
                                env={**os.environ, 'GITHUB_REF': ref, 'GITHUB_OUTPUT': str(output)})
                 self.assertEqual(output.read_text(), f'main={admitted}\n', ref)
+
+    def assertTagRunsAreAdmittedAndMainGetsItsSnapshotTag(self):
+        jobs = SCHEDULE['jobs']
+        # A tag push runs the tagged commit's copy of the caller, which TauCetiNightly does not
+        # admit; it only dispatches main's copy with the tag.
+        self.assertEqual(SCHEDULE[True]['push'], {'tags': ['v*']})
+        forward = jobs['forward-tag']
+        self.assertIn("github.event_name == 'push'", forward['if'])
+        self.assertEqual(forward['permissions'], {'actions': 'write'})
+        self.assertIn("github.event_name != 'push'", jobs['admit']['if'])
+        script = next(s for s in jobs['admit']['steps'] if s.get('id') == 'tag')['run']
+        for tag, admitted in (('', True), ('v4.36.0', True), ('v4.37.0-rc1', True),
+                              ('v4.35.0+patch1', True), ('main-2026-11-28', False),
+                              ('v4.36.0;id', False), ('refs/tags/v4.36.0', False), ('feature', False)):
+            with tempfile.TemporaryDirectory() as folder:
+                output = Path(folder) / 'output'
+                result = subprocess.run(['bash', '-euo', 'pipefail', '-c', script],
+                                        capture_output=True, text=True,
+                                        env={**os.environ, 'TAG': tag, 'GITHUB_OUTPUT': str(output)})
+                self.assertEqual(result.returncode == 0, admitted, tag)
+                if admitted:
+                    self.assertEqual(output.read_text(), f'tag={tag}\n', tag)
+        # Only a main run whose trusted publication succeeded is tagged, and only that job may
+        # write the repository.
+        snapshot = jobs['snapshot-tag']
+        self.assertEqual(snapshot['permissions'], {'actions': 'read', 'contents': 'write'})
+        for tag, published, expected in (('', 'true', True), ('', '', False), ('', 'false', False),
+                                         ('v4.36.0', 'true', False)):
+            needs = SimpleNamespace(admit=SimpleNamespace(outputs=SimpleNamespace(tag=tag)),
+                                    run=SimpleNamespace(outputs=SimpleNamespace(trusted_published=published)))
+            self.assertEqual(condition(snapshot['if'], needs=needs), expected, (tag, published))
 
     def test_jobs_have_separate_budgets_and_transfer_only_the_clean_manifest(self):
         # Full source builds run on Fleet's protected nightly slot, with a long budget.
@@ -107,7 +150,8 @@ class NightlyVerification(unittest.TestCase):
                 # The project at the commit under test; in TauCetiTools' copy also the shared tools,
                 # at that workflow's own revision.
                 tools = s['with'].get('repository') == '${{ job.workflow_repository }}'
-                self.assertEqual(s['with']['ref'], '${{ job.workflow_sha }}' if tools else '${{ github.sha }}')
+                self.assertEqual(s['with']['ref'], '${{ job.workflow_sha }}' if tools
+                                 else '${{ needs.verify.outputs.revision }}')
                 self.assertFalse(s['with']['persist-credentials'])
         steps = JOBS['verify']['steps']
         snapshot = step('verify', 'Record what the clean build produced')

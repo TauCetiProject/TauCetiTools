@@ -52,7 +52,7 @@ workflows:
   nightly-verify.yml:
     callers:
       TauCetiProject/TauCeti:
-        # The caller admits only main and holds the one-at-a-time concurrency group.
+        # The caller admits only main (its head, or a toolchain tag's commit) and holds the concurrency groups.
         - file: nightly-verify-schedule.yml
           job: run
           triggers: [schedule, workflow_dispatch]
