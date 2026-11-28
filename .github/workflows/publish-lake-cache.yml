@@ -3,8 +3,8 @@ name: publish-lake-cache
 # Secret-isolated Lake cache publisher shared by main CI, merge-group CI and the nightly clean
 # build. The shared channel (the LAKE_CACHE_* endpoints) takes main and merge-group outputs. With
 # `trusted`, the job writes the trusted channel (the LAKE_CACHE_TRUSTED_* endpoints) instead, which
-# only nightly-verify.yml's cache-free build of main may feed; consumers outside TauCeti's own CI
-# read that channel only. An unset trusted endpoint never falls back to the shared one. The caller may
+# only nightly-verify.yml's cache-free build of main or of a toolchain tag may feed; consumers
+# outside TauCeti's own CI read that channel only. An unset trusted endpoint never falls back to the shared one. The caller may
 # execute arbitrary Lean code while producing the staging artifact, so this workflow treats the
 # entire artifact and every reported value as hostile. Only the toolchain pin comes from the
 # immutable revision being published. All planning and confirmation helpers are workflow-pinned
@@ -57,11 +57,18 @@ on:
         type: boolean
       trusted:
         description: >-
-          Publish to the trusted channel instead of the shared one. Only a build of main that
-          restored no cached TauCeti outputs may set this (nightly-verify.yml).
+          Publish to the trusted channel instead of the shared one. Only a build that restored no
+          cached TauCeti outputs may set this (nightly-verify.yml).
         required: false
         default: false
         type: boolean
+      tag:
+        description: >-
+          With trusted, the toolchain tag whose commit `revision` is; empty when `revision` is the
+          head of main the run was created for.
+        required: false
+        default: ''
+        type: string
     outputs:
       published:
         description: Whether the revision map was uploaded and observed on the public endpoint
@@ -96,11 +103,16 @@ jobs:
       CACHE_REVISION_ENDPOINT_PUBLIC: ${{ inputs.trusted && vars.LAKE_CACHE_TRUSTED_REVISION_ENDPOINT_PUBLIC || !inputs.trusted && vars.LAKE_CACHE_REVISION_ENDPOINT_PUBLIC || '' }}
     steps:
       # Only a scheduled or manual run on main reaches the trusted channel, and never with a
-      # source candidate. Shell `=` is case-sensitive, unlike expression `==`.
+      # source candidate. It publishes either that run's own head of main, or the commit of a
+      # toolchain tag, read here from the repository itself rather than taken from the caller.
+      # Toolchain tags are admin-created and immutable (docs/toolchain-tags.md in TauCeti).
+      # Shell `=` is case-sensitive, unlike expression `==`.
       - name: Admit trusted-channel publication
         if: ${{ inputs.trusted }}
         env:
           EVENT: ${{ github.event_name }}
+          REVISION: ${{ inputs.revision }}
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           if [ "$SOURCE_CANDIDATE" = true ]; then
@@ -113,6 +125,22 @@ jobs:
             schedule|workflow_dispatch) ;;
             *) echo "::error::trusted publication is not admitted for $EVENT events"; exit 1 ;;
           esac
+          if [ -z "$TAG" ]; then
+            if [ "$REVISION" != "$GITHUB_SHA" ]; then
+              echo "::error::trusted publication of main covers only $GITHUB_SHA, not $REVISION"; exit 1
+            fi
+            exit 0
+          fi
+          if ! printf '%s\n' "$TAG" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?(\+[A-Za-z0-9.]+)?'; then
+            echo "::error::$TAG is not a toolchain tag"; exit 1
+          fi
+          listing="$(git ls-remote "https://github.com/$TAUCETI_REPO" "refs/tags/$TAG" "refs/tags/$TAG^{}")"
+          # An annotated tag names its commit through the peeled ref.
+          target="$(awk -v ref="refs/tags/$TAG^{}" '$2 == ref {print $1}' <<<"$listing")"
+          [ -n "$target" ] || target="$(awk -v ref="refs/tags/$TAG" '$2 == ref {print $1}' <<<"$listing")"
+          if [ -z "$target" ] || [ "$target" != "$REVISION" ]; then
+            echo "::error::$TAG names ${target:-nothing}, not $REVISION"; exit 1
+          fi
       - name: Check publisher isolation before receiving staged data
         env:
           WORKFLOW_SHA: ${{ github.workflow_sha }}

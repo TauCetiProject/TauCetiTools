@@ -42,10 +42,11 @@ name: Nightly verification (called)
 # crosses jobs. Both manifests and the comparator remain outside the sandbox mount set.
 
 # This is the reusable workflow TauCeti's nightly-verify-schedule.yml calls at @main. That caller
-# owns the triggers, admits only main and holds the concurrency group that keeps verifications one
-# at a time. Everything below may therefore say "main": `github.ref` and `github.sha` are the
-# caller's, and the ref is exactly refs/heads/main. `vars` and the cache are the caller
-# repository's too.
+# owns the triggers, admits only main and holds the concurrency groups. `github.ref` and
+# `github.sha` are the caller's, and the ref is exactly refs/heads/main. `vars` and the cache are
+# the caller repository's too. By default the commit under test is `github.sha`, the head of main
+# when the run was created. With `tag`, it is instead the commit a toolchain tag (`v4.36.0`) names,
+# so that every toolchain tag also gets a trusted map; the caller dispatches those runs on main.
 #
 # `verify` and `reference` run on the TauCetiNightly runner group, which admits jobs by the file
 # that defines them: this file and TauCeti's caller must be listed there (Fleet's CHECKS and the
@@ -54,6 +55,21 @@ name: Nightly verification (called)
 # Tools revision.
 on:
   workflow_call:
+    inputs:
+      tag:
+        description: >-
+          A toolchain tag (v4.36.0, v4.37.0-rc1, v4.35.0+patch1) whose commit to verify and
+          publish instead of main's head. Empty for the nightly run of main.
+        required: false
+        default: ''
+        type: string
+    outputs:
+      revision:
+        description: The commit the clean build verified
+        value: ${{ jobs.verify.outputs.revision }}
+      trusted_published:
+        description: Whether that commit's clean-build map reached the trusted channel
+        value: ${{ jobs.publish-trusted-cache.outputs.published }}
     secrets:
       ZULIP_API_KEY:
         required: true
@@ -109,6 +125,7 @@ jobs:
       capacity_detail: ${{ steps.capacity.outputs.detail }}
       trusted_staged: ${{ steps.trusted_stage.outputs.staged }}
       reported_toolchain: ${{ steps.trusted_stage.outputs.toolchain }}
+      revision: ${{ steps.revision.outputs.sha }}
     steps:
       # We expect the 262k default to be relevant at around 10m LOC, and this raised limit to be relevant at around 40m LOC.
       - name: Raise vm.max_map_count
@@ -123,15 +140,26 @@ jobs:
           [ "$now" -ge "$target" ] || echo "::warning::vm.max_map_count is $now, below $target"
       # The triggering commit rather than `main`, so the report can name the commit under test
       # even when this job dies before publishing its outputs. The caller admits only main, so
-      # `github.sha` is the head of main when the run was created.
+      # `github.sha` is the head of main when the run was created. A toolchain tag is checked out
+      # by its full ref, so a branch of the same name cannot stand in for it.
       - name: Check out the commit under test
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
           path: fresh
           # This job executes repository code; keep the token out of its git config.
           persist-credentials: false
           fetch-depth: 1
+
+      - name: Record the commit under test
+        id: revision
+        run: |
+          set -euo pipefail
+          sha="$(git -C fresh rev-parse HEAD)"
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+          echo "Verifying ${TAG:-main} at $sha"
+        env:
+          TAG: ${{ inputs.tag }}
 
       - name: Check out the shared tools
         uses: actions/checkout@v4
@@ -405,7 +433,7 @@ jobs:
       - name: Check out helpers for the verified commit
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.verify.outputs.revision }}
           path: fresh
           persist-credentials: false
 
@@ -427,7 +455,7 @@ jobs:
       - name: Check out the same commit for the reference build
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.verify.outputs.revision }}
           path: reference
           persist-credentials: false
           fetch-depth: 100
@@ -764,7 +792,9 @@ jobs:
   # The trusted channel's only publisher: the clean build's own map, on a fresh runner through the
   # same isolated publisher as merge-group and main CI, with the trusted endpoints and key. It needs
   # the clean build and its audits, not the advisory cache comparison, because nothing in this map
-  # was restored from a cache. Merge-group and main CI keep writing the shared channel only.
+  # was restored from a cache. Merge-group and main CI keep writing the shared channel only. The
+  # caller tags a main run's commit `main-YYYY-MM-DD` only once this reports `published`, so every
+  # such tag, and every toolchain tag built here, has an exact trusted map.
   publish-trusted-cache:
     needs: verify
     if: ${{ !cancelled() && github.repository == 'TauCetiProject/TauCeti'
@@ -775,7 +805,8 @@ jobs:
     uses: ./.github/workflows/publish-lake-cache.yml
     with:
       tools_repository: TauCetiProject/TauCetiTools
-      revision: ${{ github.sha }}
+      revision: ${{ needs.verify.outputs.revision }}
+      tag: ${{ inputs.tag }}
       artifact-name: trusted-lake-cache-staging-${{ github.run_attempt }}
       artifact-parts: 5
       reported-toolchain: ${{ needs.verify.outputs.reported_toolchain }}
@@ -823,8 +854,8 @@ jobs:
           RESULT: ${{ needs.verify.result }}
           REFERENCE_RESULT: ${{ needs.reference.result }}
           # The commit every job checked out. A job whose runner is lost publishes no outputs, so
-          # this must not come from `needs.verify.outputs`.
-          SHA: ${{ github.sha }}
+          # this must not come from `needs.verify.outputs`; a tag names its commit itself.
+          SHA: ${{ inputs.tag || github.sha }}
           BUILD: ${{ needs.verify.outputs.build }}
           AUDIT: ${{ needs.verify.outputs.audit }}
           COMPARE: ${{ needs.reference.outputs.compare }}
@@ -873,7 +904,8 @@ jobs:
                   return ""
 
           sha = os.environ["SHA"]
-          where = f"[`{sha[:8]}`](https://github.com/TauCetiProject/TauCeti/commit/{sha})"
+          label = sha if sha.startswith("v") else sha[:8]
+          where = f"[`{label}`](https://github.com/TauCetiProject/TauCeti/commit/{sha})"
           lines = [f"**Nightly verification did not come back clean** on {where}."]
 
           # Deliberately does not claim the cached per-push CI passed for this SHA: main's CI
