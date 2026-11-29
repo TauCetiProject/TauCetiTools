@@ -42,9 +42,12 @@ def main():
     logs.extend((args.runner_temp, [f"cache-get-{attempt}.log"], f"cache-get-{attempt}.log.gz")
                 for attempt in range(1, 4))
     # lake-cache-get.sh numbers its logs across an explicit base-revision lookup and the walk
-    # after it, so a run may leave up to six; the extra ones are collected only when present.
-    logs.extend((args.runner_temp, [f"cache-get-{attempt}.log"], f"cache-get-{attempt}.log.gz")
-                for attempt in range(4, 7) if (Path(args.runner_temp) / f"cache-get-{attempt}.log").exists())
+    # after it, and a Cloudflare challenge adds an attempt per backoff, so a run may leave more
+    # than three (twelve with the default backoff). The extra ones are collected while present.
+    attempt = 4
+    while attempt <= 64 and (Path(args.runner_temp) / f"cache-get-{attempt}.log").exists():
+        logs.append((args.runner_temp, [f"cache-get-{attempt}.log"], f"cache-get-{attempt}.log.gz"))
+        attempt += 1
     for root, parts, name in logs:
         try:
             copy_log(root, parts, out / name)

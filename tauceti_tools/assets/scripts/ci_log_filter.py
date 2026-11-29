@@ -14,6 +14,11 @@ BAD_IMPORT = re.compile(r"error: [A-Za-z0-9_/.\-']+\.lean: bad import '[A-Za-z0-
 TARGET = re.compile(r"- [A-Za-z_][A-Za-z0-9_'.]*(?::[A-Za-z0-9_'.]+)?$")
 RUNNING = re.compile(r"✖ \[\d+/\d+\] Running ([A-Za-z_][A-Za-z0-9_.']*)$")
 CANCELED = re.compile(r"⊘ \[\d+/\d+\] Canceled [A-Za-z_][A-Za-z0-9_.']*$")
+# A Cloudflare challenge answers an artifact GET with HTTP 403 and its "Just a moment..." HTML page,
+# which Lake logs as a five-line record per artifact. A challenged fetch logs tens of thousands of
+# them, so the cache summary counts them and keeps the first record as a sample.
+CHALLENGE_ERROR = re.compile(r"error: [^\r\n]+: failed to download artifact [0-9a-f]{16,64} \(status code: 403\)$")
+CHALLENGE_PAGE = "<title>Just a moment...</title>"
 HEADER = "Some required targets logged failures:"
 SAMPLED = "TAUCETI-DIAGNOSTICS-SAMPLED"
 SAMPLES = 5
@@ -26,6 +31,8 @@ def filter_log(source, out, mode):
     last_revision = None
     pending = None
     canceled = 0
+    challenges = 0
+    held = []  # raw lines of a 403 record that may yet prove to be a challenge
     while True:
         raw = source.readline(65536)
         if not raw:
@@ -35,6 +42,9 @@ def filter_log(source, out, mode):
             if pending:
                 out.write(pending[0])
                 pending = None
+            if held:
+                out.write("".join(held))
+                held = []
             out.write(raw)
             partial = not raw.endswith("\n")
             continuation = 0
@@ -45,7 +55,25 @@ def filter_log(source, out, mode):
             if not (BAD_IMPORT.fullmatch(line) and line.startswith("error: " + module.replace(".", "/") + ".lean:")) or imports < SAMPLES:
                 out.write(previous)
             pending = None
+        if mode == "cache" and held:
+            step = len(held)
+            if (step == 1 and line.startswith("  local path: ") or step == 2 and line.startswith("  remote URL: ")
+                    or step == 3 and line == "unexpected response:"):
+                held.append(raw)
+                continue
+            if step == 4 and CHALLENGE_PAGE in line:
+                challenges += 1
+                if challenges == 1:
+                    out.write("".join(held) + raw)
+                held = []
+                continue
+            out.write("".join(held))
+            held = []
         if mode == "cache":
+            if CHALLENGE_ERROR.fullmatch(line):
+                held = [raw]
+                continuation = 0
+                continue
             if ARTIFACT.fullmatch(line):
                 artifacts += 1
                 continuation = 2
@@ -92,11 +120,15 @@ def filter_log(source, out, mode):
         out.write(raw)
     if pending:
         out.write(pending[0])
+    if held:
+        out.write("".join(held))
     if mode == "cache":
         out.write(f"Lake cache: downloaded artifacts={artifacts}, revision lookups={revisions}")
         if last_revision:
             out.write(f", last revision lookup={last_revision}")
         out.write("\n")
+        if challenges:
+            out.write(f"Lake cache: Cloudflare challenge pages={challenges} (HTTP 403 \"Just a moment...\"), shown=1\n")
     else:
         if canceled > SAMPLES:
             out.write(f"Lake canceled targets: total={canceled}, shown={SAMPLES}\n")

@@ -87,15 +87,33 @@ MISS_RE='no outputs found|outputs not found for revision'
 # Three attempts are enough now that each retry fetches only artifacts still missing rather than
 # throwing away and redownloading the whole cache.
 ATTEMPTS=3
+# A Cloudflare challenge is different: Cloudflare's HTTP DDoS protection answers a runner's burst of
+# artifact GETs with HTTP 403 and its "Just a moment..." page for a minute or a few, and retrying at
+# once only meets the same challenge. So an attempt that was challenged does not count against
+# ATTEMPTS; it waits out each of these backoffs (seconds) in turn and then tries again for what is
+# still missing. With the default the challenge waits total 7 minutes, against a from-scratch
+# build of hours. LAKE_CACHE_CHALLENGE_BACKOFF overrides the list; empty means no challenge retries.
+CHALLENGE_BACKOFF="${LAKE_CACHE_CHALLENGE_BACKOFF-60 120 240}"
+for pause in $CHALLENGE_BACKOFF; do
+  case "$pause" in
+    *[!0-9]*) echo "::error::LAKE_CACHE_CHALLENGE_BACKOFF must be a list of whole seconds"; exit 1 ;;
+  esac
+done
+CHALLENGE_PAGE='<title>Just a moment...</title>'
 LOG_INDEX=0
 
-# lookup LABEL LAKE-ARG...: run `lake cache get` with up to $ATTEMPTS attempts and set $outcome
-# to clean, miss or failed. A miss stops at once; a transfer failure retries over the same cache.
+# lookup LABEL LAKE-ARG...: run `lake cache get` with up to $ATTEMPTS attempts that end in an
+# ordinary transfer failure, plus one more after each challenge backoff, and set $outcome to clean,
+# miss or failed. A miss stops at once; any other failure retries over the same cache.
 lookup() {
-  local label="$1" attempt rc started
+  local label="$1" attempt=0 failures=0 rc started challenged pause
+  local -a backoff
+  read -r -a backoff <<< "$CHALLENGE_BACKOFF"
+  local next_backoff=0
   shift
   outcome=failed
-  for attempt in $(seq 1 $ATTEMPTS); do
+  while :; do
+    attempt=$((attempt + 1))
     # Numbered across both lookups, as ci_failure_logs.py collects cache-get-<n>.log.
     LOG_INDEX=$((LOG_INDEX + 1))
     LOG="${RUNNER_TEMP:-/tmp}/cache-get-$LOG_INDEX.log"
@@ -113,14 +131,30 @@ lookup() {
     echo "Lake cache attempt $attempt ($label): exit=$rc, elapsed=$((SECONDS-started))s"
     if [ "$rc" = 0 ]; then outcome=clean; return 0; fi
     if grep -qE "$MISS_RE" "$LOG"; then outcome=miss; return 0; fi
+    challenged=0
+    # Lake words a refused artifact "status code: 403" and a refused revision lookup "error 403".
+    if grep -qE 'status code: 403|error 403' "$LOG"; then
+      challenged=$(grep -cF "$CHALLENGE_PAGE" "$LOG" || true)
+    fi
+    if [ "${challenged:-0}" -gt 0 ]; then
+      if [ "$next_backoff" -ge "${#backoff[@]}" ]; then
+        echo "::warning::Cloudflare challenged $challenged artifact download(s) on attempt $attempt (HTTP 403 \"Just a moment...\"); challenge retries exhausted"
+        return 0
+      fi
+      pause=${backoff[$next_backoff]}
+      next_backoff=$((next_backoff + 1))
+      echo "::warning::Cloudflare challenged $challenged artifact download(s) on attempt $attempt (HTTP 403 \"Just a moment...\"); retaining verified artifacts and waiting ${pause}s before retrying missing ones"
+      sleep "$pause"
+      continue
+    fi
+    failures=$((failures + 1))
     # `[ ... ] && sleep` would abort the script under `bash -e` on the last attempt, when the
     # test is false and the whole list returns nonzero. Use a plain `if`.
-    if [ "$attempt" != "$ATTEMPTS" ]; then
-      echo "::notice::lake cache get attempt $attempt of $ATTEMPTS did not complete cleanly; retaining verified artifacts and retrying missing ones"
-      # Give a transient connection failure a brief backoff. Lake has waited for curl to exit and
-      # has removed or left uninstalled any invalid temporary artifacts before returning.
-      sleep 2
-    fi
+    if [ "$failures" -ge "$ATTEMPTS" ]; then return 0; fi
+    echo "::notice::lake cache get attempt $attempt did not complete cleanly ($failures of $ATTEMPTS transfer failures); retaining verified artifacts and retrying missing ones"
+    # Give a transient connection failure a brief backoff. Lake has waited for curl to exit and
+    # has removed or left uninstalled any invalid temporary artifacts before returning.
+    sleep 2
   done
 }
 

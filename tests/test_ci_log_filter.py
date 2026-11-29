@@ -2,6 +2,7 @@ import importlib.util
 import io
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,6 +28,27 @@ class LogFilterTests(unittest.TestCase):
         self.assertIn("downloaded artifacts=24000", out)
         self.assertNotIn("local path", out)
         self.assertLess(len(out.splitlines()), 10)
+
+    def test_cloudflare_challenge_records_collapse_to_a_count_and_one_sample(self):
+        page = '<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title></head></html>'
+        record = ("error: TauCetiProject/TauCeti: failed to download artifact {0} (status code: 403)\n"
+                  "  local path: /cache/{0}.ltar\n  remote URL: https://cache.test/{0}.art\n"
+                  "unexpected response:\n" + page + "\n")
+        other = ("error: TauCetiProject/TauCeti: failed to download artifact ffffffffffffffff (status code: 403)\n"
+                 "  local path: /cache/f.ltar\n  remote URL: https://cache.test/f.art\n"
+                 "unexpected response:\nAccess denied\n")
+        text = "".join(record.format(f"{n:016x}") for n in range(3000)) + other + "error: failed to download some artifacts\n"
+        out = self.filtered(text, "cache")
+        self.assertEqual(out.count("Just a moment..."), 2)  # the sample and the summary
+        self.assertIn('Cloudflare challenge pages=3000 (HTTP 403 "Just a moment..."), shown=1', out)
+        self.assertIn(other, out)  # a 403 that is not a challenge page is kept whole
+        self.assertIn("error: failed to download some artifacts", out)
+        self.assertLess(len(out.splitlines()), 20)
+
+    def test_an_unfinished_challenge_record_is_kept(self):
+        partial = ("error: o/p: failed to download artifact 0123456789abcdef (status code: 403)\n"
+                   "  local path: /cache/a.ltar\n")
+        self.assertTrue(self.filtered(partial, "cache").startswith(partial))
 
     def test_build_cascade_is_sampled_without_hiding_primary_or_unknown_output(self):
         primary = "error: TauCeti/Analysis/Matrix/OrthogonalRows.lean:44:34: unsolved goals\n  x = y\n"
@@ -128,6 +150,73 @@ class LogFilterTests(unittest.TestCase):
                     self.assertIn('hash mismatch', result.stdout)
                     self.assertIn('retaining verified artifacts', result.stdout)
 
+    def run_challenged(self, challenged_calls, extra_env=None, fail_after=False):
+        """Run lake-cache-get.sh over a fake lake whose calls in `challenged_calls` meet a Cloudflare
+        challenge; return (result, calls, sleeps, github_env)."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / 'pr/.lake/cache').mkdir(parents=True)
+            (root / 'bin').mkdir()
+            lake = root / 'bin/lake'
+            lake.write_text("#!/usr/bin/env bash\n"
+                "n=$(cat \"$RUNNER_TEMP/calls\" 2>/dev/null || echo 0); n=$((n+1)); echo $n > \"$RUNNER_TEMP/calls\"\n"
+                "case \" $CHALLENGED \" in *\" $n \"*)\n"
+                "  if [ -n \"$FAKE_REVISION_CHALLENGE\" ]; then echo 'error: failed to GET URL, error 403; received:'\n"
+                "    echo '<!DOCTYPE html><html><head><title>Just a moment...</title></head></html>'; exit 1; fi\n"
+                "  for a in 1 2 3; do\n"
+                "    echo \"error: o/p: failed to download artifact 000000000000000$a (status code: 403)\"\n"
+                "    echo '  local path: /c'; echo '  remote URL: https://cache.test/a'; echo 'unexpected response:'\n"
+                "    echo '<!DOCTYPE html><html><head><title>Just a moment...</title></head></html>'\n"
+                "  done; echo 'error: o/p: failed to download some artifacts'; exit 1;; esac\n"
+                "[ -n \"$FAIL_AFTER\" ] && { echo 'error: hash mismatch'; exit 1; }\n"
+                "exit 0\n")
+            lake.chmod(0o755)
+            sleep = root / 'bin/sleep'
+            sleep.write_text('#!/bin/sh\necho "$1" >> "$RUNNER_TEMP/sleeps"\n'); sleep.chmod(0o755)
+            env = {**os.environ, 'PATH': str(root/'bin')+':'+os.environ['PATH'], 'RUNNER_TEMP': str(root),
+                   'GITHUB_ENV': str(root/'github_env'), 'CHALLENGED': ' '.join(map(str, challenged_calls)),
+                   'FAIL_AFTER': '1' if fail_after else ''}
+            env.pop('LAKE_CACHE_CHALLENGE_BACKOFF', None)
+            env.update(extra_env or {})
+            result = subprocess.run(['bash', str(SCRIPT.with_name('lake-cache-get.sh')), 'pr'], cwd=root,
+                                    env=env, capture_output=True, text=True)
+            read = lambda name: (root/name).read_text() if (root/name).exists() else ''
+            return result, int(read('calls') or 0), read('sleeps').split(), read('github_env')
+
+    def test_a_challenge_backs_off_before_retrying_and_does_not_spend_an_attempt(self):
+        result, calls, sleeps, github_env = self.run_challenged([1, 2])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((calls, sleeps), (3, ['60', '120']))
+        self.assertIn('::warning::Cloudflare challenged 3 artifact download(s) on attempt 1', result.stdout)
+        self.assertIn('waiting 60s before retrying missing ones', result.stdout)
+        self.assertIn('incremental build enabled', result.stdout)
+        self.assertNotIn('LAKE_ARTIFACT_CACHE=false', github_env)
+
+    def test_a_challenged_revision_lookup_also_backs_off(self):
+        result, calls, sleeps, _ = self.run_challenged([1, 2], {'FAKE_REVISION_CHALLENGE': '1'})
+        self.assertEqual((calls, sleeps), (3, ['60', '120']), result.stdout + result.stderr)
+
+    def test_challenge_retries_are_bounded_then_the_cache_is_discarded(self):
+        result, calls, sleeps, github_env = self.run_challenged(range(1, 20))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((calls, sleeps), (4, ['60', '120', '240']))
+        self.assertIn('challenge retries exhausted', result.stdout)
+        self.assertIn('LAKE_ARTIFACT_CACHE=false', github_env)
+
+    def test_ordinary_failures_after_a_challenge_keep_their_own_three_attempts(self):
+        result, calls, sleeps, github_env = self.run_challenged([1], fail_after=True)
+        self.assertEqual((calls, sleeps), (4, ['60', '2', '2']))
+        self.assertIn('LAKE_ARTIFACT_CACHE=false', github_env)
+
+    def test_the_challenge_backoff_is_configurable(self):
+        result, calls, sleeps, _ = self.run_challenged(range(1, 20), {'LAKE_CACHE_CHALLENGE_BACKOFF': '5'})
+        self.assertEqual((calls, sleeps), (2, ['5']))
+        result, calls, sleeps, _ = self.run_challenged(range(1, 20), {'LAKE_CACHE_CHALLENGE_BACKOFF': ''})
+        self.assertEqual((calls, sleeps), (1, []))
+        result, calls, _, _ = self.run_challenged([], {'LAKE_CACHE_CHALLENGE_BACKOFF': '1m'})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, 0)
+
     def test_raw_artifact_copy_rejects_symlinks_and_special_files(self):
         spec = importlib.util.spec_from_file_location('failure_logs', SCRIPT.with_name('ci_failure_logs.py'))
         failure_logs = importlib.util.module_from_spec(spec)
@@ -141,6 +230,18 @@ class LogFilterTests(unittest.TestCase):
                 with self.subTest(name=name), self.assertRaises((OSError, ValueError)):
                     failure_logs.copy_log(root, [name], root/'output.gz')
 
+
+    def test_every_numbered_cache_attempt_log_is_collected(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root/'temp').mkdir()
+            for attempt in range(1, 9):
+                (root/'temp'/f'cache-get-{attempt}.log').write_text(f'attempt {attempt}\n')
+            subprocess.run([sys.executable, str(SCRIPT.with_name('ci_failure_logs.py')), '--candidate', 'pr',
+                            '--runner-temp', str(root/'temp'), '--out', str(root/'out')],
+                           cwd=root, check=True, capture_output=True, text=True)
+            self.assertEqual(sorted(p.name for p in (root/'out').glob('cache-get-*.log.gz')),
+                             sorted(f'cache-get-{a}.log.gz' for a in range(1, 9)))
 
 if __name__ == "__main__":
     unittest.main()
