@@ -597,7 +597,7 @@ class InterruptedBuildTests(unittest.TestCase):
         api.pulls, api.cancelled_runs = [rerun], []  # the rerun failed for real
         self.recover(api, apply=True)
         report = json.loads(self.report.read_text())
-        self.assertEqual((report["heads"], report["memory"]["retried"]), ([], {}))
+        self.assertEqual((report["heads"], list(report["memory"]["retried"])), ([], ["1"]))
         self.assertEqual(dispatches(api), ["1"])
 
     def test_build_cancelled_at_the_job_timeout_is_retried_once_without_waiting_for_grace(self):
@@ -884,6 +884,15 @@ class ThreadExhaustionTests(unittest.TestCase):
         self.assertEqual(self.recover(again, apply=True), [])
         self.assertEqual(again.writes, [])
 
+    def test_a_cut_off_builds_retry_that_fails_on_infrastructure_is_not_retried_again(self):
+        # Recovery retried the head's cut-off build; that retry, a dispatch, then hit the hosted limit.
+        previous = dict(schema=recovery.STUCK_SCHEMA, repo="owner/project", heads=[],
+                        memory=dict(retried={"1": dict(head=HEAD, run=29, posted=None, seen=NOW)}, exhausted={}))
+        self.report.write_text(json.dumps(previous))
+        api = self.api(description=recovery.HOSTED_TIMEOUT_DESCRIPTION, event="workflow_dispatch")
+        self.assertEqual(self.recover(api, apply=True), [])
+        self.assertEqual(api.writes, [])
+
     def test_a_retry_that_runs_out_of_threads_too_is_reported_not_retried(self):
         for changes in (dict(run_attempt=2),):
             with self.subTest(changes=changes):
@@ -946,7 +955,10 @@ class StuckHeadTests(unittest.TestCase):
         previous = dict(memory=dict(retried={"1": entry}, exhausted={}))
         self.assertEqual(recovery.remember(previous, [], {}, [], NOW + 86400)["retried"], {"1": entry})
         self.assertEqual(recovery.remember(previous, [], {}, [], NOW + 15 * 86400)["retried"], {})
-        moved = pull(state="FAILURE", run_id=31)
+        # A retry is kept for as long as its head is current, whatever the verdict; a new head drops it.
+        later = pull(state="FAILURE", run_id=31)
+        self.assertEqual(recovery.remember(previous, [later], {}, [], NOW)["retried"], {"1": entry})
+        moved = pull(state="FAILURE", head="b" * 40, run_id=31)
         self.assertEqual(recovery.remember(previous, [moved], {}, [], NOW)["retried"], {})
 
     def test_report_keeps_the_start_of_a_continuing_stuck_period(self):

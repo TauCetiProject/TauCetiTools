@@ -274,10 +274,10 @@ def failed_on_infrastructure(repo, run):
 def retried(run, infrastructure=False):
     """Whether an interrupted run is itself the head's retry, so the head is owed none.
 
-    A rerun always is. For a cut-off build a dispatch is too: the retry memory forgets a cut-off
-    head's retry once that retry starts, so only the run can say what it was. For a build that
-    failed on infrastructure the memory keeps recovery's retry for as long as the head is current
-    (its `threads` entry, see `remember`), so a dispatch it did not record is not the head's retry:
+    A rerun always is. For a cut-off build a dispatch is too, as it always was: the retry memory
+    matches a cut-off head's retry by verdict, which changes once that retry starts. For a build that
+    failed on infrastructure the memory keeps recovery's retry, of any kind, for as long as the head
+    is current (see `remember`), so a dispatch it did not record is not the head's retry:
     recovery's replacement for a build cancelled before it got a runner, a label rebuild or a manual
     run.
     """
@@ -301,9 +301,12 @@ def interrupted_heads(api, repo, observed, now, memory, api_reserve=0, api_budge
             continue
         key, current = str(pull["number"]), verdict(pull)
         known = [memory.get(kind, {}).get(key) or {} for kind in ("retried", "exhausted")]
-        if any({k: entry.get(k) for k in current} == current for entry in known) or infrastructure_build(pull) and any(
-                entry.get("threads") and entry.get("head") == current["head"] for entry in known):
-            # A thread-exhaustion retry is spent for the head, whatever build fails on it next.
+        if any({k: entry.get(k) for k in current} == current for entry in known) or infrastructure_build(pull) and (
+                any(entry.get("threads") and entry.get("head") == current["head"] for entry in known)
+                or known[0].get("head") == current["head"]):
+            # A thread-exhaustion retry is spent for the head, whatever build fails on it next. So is
+            # any retry recovery made on the head, for a failure on infrastructure: the failing build
+            # may be that retry, a dispatch like any other.
             exhausted[pull["number"]] = run_id
         else:
             candidates.setdefault(run_id, []).append(pull)
@@ -441,8 +444,10 @@ def remember(previous, observed, exhausted, dispatched, now):
                 continue
             if key in current:
                 # A thread-exhaustion retry is remembered for as long as its head is current.
+                # Any retry recovery made is remembered for as long as its head is current too, so
+                # that a failure on infrastructure can tell the head's retry from other dispatches.
                 if (current[key] and {k: entry.get(k) for k in current[key]} == current[key]
-                        or entry.get("threads") and entry.get("head") == heads[key]):
+                        or (entry.get("threads") or kind == "retried") and entry.get("head") == heads[key]):
                     kept[key] = dict(entry, seen=now)
             elif now - entry["seen"] <= MEMORY_DAYS * 86400:
                 kept[key] = entry
