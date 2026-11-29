@@ -865,8 +865,27 @@ class ThreadExhaustionTests(unittest.TestCase):
                                                                  [threads], NOW, memory)
                 self.assertEqual((retry, exhausted), ([], {1: 30}))
 
+    def test_a_dispatch_recovery_did_not_record_is_owed_its_retry(self):
+        # Recovery's replacement for a build cancelled before it got a runner is a dispatch, but not
+        # the head's retry; neither is a label rebuild or a manual run.
+        api = self.api(event="workflow_dispatch")
+        self.assertEqual([s["retry_of_interrupted"] for s in self.recover(api, apply=True)], [30])
+        self.assertEqual(dispatches(api), ["1"])
+        self.assertEqual(self.recover(api, apply=True), [])  # the retry is spent
+        self.assertEqual(dispatches(api), ["1"])
+        self.assertEqual([h["reason"] for h in json.loads(self.report.read_text())["heads"]], ["retry-interrupted"])
+        # The retry is a dispatch too; when it fails on infrastructure, the memory says it was the retry.
+        again = self.api(event="workflow_dispatch", id=31)
+        again.pulls[0]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0].update(
+            targetUrl="https://github.com/owner/project/actions/runs/31", createdAt="2026-10-28T17:40:00Z")
+        original = again.request
+        again.request = lambda method, path, data=None: original(
+            method, path.replace("/runs/31", "/runs/30") if path.endswith("/runs/31") else path, data)
+        self.assertEqual(self.recover(again, apply=True), [])
+        self.assertEqual(again.writes, [])
+
     def test_a_retry_that_runs_out_of_threads_too_is_reported_not_retried(self):
-        for changes in (dict(event="workflow_dispatch"), dict(run_attempt=2)):
+        for changes in (dict(run_attempt=2),):
             with self.subTest(changes=changes):
                 api = self.api(**changes)
                 self.assertEqual(self.recover(api, apply=True), [])

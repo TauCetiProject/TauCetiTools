@@ -271,9 +271,17 @@ def failed_on_infrastructure(repo, run):
     return ordinary(run, repo) and run.get("status") == "completed" and run.get("conclusion") == "failure"
 
 
-def retried(run):
-    """An interrupted run is itself the head's retry when a dispatch or a rerun produced it."""
-    return run.get("event") != "pull_request_target" or (run.get("run_attempt") or 1) > 1
+def retried(run, infrastructure=False):
+    """Whether an interrupted run is itself the head's retry, so the head is owed none.
+
+    A rerun always is. For a cut-off build a dispatch is too: the retry memory forgets a cut-off
+    head's retry once that retry starts, so only the run can say what it was. For a build that
+    failed on infrastructure the memory keeps recovery's retry for as long as the head is current
+    (its `threads` entry, see `remember`), so a dispatch it did not record is not the head's retry:
+    recovery's replacement for a build cancelled before it got a runner, a label rebuild or a manual
+    run.
+    """
+    return (run.get("run_attempt") or 1) > 1 or not infrastructure and run.get("event") != "pull_request_target"
 
 
 def interrupted_heads(api, repo, observed, now, memory, api_reserve=0, api_budget=0):
@@ -316,7 +324,7 @@ def interrupted_heads(api, repo, observed, now, memory, api_reserve=0, api_budge
             complete = False
             return
         for pull in candidates[run["id"]]:
-            if retried(run):
+            if retried(run, infrastructure):
                 exhausted[pull["number"]] = run["id"]
             else:
                 retry.append(dict(pull, interrupted=run))
