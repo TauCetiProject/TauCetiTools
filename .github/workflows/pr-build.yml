@@ -159,7 +159,7 @@ jobs:
           !contains(github.event.pull_request.labels.*.name, 'full-lint') &&
           !contains(github.event.pull_request.labels.*.name, 'lint-repair') &&
           !startsWith(github.event.pull_request.head.ref, 'lint-repair/')))
-    runs-on: ${{ ((github.event_name == 'repository_dispatch' && (github.event.action == 'tauceti-bors-staging' || github.event.action == 'tauceti-bors-attested')) || (github.event_name == 'pull_request_target' || (github.event_name == 'workflow_dispatch' && inputs.label_head != '') || (github.event_name == 'repository_dispatch' && (github.event.action == 'tauceti-bors-pr-approved' || github.event.action == 'tauceti-main-integration')))) && fromJSON(inputs.control_runner) || ((vars.FLEET_CI_ENABLED == 'true' && vars.PICKER_GITHUB_FALLBACK != 'true') && fromJSON(inputs.fleet_pr_runner) || 'ubuntu-24.04') }}
+    runs-on: ${{ ((github.event_name == 'repository_dispatch' && (github.event.action == 'tauceti-bors-staging' || github.event.action == 'tauceti-bors-attested')) || (github.event_name == 'pull_request_target' || (github.event_name == 'workflow_dispatch' && (inputs.label_head != '' || inputs.pr != '')) || (github.event_name == 'repository_dispatch' && (github.event.action == 'tauceti-bors-pr-approved' || github.event.action == 'tauceti-main-integration')))) && fromJSON(inputs.control_runner) || ((vars.FLEET_CI_ENABLED == 'true' && vars.PICKER_GITHUB_FALLBACK != 'true') && fromJSON(inputs.fleet_pr_runner) || 'ubuntu-24.04') }}
     timeout-minutes: 5
     continue-on-error: true
     permissions:
@@ -233,6 +233,9 @@ jobs:
           private-key: ${{ secrets.FLEET_INVENTORY_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           permission-organization-self-hosted-runners: read
+      # A workflow_dispatch naming a PR (CI recovery's retries and no-CI replacements, the label
+      # dispatcher, a manual dispatch) is a `pr` job like a pull_request_target build, so it takes
+      # the Fleet PR order rather than falling through to GitHub-hosted capacity as `other`.
       - name: Select destination in configured preference order
         id: pick
         env:
@@ -242,7 +245,7 @@ jobs:
           NAMESPACE_ENABLED: ${{ vars.NAMESPACE_ENABLED }}
           NAMESPACE_BUILD_CAP: ${{ vars.NAMESPACE_BUILD_CAP }}
           API_RESERVE: ${{ vars.PICKER_REPOSITORY_API_RESERVE || '250' }}
-          FLEET_JOB_KIND: ${{ (github.event_name == 'repository_dispatch' && (github.event.action == 'tauceti-bors-staging' || github.event.action == 'tauceti-bors-attested')) && 'staging' || (github.event_name == 'repository_dispatch' && github.event.action == 'tauceti-main-integration') && 'main-integration' || (github.event_name == 'pull_request_target' || (github.event_name == 'workflow_dispatch' && inputs.label_head != '') || (github.event_name == 'repository_dispatch' && github.event.action == 'tauceti-bors-pr-approved')) && 'pr' || 'other' }}
+          FLEET_JOB_KIND: ${{ (github.event_name == 'repository_dispatch' && (github.event.action == 'tauceti-bors-staging' || github.event.action == 'tauceti-bors-attested')) && 'staging' || (github.event_name == 'repository_dispatch' && github.event.action == 'tauceti-main-integration') && 'main-integration' || (github.event_name == 'pull_request_target' || (github.event_name == 'workflow_dispatch' && (inputs.label_head != '' || inputs.pr != '')) || (github.event_name == 'repository_dispatch' && github.event.action == 'tauceti-bors-pr-approved')) && 'pr' || 'other' }}
           PR_HEAD: ${{ github.event.pull_request.head.sha || github.event.client_payload.head_sha || inputs.label_head || '' }}
           FLEET_CI_ENABLED: ${{ vars.FLEET_CI_ENABLED }}
           FLEET_RUNNER_GROUP_ID: ${{ vars.FLEET_RUNNER_GROUP_ID }}
