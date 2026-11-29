@@ -495,22 +495,50 @@ class UntrustedValueTests(unittest.TestCase):
                 with self.subTest(file=path.name, step=name):
                     self.assertNotIn("${{", run)
 
-    def test_sandboxed_steps_stop_workflow_commands_until_the_sandbox_exits(self):
+    def test_candidate_output_runs_without_workflow_commands(self):
         steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["sandboxed-build"]["steps"]
-        # Every sandbox that mounts the candidate tree, plus the host steps that read what it wrote.
-        guarded = [s for s in steps if "env -i /usr/bin/bwrap" in s.get("run", "")
-                   and '--ro-bind "$PWD/pr" "$PWD/pr"' in s["run"]]
-        guarded += [s for s in steps if s.get("id") in {"cache_stage", "ci_telemetry"}]
-        self.assertGreaterEqual(len(guarded), 9)
-        for step in guarded:
+        wrapper = "bash gate/scripts/without-workflow-commands.sh "
+        # Every sandbox that mounts the candidate tree.
+        sandboxes = [s for s in steps if "env -i /usr/bin/bwrap" in s.get("run", "")
+                     and '--ro-bind "$PWD/pr" "$PWD/pr"' in s["run"]]
+        self.assertEqual(len({s["run"] for s in sandboxes}), 3)
+        for step in sandboxes:
             with self.subTest(step=step.get("id")):
                 run = step["run"]
-                start = run.index('echo "::stop-commands::$stop_token"')
-                resume = run.index('echo "::$stop_token::"', start)
-                sandbox = run.find("env -i /usr/bin/bwrap")
-                if sandbox != -1:
-                    self.assertLess(start, sandbox)
-                    self.assertLess(sandbox, resume)
+                self.assertRegex(run, re.escape(wrapper) + r'(?:"\$\{time_limit\[@\]\}" .*)?env -i /usr/bin/bwrap')
+        # Host steps that print candidate text or read what the sandbox wrote.
+        for name, command in (
+            ("Scope guard", "printf '%s\\n' \"$files\""),
+            ("Import-boundary guard", "grep -rIn"),
+            ("Reject option overrides", "python3 gate/scripts/check_source_options.py"),
+            ("Preflight exact-candidate import headers", "python3 gate/scripts/check-imports.py"),
+            ("Dot-notation namespace lint", "python3 gate/scripts/lint-dot-notation.py"),
+            ("Attest exact-head Lake configuration", "bash gate/scripts/attest-pr-config.sh"),
+            ("Attest integrated Lake configuration", "bash gate/scripts/attest-pr-config.sh"),
+            ("Decide the environment-lint scope", "bash gate/scripts/lint-scope.sh"),
+            ("Prepare merge-group cache artifact metadata", "python3 gate/scripts/lake_cache_publish.py stage"),
+            ("Prepare merge-group cache artifact metadata", "python3 gate/scripts/lake_cache_publish.py split"),
+            ("Summarise CI telemetry", "python3 gate/scripts/ci_telemetry.py"),
+            ("Prepare raw failure logs", "python3 gate/scripts/ci_failure_logs.py"),
+        ):
+            with self.subTest(step=name, command=command):
+                (run,) = [s["run"] for s in steps if s.get("name", "").startswith(name)]
+                self.assertIn(wrapper + command, run)
+        self.assertNotIn("stop-commands", WORKFLOW.read_text())
+
+    def test_wrapper_stops_commands_for_both_streams_and_keeps_the_status(self):
+        script = ROOT / "tauceti_tools/assets/scripts/without-workflow-commands.sh"
+        result = subprocess.run(
+            ["bash", str(script), "bash", "-c", 'echo "::set-output name=x::y"; echo "##[add-mask]z" >&2; exit 3'],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 3)
+        self.assertEqual(result.stderr, "")
+        lines = result.stdout.splitlines()
+        token = lines[0].removeprefix("::stop-commands::")
+        self.assertRegex(token, r"^[0-9a-f]{32}$")
+        self.assertEqual(lines[1:], ["::set-output name=x::y", "##[add-mask]z", f"::{token}::"])
+        self.assertNotIn(token, os.environ.values())
 
     def test_thread_exhaustion_verdict_is_a_host_file_not_a_step_output(self):
         text = WORKFLOW.read_text()
@@ -521,12 +549,11 @@ class UntrustedValueTests(unittest.TestCase):
         (build,) = {s["run"] for s in yaml.safe_load(text)["jobs"]["sandboxed-build"]["steps"]
                     if "SANDBOX_PHASE" in s.get("env", {})}
         self.assertIn('echo thread-exhaustion > "$threads_marker"', build)
-        self.assertLess(build.index('echo "::$stop_token::"'), build.index('echo thread-exhaustion > "$threads_marker"'))
 
     def test_resolved_identifiers_are_checked_before_they_become_outputs(self):
         for field, value, output in (
             ("github.event.pull_request.head.repo.full_name", "fork/x;id", "repo"),
-            ("github.event.pull_request.base.ref", "main$(id)", "base_ref"),
+            ("github.event.pull_request.base.ref", "main..x", "base_ref"),
             ("github.event.pull_request.user.login", "a'b", "author"),
             ("github.event.pull_request.number", "1 2", "num"),
         ):
@@ -537,6 +564,11 @@ class UntrustedValueTests(unittest.TestCase):
                 self.assertEqual(calls, [])
                 self.assertEqual(outputs[output], "")
                 self.assertEqual(outputs["status_sha"], "a" * 40)
+        # Git accepts shell syntax in branch names; it stays inert text.
+        result, _, outputs = WorkflowIdentityTests.resolve(
+            self, "pull_request_target", overrides={"github.event.pull_request.base.ref": "main$(id)`id`;x"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(outputs["base_ref"], "main$(id)`id`;x")
 
 
 class PreflightScopeTests(unittest.TestCase):

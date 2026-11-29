@@ -590,8 +590,10 @@ jobs:
           invalid=""
           [[ "$NUM" =~ ^([1-9][0-9]*|merge-group|bors-batch)$ ]] || { NUM=""; invalid+=" PR number"; }
           [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { REPO=""; invalid+=" head repository"; }
-          [[ "$BASE_REF" =~ ^[A-Za-z0-9_][A-Za-z0-9_./+-]*$ && "$BASE_REF" != *..* ]] || { BASE_REF=""; invalid+=" base ref"; }
-          [[ -z "$AUTHOR" || "$AUTHOR" =~ ^[A-Za-z0-9-]+(\[bot\])?$ ]] || { AUTHOR=""; invalid+=" author"; }
+          # A base is a commit SHA or a branch name Git accepts; neither starts with `-`.
+          [[ "$BASE_REF" != -* ]] && git check-ref-format --branch "$BASE_REF" >/dev/null 2>&1 \
+            || { BASE_REF=""; invalid+=" base ref"; }
+          [[ -z "$AUTHOR" || "$AUTHOR" =~ ^[A-Za-z0-9_-]+(\[bot\])?$ ]] || { AUTHOR=""; invalid+=" author"; }
           {
             echo "num=$NUM"
             echo "source=${SOURCE:-github}"
@@ -713,8 +715,8 @@ jobs:
             echo "INFRA=1" >> "$GITHUB_ENV"
             echo "::warning::cannot determine the complete immutable scope — routing to human"
           fi
-          # JSON-quoted paths: a hostile file name cannot start a workflow command of its own.
-          echo "changed files:"; [ -z "$files" ] || printf '%s\n' "$files" | jq -R .
+          # File names are candidate text: none of them can be read as a workflow command.
+          echo "changed files:"; bash gate/scripts/without-workflow-commands.sh printf '%s\n' "$files"
           printf '%s\n' "$files" > "$RUNNER_TEMP/scope-files"
           # The root $LEAN_ROOT.lean is allowed alongside $LEAN_ROOT/: it is the (intentionally
           # empty) library root, normally untouched, but a PR may edit it. Everything else
@@ -1020,7 +1022,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          if bash gate/scripts/attest-pr-config.sh \
+          if bash gate/scripts/without-workflow-commands.sh bash gate/scripts/attest-pr-config.sh \
                mergebase pr "$ATTEST_HEAD" "$EVENT_NAME" \
                "${MERGEBASE_EXACT:-0}" "${BUMP:-0}"; then
             echo "CONFIG_ATTESTED=1" >> "$GITHUB_ENV"
@@ -1243,7 +1245,7 @@ jobs:
           for pin in lake-manifest.json lean-toolchain; do
             cmp -s "base/$pin" "pr/$pin" || delta=1
           done
-          if ! bash gate/scripts/attest-pr-config.sh base pr "$TESTED_SHA" \
+          if ! bash gate/scripts/without-workflow-commands.sh bash gate/scripts/attest-pr-config.sh base pr "$TESTED_SHA" \
                "$EVENT_NAME" 1 "$delta"; then
             echo "CONFIG_BAD=1" >> "$GITHUB_ENV"
             echo "INFRA=1" >> "$GITHUB_ENV"
@@ -1293,7 +1295,7 @@ jobs:
       - name: Import-boundary guard (${{ inputs.lean_root }}/ and ${{ inputs.lean_root }}.lean ⊬ roadmap/review)
         if: ${{ env.INFRA != '1' }}
         run: |
-          if grep -rIn -E "^[[:space:]]*import[[:space:]]+($ROADMAP_DIR|TauCetiReview)\\b" "pr/$LEAN_ROOT/" "pr/$LEAN_ROOT.lean"; then
+          if bash gate/scripts/without-workflow-commands.sh grep -rIn -E "^[[:space:]]*import[[:space:]]+($ROADMAP_DIR|TauCetiReview)\\b" "pr/$LEAN_ROOT/" "pr/$LEAN_ROOT.lean"; then
             echo "::error::$LEAN_ROOT/ must not import $ROADMAP_DIR or TauCetiReview"
             echo "SOURCE_REJECTED=1" >> "$GITHUB_ENV"
             exit 1
@@ -1303,7 +1305,7 @@ jobs:
         if: ${{ env.INFRA != '1' }}
         run: |
           # Exit 1 is a rejected source; any other failure means the check did not complete.
-          rc=0; python3 gate/scripts/check_source_options.py "pr/$LEAN_ROOT/" "pr/$LEAN_ROOT.lean" || rc=$?
+          rc=0; bash gate/scripts/without-workflow-commands.sh python3 gate/scripts/check_source_options.py "pr/$LEAN_ROOT/" "pr/$LEAN_ROOT.lean" || rc=$?
           if [ "$rc" = 1 ]; then echo "SOURCE_REJECTED=1" >> "$GITHUB_ENV"; fi
           exit "$rc"
 
@@ -1337,10 +1339,7 @@ jobs:
             probe_mounts+=(--ro-bind "$SHIM_SCOPE_FILES" "$SHIM_SCOPE_FILES")
           fi
           # Sandbox output is candidate output: no workflow commands until the sandbox exits.
-          stop_token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
-          [[ "$stop_token" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::could not draw a stop-commands token"; exit 1; }
-          echo "::stop-commands::$stop_token"
-          env -i /usr/bin/bwrap --tmpfs / \
+          bash gate/scripts/without-workflow-commands.sh env -i /usr/bin/bwrap --tmpfs / \
             --ro-bind /usr /usr --ro-bind /etc /etc \
             --symlink usr/bin /bin --symlink usr/sbin /sbin \
             --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
@@ -1356,7 +1355,6 @@ jobs:
             -- python3 "$PWD/gate/scripts/check-expired-mathlib-shims.py" \
             --repo-root "$PWD/pr" --manifest "$PWD/pr/$LEAN_ROOT/mathlib-shims.json" "${args[@]}"
           rc=$?
-          echo "::$stop_token::"
           echo "SHIM_COVERAGE_RC=$rc" >> "$GITHUB_ENV"
           exit "$rc"
 
@@ -1382,7 +1380,7 @@ jobs:
         id: import_headers
         if: ${{ env.INFRA != '1' }}
         run: |
-          rc=0; python3 gate/scripts/check-imports.py --root pr \
+          rc=0; bash gate/scripts/without-workflow-commands.sh python3 gate/scripts/check-imports.py --root pr \
             --lean "$(cd pr && elan which lean)" || rc=$?
           if [ "$rc" = 1 ]; then echo "SOURCE_REJECTED=1" >> "$GITHUB_ENV"; fi
           exit "$rc"
@@ -1533,7 +1531,7 @@ jobs:
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/lint-scope"
-          bash gate/scripts/lint-scope.sh "$out"
+          bash gate/scripts/without-workflow-commands.sh bash gate/scripts/lint-scope.sh "$out"
           echo "LINT_SCOPE_DIR=$out" >> "$GITHUB_ENV"
 
       # Ordinary PRs run a fast preflight on declarations in changed modules only.
@@ -1579,7 +1577,7 @@ jobs:
         continue-on-error: ${{ env.IS_BATCH == 'true' }}
         run: |
           rc=0
-          python3 gate/scripts/lint-dot-notation.py \
+          bash gate/scripts/without-workflow-commands.sh python3 gate/scripts/lint-dot-notation.py \
             --context-cache ".ci-dot-notation-context/context.json" \
             --baseline gate/scripts/lint-dot-notation-baseline.txt \
             --mathlib-root pr/.lake/packages/mathlib/Mathlib \
@@ -1825,14 +1823,10 @@ jobs:
           fi
           attested_build=""
           if [ "${ATTESTED:-}" = true ]; then attested_build=1; fi
-          # Everything the sandbox prints is candidate output. Stop the runner from reading any of it
-          # as a workflow command (a step output, a mask, an annotation) until the sandbox has
-          # exited. The token is never in the sandbox's environment, arguments or mounts.
-          stop_token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
-          [[ "$stop_token" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::could not draw a stop-commands token"; exit 1; }
-          echo "::stop-commands::$stop_token"
+          # Everything the sandbox prints is candidate output, so the runner reads none of it as a
+          # workflow command (a step output, a mask, an annotation) until the sandbox has exited.
           phase_started=$SECONDS
-          "${time_limit[@]}" "${progress_observer[@]}" "${resource_observer[@]}" env -i /usr/bin/bwrap --tmpfs / \
+          bash gate/scripts/without-workflow-commands.sh "${time_limit[@]}" "${progress_observer[@]}" "${resource_observer[@]}" env -i /usr/bin/bwrap --tmpfs / \
             --ro-bind /usr /usr --ro-bind /etc /etc \
             --symlink usr/bin /bin --symlink usr/sbin /sbin \
             --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
@@ -1873,7 +1867,6 @@ jobs:
             --unshare-cgroup --disable-userns --die-with-parent --new-session \
             -- bash -euxo pipefail -c 'exec bash ../gate/scripts/sandbox-build.sh "$1"' sandbox-build "$SANDBOX_PHASE" \
             || phase_status=$?
-          echo "::$stop_token::"
           # The build phase exits 75 only when thread_exhaustion.py found that the host ran out of
           # threads and nothing else failed; the report step then posts an infrastructure failure.
           if [ "${phase_status:-0}" = 75 ] && [ "$SANDBOX_PHASE" = build ]; then
@@ -2008,18 +2001,12 @@ jobs:
         run: |
           set -euo pipefail
           # The staged tree was written inside the sandbox, so what these print about it is candidate
-          # output: no workflow commands (this step's outputs gate publication) until they finish.
-          stop_token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
-          [[ "$stop_token" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::could not draw a stop-commands token"; exit 1; }
-          echo "::stop-commands::$stop_token"
-          trap 'echo "::$stop_token::"' EXIT
-          python3 gate/scripts/lake_cache_publish.py stage pr/.lake/publication-stage "$RUNNER_TEMP/lake-cache-staging"
+          # output: no workflow commands from it (this step's outputs drive publication).
+          bash gate/scripts/without-workflow-commands.sh python3 gate/scripts/lake_cache_publish.py stage pr/.lake/publication-stage "$RUNNER_TEMP/lake-cache-staging"
           test -s "$RUNNER_TEMP/lake-cache-staging/outputs.jsonl"
           # Five artifacts, which the publisher downloads at once (see lake_cache_publish.py split).
-          python3 gate/scripts/lake_cache_publish.py split "$RUNNER_TEMP/lake-cache-staging" \
+          bash gate/scripts/without-workflow-commands.sh python3 gate/scripts/lake_cache_publish.py split "$RUNNER_TEMP/lake-cache-staging" \
             "$RUNNER_TEMP/lake-cache-staging-parts" --parts 5
-          trap - EXIT
-          echo "::$stop_token::"
           TOOLCHAIN="$(cat pr/lean-toolchain)"
           case "$TOOLCHAIN" in
             leanprover/lean4:[A-Za-z0-9]*) ;;
@@ -2114,10 +2101,7 @@ jobs:
             probe_mounts+=(--ro-bind "$SHIM_SCOPE_FILES" "$SHIM_SCOPE_FILES")
           fi
           # Sandbox output is candidate output: no workflow commands until the sandbox exits.
-          stop_token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
-          [[ "$stop_token" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::could not draw a stop-commands token"; exit 1; }
-          echo "::stop-commands::$stop_token"
-          env -i /usr/bin/bwrap --tmpfs / \
+          bash gate/scripts/without-workflow-commands.sh env -i /usr/bin/bwrap --tmpfs / \
             --ro-bind /usr /usr --ro-bind /etc /etc \
             --symlink usr/bin /bin --symlink usr/sbin /sbin \
             --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
@@ -2133,7 +2117,6 @@ jobs:
             -- python3 "$PWD/gate/scripts/check-expired-mathlib-shims.py" \
             --repo-root "$PWD/pr" --manifest "$PWD/pr/$LEAN_ROOT/mathlib-shims.json" "${args[@]}"
           rc=$?
-          echo "::$stop_token::"
           echo "SHIM_EXPIRY_RC=$rc" >> "$GITHUB_ENV"
           exit "$rc"
 
@@ -2190,7 +2173,7 @@ jobs:
           # shell. The identifiers that reach ci_status.py are checked against their shapes first.
           [[ "$STATUS_SHA" =~ ^[0-9a-f]{40}$ ]] || STATUS_SHA=""
           [[ "$STATUS_PR" =~ ^([1-9][0-9]*|merge-group|bors-batch)$ ]] || STATUS_PR=""
-          [[ "$STATUS_BASE_REF" =~ ^[A-Za-z0-9_][A-Za-z0-9_./+-]*$ && "$STATUS_BASE_REF" != *..* ]] || STATUS_BASE_REF=""
+          [[ "$STATUS_BASE_REF" != -* ]] && git check-ref-format --branch "$STATUS_BASE_REF" >/dev/null 2>&1 || STATUS_BASE_REF=""
 
           # Posting the three statuses is deliberately NOT all-or-nothing. These are three
           # sequential API calls under `set -e`: a single transient error on an early one used to
@@ -2536,19 +2519,13 @@ jobs:
             fi
           fi
           # The telemetry directory is writable by the sandbox: no workflow commands while it is read.
-          stop_token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
-          [[ "$stop_token" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::could not draw a stop-commands token"; exit 1; }
-          echo "::stop-commands::$stop_token"
-          trap 'echo "::$stop_token::"' EXIT
-          python3 gate/scripts/ci_telemetry.py --dir pr/.lake/telemetry --out "$RUNNER_TEMP/telemetry.json" \
+          bash gate/scripts/without-workflow-commands.sh python3 gate/scripts/ci_telemetry.py --dir pr/.lake/telemetry --out "$RUNNER_TEMP/telemetry.json" \
             --meta "event=$BUILD_EVENT" --meta "runner=$PICKED" \
             --meta "picker_busy=$PICKER_BUSY" --meta "picker_budget=$PICKER_BUDGET" \
             --meta "head_sha=$TESTED_HEAD" --meta "base_sha=$TESTED_BASE" \
             --meta "tested_sha=$TESTED_COMMIT" --meta "tested_tree=$TESTED_TREE" \
             --meta "merge_engine=$MERGE_ENGINE" --meta "batch_id=$BORS_BATCH" \
             --meta "batch_members=$BORS_MEMBERS"
-          trap - EXIT
-          echo "::$stop_token::"
           echo "collected=true" >> "$GITHUB_OUTPUT"
 
       - name: Upload CI telemetry
@@ -2567,7 +2544,7 @@ jobs:
         if: ${{ always() && steps.build.outcome == 'failure' }}
         continue-on-error: true
         run: |
-          python3 gate/scripts/ci_failure_logs.py --candidate pr --runner-temp "$RUNNER_TEMP" \
+          bash gate/scripts/without-workflow-commands.sh python3 gate/scripts/ci_failure_logs.py --candidate pr --runner-temp "$RUNNER_TEMP" \
             --out "$RUNNER_TEMP/ci-failure-logs"
 
       - name: Upload raw failure logs
