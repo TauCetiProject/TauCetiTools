@@ -2,6 +2,7 @@ import importlib.util
 import io
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -160,6 +161,8 @@ class LogFilterTests(unittest.TestCase):
             lake.write_text("#!/usr/bin/env bash\n"
                 "n=$(cat \"$RUNNER_TEMP/calls\" 2>/dev/null || echo 0); n=$((n+1)); echo $n > \"$RUNNER_TEMP/calls\"\n"
                 "case \" $CHALLENGED \" in *\" $n \"*)\n"
+                "  if [ -n \"$FAKE_REVISION_CHALLENGE\" ]; then echo 'error: failed to GET URL, error 403; received:'\n"
+                "    echo '<!DOCTYPE html><html><head><title>Just a moment...</title></head></html>'; exit 1; fi\n"
                 "  for a in 1 2 3; do\n"
                 "    echo \"error: o/p: failed to download artifact 000000000000000$a (status code: 403)\"\n"
                 "    echo '  local path: /c'; echo '  remote URL: https://cache.test/a'; echo 'unexpected response:'\n"
@@ -188,6 +191,10 @@ class LogFilterTests(unittest.TestCase):
         self.assertIn('waiting 60s before retrying missing ones', result.stdout)
         self.assertIn('incremental build enabled', result.stdout)
         self.assertNotIn('LAKE_ARTIFACT_CACHE=false', github_env)
+
+    def test_a_challenged_revision_lookup_also_backs_off(self):
+        result, calls, sleeps, _ = self.run_challenged([1, 2], {'FAKE_REVISION_CHALLENGE': '1'})
+        self.assertEqual((calls, sleeps), (3, ['60', '120']), result.stdout + result.stderr)
 
     def test_challenge_retries_are_bounded_then_the_cache_is_discarded(self):
         result, calls, sleeps, github_env = self.run_challenged(range(1, 20))
@@ -223,6 +230,18 @@ class LogFilterTests(unittest.TestCase):
                 with self.subTest(name=name), self.assertRaises((OSError, ValueError)):
                     failure_logs.copy_log(root, [name], root/'output.gz')
 
+
+    def test_every_numbered_cache_attempt_log_is_collected(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root/'temp').mkdir()
+            for attempt in range(1, 9):
+                (root/'temp'/f'cache-get-{attempt}.log').write_text(f'attempt {attempt}\n')
+            subprocess.run([sys.executable, str(SCRIPT.with_name('ci_failure_logs.py')), '--candidate', 'pr',
+                            '--runner-temp', str(root/'temp'), '--out', str(root/'out')],
+                           cwd=root, check=True, capture_output=True, text=True)
+            self.assertEqual(sorted(p.name for p in (root/'out').glob('cache-get-*.log.gz')),
+                             sorted(f'cache-get-{a}.log.gz' for a in range(1, 9)))
 
 if __name__ == "__main__":
     unittest.main()

@@ -132,7 +132,8 @@ lookup() {
     if [ "$rc" = 0 ]; then outcome=clean; return 0; fi
     if grep -qE "$MISS_RE" "$LOG"; then outcome=miss; return 0; fi
     challenged=0
-    if grep -q 'status code: 403' "$LOG"; then
+    # Lake words a refused artifact "status code: 403" and a refused revision lookup "error 403".
+    if grep -qE 'status code: 403|error 403' "$LOG"; then
       challenged=$(grep -cF "$CHALLENGE_PAGE" "$LOG" || true)
     fi
     if [ "${challenged:-0}" -gt 0 ]; then
