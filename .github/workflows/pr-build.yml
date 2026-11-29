@@ -1758,10 +1758,14 @@ jobs:
           if [ -f gate/scripts/ci_live_progress.py ]; then
             progress_observer=(python3 gate/scripts/ci_live_progress.py --telemetry "$PWD/pr/.lake/telemetry" --)
           fi
-          # Only the build phase on a GitHub-hosted runner has a time limit (HOSTED_BUILD_TIMEOUT_MINUTES).
+          # Only the build phase of an ordinary PR build on a GitHub-hosted runner has a time limit
+          # (HOSTED_BUILD_TIMEOUT_MINUTES): those builds share the hosted bulk groups. Queue batches
+          # and source candidates keep their own reporting and have none.
           # bwrap --die-with-parent ends the sandbox when the limit stops the process tree above it.
           time_limit=()
-          if [ "$SANDBOX_PHASE" = build ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+          timeout_marker="$RUNNER_TEMP/hosted-build-timeout"
+          if [ "$SANDBOX_PHASE" = build ]; then rm -f "$timeout_marker"; fi
+          if [ "$SANDBOX_PHASE" = build ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] && [ "${IS_BATCH:-}" != true ]; then
             limit_minutes="${HOSTED_BUILD_TIMEOUT_MINUTES:-120}"
             [[ "$limit_minutes" =~ ^[0-9]{1,4}$ ]] || limit_minutes=120
             limit_minutes=$(( 10#$limit_minutes < 30 ? 30 : 10#$limit_minutes > 330 ? 330 : 10#$limit_minutes ))
@@ -1814,12 +1818,13 @@ jobs:
           if [ "${phase_status:-0}" = 75 ] && [ "$SANDBOX_PHASE" = build ]; then
             echo 'infra=thread-exhaustion' >> "$GITHUB_OUTPUT"
           fi
-          # A limited build that failed after its whole time limit ran past it. Elapsed time, not the
-          # exit status, decides: candidate code cannot fake it without using the time.
-          if [ "${#time_limit[@]}" -gt 0 ] && [ "${phase_status:-0}" != 0 ] \
-             && [ $(( SECONDS - phase_started )) -ge $(( limit_minutes * 60 )) ]; then
+          # The limit stopped the build when `timeout` reports it (124, or 137 after the kill) and the
+          # whole limit has elapsed, so candidate code cannot claim it without using the time. The
+          # verdict goes to a host-only file, never a step output, which candidate output could set.
+          if [ "${#time_limit[@]}" -gt 0 ] && { [ "${phase_status:-0}" = 124 ] || [ "${phase_status:-0}" = 137 ]; } \
+             && [ $(( SECONDS - phase_started )) -ge $(( limit_minutes * 60 - 5 )) ]; then
             echo "::error::the build ran past the ${limit_minutes}-minute time limit for GitHub-hosted runners and was stopped; this is an infrastructure failure, and CI recovery retries it once"
-            echo 'infra=hosted-timeout' >> "$GITHUB_OUTPUT"
+            echo "$limit_minutes" > "$timeout_marker"
           fi
           exit "${phase_status:-0}"
 
@@ -1828,6 +1833,8 @@ jobs:
         if: ${{ !cancelled() && env.INFRA != '1' && env.ATTESTED != 'true' && (success() || (env.IS_BATCH == 'true' && steps.sandbox_build.outcome == 'success')) }}
         env:
           SANDBOX_PHASE: audits
+          # Read only by the build phase; every phase step shares one environment.
+          HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '120' }}
           CI_RESOURCE_EXPERIMENT: ${{ vars.CI_RESOURCE_EXPERIMENT }}
           LAKE_NO_CACHE: "true"
           CI_RESOURCE_WORKFLOW_SHA: ${{ github.workflow_sha }}
@@ -1843,6 +1850,8 @@ jobs:
         if: ${{ !cancelled() && env.INFRA != '1' && env.ATTESTED != 'true' && (success() || (env.IS_BATCH == 'true' && steps.sandbox_build.outcome == 'success')) }}
         env:
           SANDBOX_PHASE: module-system
+          # Read only by the build phase; every phase step shares one environment.
+          HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '120' }}
           CI_RESOURCE_EXPERIMENT: ${{ vars.CI_RESOURCE_EXPERIMENT }}
           LAKE_NO_CACHE: "true"
           CI_RESOURCE_WORKFLOW_SHA: ${{ github.workflow_sha }}
@@ -1858,6 +1867,8 @@ jobs:
         if: ${{ !cancelled() && env.INFRA != '1' && env.ATTESTED != 'true' && (success() || (env.IS_BATCH == 'true' && steps.sandbox_build.outcome == 'success')) }}
         env:
           SANDBOX_PHASE: lint-env
+          # Read only by the build phase; every phase step shares one environment.
+          HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '120' }}
           CI_RESOURCE_EXPERIMENT: ${{ vars.CI_RESOURCE_EXPERIMENT }}
           LAKE_NO_CACHE: "true"
           CI_RESOURCE_WORKFLOW_SHA: ${{ github.workflow_sha }}
@@ -1873,6 +1884,8 @@ jobs:
         if: ${{ !cancelled() && env.INFRA != '1' && env.ATTESTED != 'true' && (success() || (env.IS_BATCH == 'true' && steps.sandbox_build.outcome == 'success')) }}
         env:
           SANDBOX_PHASE: lint-style
+          # Read only by the build phase; every phase step shares one environment.
+          HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '120' }}
           CI_RESOURCE_EXPERIMENT: ${{ vars.CI_RESOURCE_EXPERIMENT }}
           LAKE_NO_CACHE: "true"
           CI_RESOURCE_WORKFLOW_SHA: ${{ github.workflow_sha }}
@@ -1888,6 +1901,8 @@ jobs:
         if: ${{ !cancelled() && env.INFRA != '1' && (success() || (env.IS_BATCH == 'true' && steps.sandbox_build.outcome == 'success')) }}
         env:
           SANDBOX_PHASE: finish
+          # Read only by the build phase; every phase step shares one environment.
+          HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '120' }}
           CI_RESOURCE_EXPERIMENT: ${{ vars.CI_RESOURCE_EXPERIMENT }}
           LAKE_NO_CACHE: "true"
           CI_RESOURCE_WORKFLOW_SHA: ${{ github.workflow_sha }}
@@ -2213,7 +2228,7 @@ jobs:
             # pass retries the head once, and the failure does not count against `self-tested`.
             state=failure; desc="infrastructure failure: the CI host ran out of threads; CI recovery retries once"
           elif [ "${{ steps.build.outcome }}" = "failure" ] && [ "${{ env.IS_BATCH }}" != "true" ] \
-             && [ "${{ steps.sandbox_build.outputs.infra }}" = "hosted-timeout" ]; then
+             && [ "${{ steps.sandbox_build.outcome }}" = "failure" ] && [ -s "$RUNNER_TEMP/hosted-build-timeout" ]; then
             # ci_recovery.py and self_tested.py match this description word for word, as above.
             state=failure; desc="infrastructure failure: the build ran past the hosted runner time limit; CI recovery retries once"
           elif [ "${{ steps.build.outcome }}" = "failure" ]; then
