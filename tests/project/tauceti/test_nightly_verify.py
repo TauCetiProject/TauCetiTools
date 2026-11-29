@@ -52,11 +52,18 @@ class NightlyVerification(unittest.TestCase):
                     'LAKE_ARTIFACT_CACHE': 'true', 'LAKE_RESTORE_ARTIFACTS': 'true'}
 
     def shell(self, body, substitutions=None):
-        for key, value in (substitutions or {}).items():
-            body = body.replace('${{ ' + key + ' }}', value)
+        # Scripts read expressions from their step's environment; supply each substituted value
+        # under every variable name a step binds that expression to.
         self.assertNotIn('${{', body)
+        env = dict(self.env)
+        for key, value in (substitutions or {}).items():
+            for job in WORKFLOW['jobs'].values():
+                for step in job.get('steps', []):
+                    for name, expression in (step.get('env') or {}).items():
+                        if str(expression) == '${{ ' + key + ' }}':
+                            env[name] = value
         return subprocess.run(['bash', '-euo', 'pipefail', '-c', body], cwd=self.root,
-                              env=self.env, text=True, capture_output=True)
+                              env=env, text=True, capture_output=True)
 
     def outputs(self):
         output = Path(self.env['GITHUB_OUTPUT'])
@@ -164,7 +171,7 @@ class NightlyVerification(unittest.TestCase):
         self.assertEqual(upload['with']['if-no-files-found'], 'error')
         download = step('reference', 'Download the clean manifest from the source-build job')
         self.assertEqual(download['with']['name'], '${{ needs.verify.outputs.manifest }}')
-        self.assertIn('github.run_attempt', step('verify', 'rev')['run'])
+        self.assertIn('$GITHUB_RUN_ATTEMPT', step('verify', 'rev')['run'])
         self.assertEqual(step('verify', 'fresh_build')['env']['LAKE_RESTORE_ARTIFACTS'], 'false')
 
     def test_audit_failure_allows_comparison_but_missing_clean_evidence_blocks_it(self):
