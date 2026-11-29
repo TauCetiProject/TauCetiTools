@@ -9,6 +9,7 @@ import re
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -753,9 +754,93 @@ def route_main():
             out.write(message + "\n")
 
 
+# Every GitHub-hosted bulk build waits in one of these repository concurrency groups, one build
+# running per group, so the groups are the hosted build budget (pr-build.yml). The prefix is stable:
+# resizing the budget reuses the same groups.
+HOSTED_GROUP_PREFIX = "tauceti-hosted-bulk-"
+# How many groups a pick compares. The least loaded of a few random choices balances the groups
+# almost as well as reading every group, at a fraction of the reads of the caller's repository token.
+HOSTED_SLOT_CHOICES = 3
+
+
+def hosted_budget(raw):
+    """The hosted group count: `HOSTED_RUNNER_BUDGET` clamped to 1..19, 12 when unset or invalid."""
+    raw = (raw or "").strip()
+    return max(1, min(19, int(raw) if raw.isdigit() else 12))
+
+
+def hosted_slot_candidates(run_id, slots, choices=HOSTED_SLOT_CHOICES):
+    """The groups one run compares: its fixed `run_id % slots` group first, then distinct others
+    chosen pseudo-randomly from the run id, so concurrent pickers spread out."""
+    first = run_id % slots
+    others = [slot for slot in range(slots) if slot != first]
+    seed = int.from_bytes(hashlib.sha256(str(run_id).encode()).digest()[:8], "big")
+    chosen = []
+    for _ in range(min(choices, slots) - 1):
+        chosen.append(others.pop(seed % len(others)))
+        seed //= 97
+    return [first, *chosen]
+
+
+def hosted_group_load(read, repository, slot):
+    """Builds running or waiting in one hosted group. GitHub answers 404 for an inactive group."""
+    try:
+        value = read(f"repos/{repository}/actions/concurrency_groups/{HOSTED_GROUP_PREFIX}{slot}").body
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return 0
+        raise
+    count = value.get("total_count") if isinstance(value, dict) else None
+    if type(count) is not int or not 0 <= count <= 10000:
+        raise ObservationError("invalid concurrency group")
+    return count
+
+
+def choose_hosted_slot(read, repository, run_id, slots):
+    """The least loaded of the run's candidate groups; ties keep the earlier candidate. Returns the
+    slot and the observed loads; an unreadable group stops the comparison (the caller falls back)."""
+    loads = {}
+    for slot in hosted_slot_candidates(run_id, slots):
+        loads[slot] = hosted_group_load(read, repository, slot)
+        if loads[slot] == 0:
+            break
+    return min(loads, key=lambda slot: (loads[slot], list(loads).index(slot))), loads
+
+
+def hosted_slot_main():
+    """Write `slot=` for a build the picker sent to GitHub-hosted capacity.
+
+    The group is fixed once the build job is queued, so a build that holds its group for hours
+    strands every build behind it. Choosing the least loaded of a few groups at pick time sends new
+    builds away from such a group. Any failure falls back to the fixed `run_id % slots` group."""
+    environment = os.environ
+    repository = environment["GITHUB_REPOSITORY"]
+    run_id = int(environment["GITHUB_RUN_ID"])
+    slots = hosted_budget(environment.get("BUDGET"))
+    slot, note = run_id % slots, "fixed group"
+    try:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+            raise ObservationError("invalid repository")
+        reader = GitHubRead(environment.get("GH_TOKEN", ""), int(environment.get("API_RESERVE") or "250"))
+        reader.preflight()
+        slot, loads = choose_hosted_slot(reader.read, repository, run_id, slots)
+        note = "least loaded of " + ", ".join(f"group {k}: {v}" for k, v in loads.items())
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"::notice::Hosted group loads unavailable ({type(error).__name__}); using the fixed group")
+    with open(environment["GITHUB_OUTPUT"], "a") as out:
+        out.write(f"slot={slot}\n")
+    message = f"Hosted bulk group {slot} of {slots} ({note})."
+    print(message)
+    if environment.get("GITHUB_STEP_SUMMARY"):
+        with open(environment["GITHUB_STEP_SUMMARY"], "a") as out:
+            out.write(message + "\n")
+
+
 def main():
     if sys.argv[1:] == ["--route"]:
         route_main()
+    elif sys.argv[1:] == ["--hosted-slot"]:
+        hosted_slot_main()
     else:
         legacy_main()
 

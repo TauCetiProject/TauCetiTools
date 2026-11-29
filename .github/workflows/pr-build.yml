@@ -168,7 +168,7 @@ jobs:
       actions: read
       contents: read  # immutable fleet selector checkout
     outputs:
-      hosted-slot: ${{ steps.hosted-slot.outputs.slot }}
+      hosted-slot: ${{ steps.balanced-slot.outputs.slot || steps.hosted-slot.outputs.slot }}
       namespace-slot: ${{ steps.pick.outputs.namespace_slot }}
       runner: ${{ steps.pick.outputs.runner }}
       pool: ${{ steps.pick.outputs.pool }}
@@ -179,6 +179,8 @@ jobs:
       namespace_busy: ${{ steps.pick.outputs.namespace_busy }}
       namespace_cap: ${{ steps.pick.outputs.namespace_cap }}
     steps:
+      # The fixed `run_id % budget` group: the fallback when the picker fails or sends the build
+      # elsewhere first (a maintenance fallback, or a picker failure, still builds on hosted).
       - name: Choose a native GitHub bulk-build concurrency slot
         id: hosted-slot
         env:
@@ -257,6 +259,20 @@ jobs:
           PR_SOURCE: ${{ github.event.client_payload.source || 'github' }}
           FORGEJO_URL: ${{ vars.FORGEJO_URL || 'https://git.taucetiproject.org' }}
         run: python3 scripts/fleet_runner.py --route
+      # A build's group is fixed once its job is queued, so a long build strands every build queued
+      # behind it in its group. A build sent to GitHub-hosted capacity therefore takes the least
+      # loaded of a few groups, read from the concurrency group API (at most three reads). Any
+      # failure keeps the fixed group above.
+      - name: Balance the GitHub bulk-build concurrency slot
+        id: balanced-slot
+        if: ${{ steps.pick.outputs.pool == 'github' }}
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUDGET: ${{ vars.HOSTED_RUNNER_BUDGET || '12' }}
+          API_RESERVE: ${{ vars.PICKER_REPOSITORY_API_RESERVE || '250' }}
+        run: python3 scripts/fleet_runner.py --hosted-slot
       # An idle-priority main-integration build only uses idle Fleet PR capacity. When the picker
       # found none (or could not look), it builds nothing and says so on H, so the queue asks again
       # later. A `pr`-priority build is always routed to the Fleet PR class, so it reaches this
@@ -314,7 +330,9 @@ jobs:
     # is retired for staging: an old Namespace value cannot override this policy.
     # Nineteen native concurrency groups cap all hosted bulk builds across
     # workflows, leaving one of the organization's 20 slots for small jobs and
-    # roadmap merge builds. Namespace PR and nightly-reference jobs share the
+    # roadmap merge builds. The picker puts a hosted build in the least loaded of a
+    # few groups, so a long build cannot strand a growing queue behind it; a hosted
+    # build phase also stops at HOSTED_BUILD_TIMEOUT_MINUTES. Namespace PR and nightly-reference jobs share the
     # runtime cap and stable slot-group prefix. Waiting consumes no runner; failed
     # or invalid picker slots share conservative slot zero.
     concurrency:
@@ -1683,6 +1701,11 @@ jobs:
         if: ${{ env.INFRA != '1' }}
         env:
           SANDBOX_PHASE: build
+          # The build phase's time limit on a GitHub-hosted runner, in minutes (30 to 330). Hosted
+          # builds took 12 min at the median and 82 min at most (p99) in a 24-hour sample of 28 Nov
+          # 2026, so 120 is generous. Without it a full rebuild ran up to GitHub's six-hour limit
+          # while every build queued behind it in its hosted group waited.
+          HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '120' }}
           CI_RESOURCE_EXPERIMENT: ${{ vars.CI_RESOURCE_EXPERIMENT }}
           # The sandboxed build is always offline: never let Lake reach out to a remote
           # cache from inside the sandbox. When the artifact cache is enabled above, it
@@ -1735,7 +1758,17 @@ jobs:
           if [ -f gate/scripts/ci_live_progress.py ]; then
             progress_observer=(python3 gate/scripts/ci_live_progress.py --telemetry "$PWD/pr/.lake/telemetry" --)
           fi
-          "${progress_observer[@]}" "${resource_observer[@]}" env -i /usr/bin/bwrap --tmpfs / \
+          # Only the build phase on a GitHub-hosted runner has a time limit (HOSTED_BUILD_TIMEOUT_MINUTES).
+          # bwrap --die-with-parent ends the sandbox when the limit stops the process tree above it.
+          time_limit=()
+          if [ "$SANDBOX_PHASE" = build ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+            limit_minutes="${HOSTED_BUILD_TIMEOUT_MINUTES:-120}"
+            [[ "$limit_minutes" =~ ^[0-9]{1,4}$ ]] || limit_minutes=120
+            limit_minutes=$(( 10#$limit_minutes < 30 ? 30 : 10#$limit_minutes > 330 ? 330 : 10#$limit_minutes ))
+            time_limit=(timeout --kill-after=2m "${limit_minutes}m")
+          fi
+          phase_started=$SECONDS
+          "${time_limit[@]}" "${progress_observer[@]}" "${resource_observer[@]}" env -i /usr/bin/bwrap --tmpfs / \
             --ro-bind /usr /usr --ro-bind /etc /etc \
             --symlink usr/bin /bin --symlink usr/sbin /sbin \
             --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
@@ -1780,6 +1813,13 @@ jobs:
           # threads and nothing else failed; the report step then posts an infrastructure failure.
           if [ "${phase_status:-0}" = 75 ] && [ "$SANDBOX_PHASE" = build ]; then
             echo 'infra=thread-exhaustion' >> "$GITHUB_OUTPUT"
+          fi
+          # A limited build that failed after its whole time limit ran past it. Elapsed time, not the
+          # exit status, decides: candidate code cannot fake it without using the time.
+          if [ "${#time_limit[@]}" -gt 0 ] && [ "${phase_status:-0}" != 0 ] \
+             && [ $(( SECONDS - phase_started )) -ge $(( limit_minutes * 60 )) ]; then
+            echo "::error::the build ran past the ${limit_minutes}-minute time limit for GitHub-hosted runners and was stopped; this is an infrastructure failure, and CI recovery retries it once"
+            echo 'infra=hosted-timeout' >> "$GITHUB_OUTPUT"
           fi
           exit "${phase_status:-0}"
 
@@ -2172,6 +2212,10 @@ jobs:
             # ci_recovery.py and self_tested.py match this description word for word: the CI recovery
             # pass retries the head once, and the failure does not count against `self-tested`.
             state=failure; desc="infrastructure failure: the CI host ran out of threads; CI recovery retries once"
+          elif [ "${{ steps.build.outcome }}" = "failure" ] && [ "${{ env.IS_BATCH }}" != "true" ] \
+             && [ "${{ steps.sandbox_build.outputs.infra }}" = "hosted-timeout" ]; then
+            # ci_recovery.py and self_tested.py match this description word for word, as above.
+            state=failure; desc="infrastructure failure: the build ran past the hosted runner time limit; CI recovery retries once"
           elif [ "${{ steps.build.outcome }}" = "failure" ]; then
             state=failure; desc="sandboxed build, audit, or simp-NF lint failed"
           elif { [ -n "${{ env.SHIM_COVERAGE_RC }}" ] \
