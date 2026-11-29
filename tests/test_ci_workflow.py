@@ -614,5 +614,71 @@ class PreflightScopeTests(unittest.TestCase):
                     self.assertNotIn("LINT_ONLY_MODULES", values)
 
 
+
+def evaluate(expression, context):
+    """Evaluate a GitHub Actions expression built from `==`, `!=`, `&&`, `||`, `!`, string literals
+    and dotted context names, with GitHub's value-returning `&&`/`||` and case-insensitive `==`."""
+
+    class Text(str):
+        def __eq__(self, other):
+            return str(self).lower() == str(other).lower()
+
+        def __ne__(self, other):
+            return not self == other
+
+        __hash__ = str.__hash__
+
+    names = {}
+
+    def name(match):
+        key = f"_v{len(names)}"
+        names[key] = Text(context.get(match[0], ""))
+        return key
+
+    python = re.sub(r"'([^']*)'", lambda m: f"Text({m[1]!r})", expression)
+    python = re.sub(r"(?<![\w.'])(github|inputs|vars|needs)\.[\w.-]+", name, python)
+    python = python.replace("&&", " and ").replace("||", " or ")
+    python = re.sub(r"!(?!=)", " not ", python)
+    return eval(python, {"Text": Text, **names})  # noqa: S307 - trusted workflow text
+
+
+class PickerJobKindTests(unittest.TestCase):
+    """A dispatched PR build routes through the Fleet PR picker like a pull_request_target build."""
+
+    def setUp(self):
+        job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["pick-runner"]
+        step = next(s for s in job["steps"] if s.get("id") == "pick")
+        self.kind = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", step["env"]["FLEET_JOB_KIND"])[1]
+        self.runs_on = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", job["runs-on"])[1]
+
+    def classify(self, **context):
+        kind = evaluate(self.kind, context)
+        # The picker's own runner: the control runner, the Fleet PR runner, or GitHub-hosted.
+        control = evaluate(self.runs_on.replace("fromJSON(inputs.control_runner)", "'control'")
+                           .replace("fromJSON(inputs.fleet_pr_runner)", "'fleet'"), context)
+        return kind, control
+
+    def test_a_recovery_or_manual_dispatch_of_a_pr_is_a_pr_job(self):
+        dispatch = {"github.event_name": "workflow_dispatch", "inputs.pr": "7"}
+        # Its picker keeps the Fleet PR runner, which PICKER_GITHUB_FALLBACK can send to hosted.
+        self.assertEqual(self.classify(**dispatch, **{"vars.FLEET_CI_ENABLED": "true"}), ("pr", "fleet"))
+        self.assertEqual(self.classify(**dispatch, **{"vars.FLEET_CI_ENABLED": "true",
+                                                      "vars.PICKER_GITHUB_FALLBACK": "true"}),
+                         ("pr", "ubuntu-24.04"))
+
+    def test_a_label_dispatch_and_a_pull_request_event_stay_pr_jobs(self):
+        self.assertEqual(self.classify(**{"github.event_name": "workflow_dispatch", "inputs.pr": "7",
+                                          "inputs.label_head": "a" * 40}), ("pr", "control"))
+        self.assertEqual(self.classify(**{"github.event_name": "pull_request_target"}), ("pr", "control"))
+
+    def test_other_events_keep_their_kinds(self):
+        self.assertEqual(self.classify(**{"github.event_name": "merge_group"})[0], "other")
+        self.assertEqual(self.classify(**{"github.event_name": "workflow_dispatch"})[0], "other")
+        self.assertEqual(self.classify(**{"github.event_name": "repository_dispatch",
+                                          "github.event.action": "tauceti-bors-staging"})[0], "staging")
+        self.assertEqual(self.classify(**{"github.event_name": "repository_dispatch",
+                                          "github.event.action": "tauceti-main-integration"})[0], "main-integration")
+
+
 if __name__ == "__main__":
     unittest.main()
