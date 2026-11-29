@@ -653,14 +653,18 @@ class PickerJobKindTests(unittest.TestCase):
 
     def classify(self, **context):
         kind = evaluate(self.kind, context)
-        # The runs-on expression's first operand names the control runner only for `pr` and staging jobs.
+        # The picker's own runner: the control runner, the Fleet PR runner, or GitHub-hosted.
         control = evaluate(self.runs_on.replace("fromJSON(inputs.control_runner)", "'control'")
                            .replace("fromJSON(inputs.fleet_pr_runner)", "'fleet'"), context)
         return kind, control
 
     def test_a_recovery_or_manual_dispatch_of_a_pr_is_a_pr_job(self):
-        self.assertEqual(self.classify(**{"github.event_name": "workflow_dispatch", "inputs.pr": "7"}),
-                         ("pr", "control"))
+        dispatch = {"github.event_name": "workflow_dispatch", "inputs.pr": "7"}
+        # Its picker keeps the Fleet PR runner, which PICKER_GITHUB_FALLBACK can send to hosted.
+        self.assertEqual(self.classify(**dispatch, **{"vars.FLEET_CI_ENABLED": "true"}), ("pr", "fleet"))
+        self.assertEqual(self.classify(**dispatch, **{"vars.FLEET_CI_ENABLED": "true",
+                                                      "vars.PICKER_GITHUB_FALLBACK": "true"}),
+                         ("pr", "ubuntu-24.04"))
 
     def test_a_label_dispatch_and_a_pull_request_event_stay_pr_jobs(self):
         self.assertEqual(self.classify(**{"github.event_name": "workflow_dispatch", "inputs.pr": "7",

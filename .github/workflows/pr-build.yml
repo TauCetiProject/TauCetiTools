@@ -159,7 +159,7 @@ jobs:
           !contains(github.event.pull_request.labels.*.name, 'full-lint') &&
           !contains(github.event.pull_request.labels.*.name, 'lint-repair') &&
           !startsWith(github.event.pull_request.head.ref, 'lint-repair/')))
-    runs-on: ${{ ((github.event_name == 'repository_dispatch' && (github.event.action == 'tauceti-bors-staging' || github.event.action == 'tauceti-bors-attested')) || (github.event_name == 'pull_request_target' || (github.event_name == 'workflow_dispatch' && (inputs.label_head != '' || inputs.pr != '')) || (github.event_name == 'repository_dispatch' && (github.event.action == 'tauceti-bors-pr-approved' || github.event.action == 'tauceti-main-integration')))) && fromJSON(inputs.control_runner) || ((vars.FLEET_CI_ENABLED == 'true' && vars.PICKER_GITHUB_FALLBACK != 'true') && fromJSON(inputs.fleet_pr_runner) || 'ubuntu-24.04') }}
+    runs-on: ${{ ((github.event_name == 'repository_dispatch' && (github.event.action == 'tauceti-bors-staging' || github.event.action == 'tauceti-bors-attested')) || (github.event_name == 'pull_request_target' || (github.event_name == 'workflow_dispatch' && inputs.label_head != '') || (github.event_name == 'repository_dispatch' && (github.event.action == 'tauceti-bors-pr-approved' || github.event.action == 'tauceti-main-integration')))) && fromJSON(inputs.control_runner) || ((vars.FLEET_CI_ENABLED == 'true' && vars.PICKER_GITHUB_FALLBACK != 'true') && fromJSON(inputs.fleet_pr_runner) || 'ubuntu-24.04') }}
     timeout-minutes: 5
     continue-on-error: true
     permissions:
@@ -235,7 +235,9 @@ jobs:
           permission-organization-self-hosted-runners: read
       # A workflow_dispatch naming a PR (CI recovery's retries and no-CI replacements, the label
       # dispatcher, a manual dispatch) is a `pr` job like a pull_request_target build, so it takes
-      # the Fleet PR order rather than falling through to GitHub-hosted capacity as `other`.
+      # the Fleet PR order rather than falling through to GitHub-hosted capacity as `other`. Only
+      # the label dispatcher's picker runs on the control runner; the others keep the job's
+      # PICKER_GITHUB_FALLBACK placement.
       - name: Select destination in configured preference order
         id: pick
         env:
