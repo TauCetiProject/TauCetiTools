@@ -24,6 +24,27 @@ def shell_for(name, workflow=WORKFLOW):
     return "\n".join(line[10:] for line in lines[run + 1 : end]) + "\n"
 
 
+def env_for(name, values, workflow=WORKFLOW):
+    """The step's (and its job's) environment, each `${{ expr }}` value taken from `values`.
+
+    An expression missing from `values` evaluates to the empty string, as an unset output does.
+    """
+    jobs = yaml.safe_load(workflow.read_text())["jobs"]
+    for job in jobs.values():
+        for step in job.get("steps", []):
+            if step.get("name") == name:
+                merged = {**job.get("env", {}), **step.get("env", {})}
+                result = {}
+                for key, value in merged.items():
+                    match = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", str(value))
+                    if match is None:
+                        result[key] = str(value)
+                    else:
+                        result[key] = values.get(match[1], "")
+                return result
+    raise KeyError(name)
+
+
 class WorkflowIdentityTests(unittest.TestCase):
     def test_failed_batch_reports_without_waiting_for_a_finalizer(self):
         report = shell_for("Report build and bump-guard statuses to the PR head commit")
@@ -32,7 +53,7 @@ class WorkflowIdentityTests(unittest.TestCase):
         for batch in ("true", "false"):
             for state in ("failure", "success"):
                 with self.subTest(batch=batch, state=state):
-                    shell = block.replace("${{ env.IS_BATCH }}", batch)
+                    shell = block
                     result = subprocess.run(
                         [
                             "bash",
@@ -45,6 +66,7 @@ class WorkflowIdentityTests(unittest.TestCase):
                         ],
                         capture_output=True,
                         text=True,
+                        env={**os.environ, "IS_BATCH": batch},
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
                     expected = "" if batch == "true" and state == "success" else f"build={state}\n"
@@ -53,7 +75,7 @@ class WorkflowIdentityTests(unittest.TestCase):
     def test_required_batch_status_failure_remains_visible_to_retry_workflow(self):
         report = shell_for("Report build and bump-guard statuses to the PR head commit")
         start = report.index('if [ "${SOURCE_CANDIDATE:-false}" != true ]; then\n  # Scope')
-        tail = report[start:].replace("${{ env.IS_BATCH }}", "true")
+        tail = report[start:]
         self.assertIn("CI_STATUS_MAX_WAIT=600", tail)
         with tempfile.TemporaryDirectory() as directory:
             executable = Path(directory) / "python3"
@@ -64,6 +86,7 @@ class WorkflowIdentityTests(unittest.TestCase):
                     os.environ,
                     PATH=directory + os.pathsep + os.environ["PATH"],
                     STATUS_RC=str(rc),
+                    IS_BATCH="true",
                     RUNNER_TEMP=directory,
                     SOURCE_CANDIDATE="false",
                 )
@@ -79,7 +102,7 @@ class WorkflowIdentityTests(unittest.TestCase):
         self.assertIn("workflow_run.conclusion == 'success'", trigger)
         self.assertIn("startsWith(github.event.workflow_run.display_title, 'bors branch=')", trigger)
 
-    def resolve(self, event, *, git_fails=False, requested_pr="123"):
+    def resolve(self, event, *, git_fails=False, requested_pr="123", overrides=None):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
@@ -112,8 +135,12 @@ else:
             "github.event.pull_request.base.ref": "main",
             "github.event.pull_request.user.login": "author",
             "inputs.lean_root": "Project",
+            "inputs.roadmap_dir": "ProjectRoadmap",
+            **(overrides or {}),
         }
-        shell = re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda m: values[m[1]], shell_for("Resolve PR head"))
+        shell = shell_for("Resolve PR head")
+        self.assertNotIn("${{", shell)
+        step_env = env_for("Resolve PR head", values)
         output, environment = root / "output", root / "environment"
         result = subprocess.run(
             ["bash", "-euo", "pipefail", "-c", shell],
@@ -122,6 +149,7 @@ else:
             capture_output=True,
             env={
                 **os.environ,
+                **step_env,
                 "GITHUB_OUTPUT": str(output),
                 "GITHUB_ENV": str(environment),
                 "RUNNER_TEMP": str(root),
@@ -185,7 +213,7 @@ else:
         self.assertIn("exec python3 gate/scripts/ci_checkout.py fetch", shell)
         self.assertNotIn("$(python3", shell)
         report = shell_for("Report build and bump-guard statuses to the PR head commit")
-        self.assertLess(report.index("steps.source_fetch.outcome"), report.index('elif [ "$identity_ok" != 1 ]'))
+        self.assertLess(report.index("$SOURCE_FETCH_OUTCOME"), report.index('elif [ "$identity_ok" != 1 ]'))
         for failed in (False, True):
             with self.subTest(failed=failed), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -235,7 +263,7 @@ else:
         for batch in ("true", "false"):
             for text, name, end in [
                 (build, "object_mounts", "progress_observer=()"),
-                *((probe, "probe_mounts", "env -i /usr/bin/bwrap") for probe in probes),
+                *((probe, "probe_mounts", "# Sandbox output is candidate output") for probe in probes),
             ]:
                 with self.subTest(batch=batch, name=name), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
@@ -249,7 +277,7 @@ else:
                     # YAML has already removed indentation from the shell body.
                     stop = text.find(end.strip(), start)
                     self.assertGreater(stop, start)
-                    snippet = text[start:stop].replace("${{ env.IS_BATCH }}", batch)
+                    snippet = text[start:stop]
                     snippet += f'\nprintf "%s\\0" "${{{name}[@]}}"\n'
                     result = subprocess.run(
                         ["bash", "-euo", "pipefail", "-c", snippet],
@@ -257,6 +285,7 @@ else:
                         env={
                             **os.environ,
                             "CI_SOURCE_OBJECTS": str(root / ".ci-source.git/objects"),
+                            "IS_BATCH": batch,
                             "CI_RESOURCE_EXPERIMENT": "0",
                             "RUNNER_TEMP": str(root),
                             "BASE_SHIM_REGISTRY": "",
@@ -442,6 +471,74 @@ class DotContextProducerTests(unittest.TestCase):
         self.assertNotIn("Save main's dot-notation parsing context", WORKFLOW.read_text())
 
 
+class UntrustedValueTests(unittest.TestCase):
+    """Scripts never paste expressions into shell, and candidate output cannot issue workflow commands."""
+
+    FILES = sorted(
+        [
+            *(ROOT / ".github/workflows").glob("*.yml"),
+            *(ROOT / ".github/actions").glob("*/action.yml"),
+            *(ROOT / "tauceti_tools/assets/project/.github/workflows").glob("*.yml"),
+        ]
+    )
+
+    def runs(self, path):
+        document = yaml.safe_load(path.read_text())
+        steps = [step for job in (document.get("jobs") or {}).values() for step in job.get("steps", [])]
+        steps += (document.get("runs") or {}).get("steps", [])
+        return [(step.get("id") or step.get("name"), step["run"]) for step in steps if "run" in step]
+
+    def test_no_run_script_contains_an_expression(self):
+        self.assertTrue(self.FILES)
+        for path in self.FILES:
+            for name, run in self.runs(path):
+                with self.subTest(file=path.name, step=name):
+                    self.assertNotIn("${{", run)
+
+    def test_sandboxed_steps_stop_workflow_commands_until_the_sandbox_exits(self):
+        steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["sandboxed-build"]["steps"]
+        # Every sandbox that mounts the candidate tree, plus the host steps that read what it wrote.
+        guarded = [s for s in steps if "env -i /usr/bin/bwrap" in s.get("run", "")
+                   and '--ro-bind "$PWD/pr" "$PWD/pr"' in s["run"]]
+        guarded += [s for s in steps if s.get("id") in {"cache_stage", "ci_telemetry"}]
+        self.assertGreaterEqual(len(guarded), 9)
+        for step in guarded:
+            with self.subTest(step=step.get("id")):
+                run = step["run"]
+                start = run.index('echo "::stop-commands::$stop_token"')
+                resume = run.index('echo "::$stop_token::"', start)
+                sandbox = run.find("env -i /usr/bin/bwrap")
+                if sandbox != -1:
+                    self.assertLess(start, sandbox)
+                    self.assertLess(sandbox, resume)
+
+    def test_thread_exhaustion_verdict_is_a_host_file_not_a_step_output(self):
+        text = WORKFLOW.read_text()
+        self.assertNotIn("outputs.infra", text)
+        self.assertNotIn("infra=thread-exhaustion", text)
+        report = shell_for("Report build and bump-guard statuses to the PR head commit")
+        self.assertIn('[ -s "$RUNNER_TEMP/thread-exhaustion" ]', report)
+        (build,) = {s["run"] for s in yaml.safe_load(text)["jobs"]["sandboxed-build"]["steps"]
+                    if "SANDBOX_PHASE" in s.get("env", {})}
+        self.assertIn('echo thread-exhaustion > "$threads_marker"', build)
+        self.assertLess(build.index('echo "::$stop_token::"'), build.index('echo thread-exhaustion > "$threads_marker"'))
+
+    def test_resolved_identifiers_are_checked_before_they_become_outputs(self):
+        for field, value, output in (
+            ("github.event.pull_request.head.repo.full_name", "fork/x;id", "repo"),
+            ("github.event.pull_request.base.ref", "main$(id)", "base_ref"),
+            ("github.event.pull_request.user.login", "a'b", "author"),
+            ("github.event.pull_request.number", "1 2", "num"),
+        ):
+            with self.subTest(field=field):
+                result, calls, outputs = WorkflowIdentityTests.resolve(
+                    self, "pull_request_target", overrides={field: value})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(calls, [])
+                self.assertEqual(outputs[output], "")
+                self.assertEqual(outputs["status_sha"], "a" * 40)
+
+
 class PreflightScopeTests(unittest.TestCase):
     def test_pr_scope_and_full_gate_fallbacks(self):
         for batch, bump, scoped, unmatched in [
@@ -460,9 +557,7 @@ class PreflightScopeTests(unittest.TestCase):
                     if unmatched is not None:
                         (root / "unmatched.txt").write_text(unmatched)
                     envfile = root / "env"
-                    shell = shell_for("Decide the audit scope").replace(
-                        "${{ env.IS_BATCH }}", "true" if batch else "false"
-                    )
+                    shell = shell_for("Decide the audit scope")
                     out = subprocess.run(
                         ["bash", "-euo", "pipefail", "-c", shell],
                         text=True,
@@ -470,6 +565,7 @@ class PreflightScopeTests(unittest.TestCase):
                         env={
                             **os.environ,
                             "GITHUB_ENV": str(envfile),
+                            "IS_BATCH": "true" if batch else "false",
                             "LINT_SCOPE_DIR": str(root),
                             "LINT_ONLY_MODULES": str(modules) if scoped else "",
                             "BUMP": "1" if bump else "0",

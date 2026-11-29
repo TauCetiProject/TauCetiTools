@@ -40,8 +40,9 @@ class AttestedLanding(unittest.TestCase):
             self.assertIn("env.ATTESTED != 'true'", step(id=sid)['if'])
         for sid in ('sandbox_build', 'sandbox_finish'):
             self.assertNotIn('ATTESTED', step(id=sid)['if'])
-        self.assertIn('--setenv ATTESTED_BUILD "${{ env.ATTESTED == \'true\' && \'1\' || \'\' }}"',
-                      step(id='sandbox_build')['run'])
+        run = step(id='sandbox_build')['run']
+        self.assertIn('if [ "${ATTESTED:-}" = true ]; then attested_build=1; fi', run)
+        self.assertIn('--setenv ATTESTED_BUILD "$attested_build"', run)
 
     def test_the_caller_template_subscribes_and_titles_it_as_bors_staging(self):
         self.assertIn('tauceti-bors-attested', re.search(r'repository_dispatch:\n(?:\s*#.*\n)*\s*types: \[([^]]*)\]',

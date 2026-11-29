@@ -1122,8 +1122,8 @@ class ShippedWorkflow(unittest.TestCase):
 
     def test_cache_staging_is_skipped_only_for_per_pr_source_requests(self):
         step = self.step("Configure the Lake artifact cache (no-op unless the public endpoints are set)")
-        shell = step["run"].replace("${{ env.IS_BATCH }}", "true")
-        shell = re.sub(r"\$\{\{.*?\}\}", "Math", shell)
+        shell = step["run"]
+        self.assertNotIn("${{", shell)
         endpoints = {
             "PUBLIC_ARTIFACT_ENDPOINT": "https://cache.example/a",
             "PUBLIC_REVISION_ENDPOINT": "https://cache.example/r",
@@ -1151,7 +1151,7 @@ class ShippedWorkflow(unittest.TestCase):
                     for key, value in os.environ.items()
                     if not key.startswith(("CI_SOURCE_", "SOURCE_CANDIDATE", "TAUCETI_CACHE_"))
                 }
-                env.update(endpoints, **extra, GITHUB_ENV=str(github_env))
+                env.update(endpoints, **extra, GITHUB_ENV=str(github_env), IS_BATCH="true", LEAN_ROOT="Math")
                 child = subprocess.run(
                     ["bash", "-euo", "pipefail", "-c", shell], cwd=directory, env=env, capture_output=True, text=True
                 )
@@ -1162,7 +1162,7 @@ class ShippedWorkflow(unittest.TestCase):
         shell = self.step("Resolve PR head")["run"]
         # Non-source expressions are irrelevant in the selected branch. If the
         # source branch accidentally falls through, the failing stubs expose it.
-        shell = re.sub(r"\$\{\{.*?\}\}", "legacy-unreachable", shell)
+        self.assertNotIn("${{", shell)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             package = root / "tauceti_tools"
@@ -1178,6 +1178,8 @@ class ShippedWorkflow(unittest.TestCase):
             env = dict(
                 os.environ,
                 SOURCE_CANDIDATE="true",
+                LEAN_ROOT="Math",
+                ROADMAP_DIR="MathRoadmap",
                 RUNNER_TEMP=str(root),
                 GITHUB_OUTPUT=str(root / "out"),
                 GITHUB_ENV=str(root / "env"),
@@ -1192,9 +1194,7 @@ class ShippedWorkflow(unittest.TestCase):
     def test_source_executable_pin_mode_is_a_decided_rejection_even_with_unchanged_blob(self):
         shell = self.step("Scope guard — allow ${{ inputs.lean_root }} sources and validated pins")["run"]
         shell = shell[shell.index("pins_changed=0") : shell.index('if [ "$pins_changed" = "1" ]')]
-        shell = shell.replace("${{ steps.pr.outputs.mergebase }}", "base").replace(
-            "${{ steps.pr.outputs.sha }}", "head"
-        )
+        self.assertNotIn("${{", shell)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "gate/scripts").mkdir(parents=True)
@@ -1210,7 +1210,8 @@ class ShippedWorkflow(unittest.TestCase):
                     child = subprocess.run(
                         ["bash", "-euo", "pipefail", "-c", "pins_known=1\n" + shell],
                         cwd=root,
-                        env=dict(os.environ, SOURCE_CANDIDATE="true", PIN_MODE=mode, GITHUB_ENV=str(output)),
+                        env=dict(os.environ, SOURCE_CANDIDATE="true", PIN_MODE=mode, GITHUB_ENV=str(output),
+                                 SCOPE_MERGEBASE="base", SCOPE_HEAD="head"),
                         capture_output=True,
                         text=True,
                     )
@@ -1246,15 +1247,7 @@ class ShippedWorkflow(unittest.TestCase):
 
     def test_source_restricted_paths_cannot_inherit_a_legacy_bors_waiver(self):
         shell = self.step("Report build and bump-guard statuses to the PR head commit")["run"]
-        values = {
-            "env.SCOPE_OK": "1",
-            "env.PINS_KNOWN": "1",
-            "env.OUT_OF_SCOPE": "1",
-            "env.IS_BATCH": "true",
-            "steps.build.outcome": "success",
-            "inputs.lean_root": "Math",
-        }
-        shell = re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda match: values.get(match[1], ""), shell)
+        self.assertNotIn("${{", shell)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "gate/scripts").mkdir(parents=True)
@@ -1268,6 +1261,12 @@ class ShippedWorkflow(unittest.TestCase):
                 OUT_OF_SCOPE="1",
                 SCOPE_OK="1",
                 SOURCE_SIZE_POLICY_COMPLETE="1",
+                PINS_KNOWN="1",
+                LEAN_ROOT="Math",
+                STATUS_SHA="", STATUS_PR="", STATUS_BASE_REF="",
+                SOURCE_FETCH_OUTCOME="", IMPORT_HEADERS_OUTCOME="", DOT_NOTATION_OUTCOME="",
+                SANDBOX_BUILD_OUTCOME="success", BUILD_OUTCOME="success",
+                SHIM_COVERAGE_OUTCOME="", SHIM_EXPIRY_OUTCOME="",
                 RAW_HEAD="a" * 40,
                 CAPTURED_BASE="b" * 40,
                 CANDIDATE_MODE="frozen-candidate",

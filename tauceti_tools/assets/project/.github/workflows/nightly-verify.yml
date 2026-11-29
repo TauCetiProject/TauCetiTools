@@ -392,12 +392,15 @@ jobs:
       # next step, which is why this is a step of its own.
       - name: Confirm the reference workspace really restored from the cache
         id: restored
+        env:
+          CACHE_ENABLED: ${{ steps.refcfg.outputs.enabled }}
+          RESTORE_OUTCOME: ${{ steps.restore.outcome }}
         run: |
           set -euo pipefail
-          if [ "${{ steps.refcfg.outputs.enabled }}" != "true" ]; then
+          if [ "$CACHE_ENABLED" != "true" ]; then
             echo "restored=false" >> "$GITHUB_OUTPUT"
             echo "why=the Lake cache endpoints are not configured" >> "$GITHUB_OUTPUT"
-          elif [ "${{ steps.restore.outcome }}" != "success" ]; then
+          elif [ "$RESTORE_OUTCOME" != "success" ]; then
             # `outcome` is the pre-continue-on-error result. Without this, a fetch that died
             # after leaving a partial cache but before writing its fallback flags would look
             # like a successful restore, and Lake rebuilding the gaps would look like agreement.
@@ -470,16 +473,20 @@ jobs:
       - name: Compare the two builds
         id: compare
         if: ${{ !cancelled() }}
+        env:
+          RESTORED: ${{ steps.restored.outputs.restored }}
+          RESTORED_WHY: ${{ steps.restored.outputs.why }}
+          REFERENCE_BUILD_OUTCOME: ${{ steps.reference_build.outcome }}
         run: |
           set -euo pipefail
-          if [ "${{ steps.restored.outputs.restored }}" != "true" ]; then
+          if [ "$RESTORED" != "true" ]; then
             {
               echo "status=inconclusive"
-              echo "detail=nothing was compared: ${{ steps.restored.outputs.why }}"
+              echo "detail=nothing was compared: $RESTORED_WHY"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [ "${{ steps.reference_build.outcome }}" != "success" ]; then
+          if [ "$REFERENCE_BUILD_OUTCOME" != "success" ]; then
             {
               echo "status=inconclusive"
               echo "detail=the cache-restored build failed, which is itself what a poisoned or incomplete artifact looks like"

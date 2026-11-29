@@ -151,15 +151,14 @@ class LintScopeTest(unittest.TestCase):
                            if s.get("name", "").startswith("Scope guard"))
                 run = run[:run.index("# Whether THIS")]
                 event = env.get("EVENT", "repository_dispatch")
-                run = (run.replace("${{ env.IS_BATCH }}", "true" if event in self.BATCH_EVENTS else "false")
-                          .replace("${{ github.event_name }}", event)
-                          .replace("${{ github.event.action }}", "tauceti-bors-staging" if event == "repository_dispatch" else "")
-                          .replace("${{ github.repository }}", "o/r")
-                          .replace("${{ inputs.lean_root }}", "TauCeti")
-                          .replace("${{ steps.pr.outputs.num }}", "12"))
+                self.assertNotIn("${{", run)
                 (d / "gate").symlink_to(ROOT, target_is_directory=True)
                 (d / "pr").symlink_to(checkout, target_is_directory=True)
-                full_env.update({"MERGEBASE_EXACT": "1", "SCOPE_BASE": base, "SCOPE_HEAD": head,
+                full_env.update({"IS_BATCH": "true" if event in self.BATCH_EVENTS else "false",
+                                 "EVENT_NAME": event,
+                                 "EVENT_ACTION": "tauceti-bors-staging" if event == "repository_dispatch" else "",
+                                 "REPOSITORY": "o/r", "LEAN_ROOT": "TauCeti", "SCOPE_NUM": "12",
+                                 "MERGEBASE_EXACT": "1", "SCOPE_BASE": base, "SCOPE_HEAD": head,
                                  "PR_HEAD_REF": "", "PR_HEAD_REPO": "", "PR_USER": "", **env})
                 command = ["bash", "-euo", "pipefail", "-c", run]
                 github_env.touch()
@@ -785,8 +784,8 @@ class PrBuildWiringTest(unittest.TestCase):
             (d / "unmatched.txt").write_text("")
             github_env = d / "env"
             out = subprocess.run(
-                ["bash", "-c", run.replace("${{ env.IS_BATCH }}", "true")],
-                env={**os.environ, "GITHUB_ENV": str(github_env), "LINT_SCOPE_DIR": str(d),
+                ["bash", "-c", run],
+                env={**os.environ, "GITHUB_ENV": str(github_env), "LINT_SCOPE_DIR": str(d), "IS_BATCH": "true",
                      "LINT_ONLY_MODULES": str(d / "modules.txt"), "BUMP": "0"},
                 capture_output=True, text=True)
             self.assertEqual(out.returncode, 0, out.stderr)
@@ -804,9 +803,7 @@ class PrBuildWiringTest(unittest.TestCase):
         start = run.index("repair_pr=0")
         end = run.index('elif [ -n "$files" ]; then', start)
         block = run[start:end] + "fi\necho \"repair_pr=$repair_pr\"\n"
-        block = (block.replace("${{ github.event_name }}", event)
-                      .replace("${{ github.repository }}", "o/r")
-                      .replace("${{ steps.pr.outputs.num }}", "12"))
+        self.assertNotIn("${{", block)
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d)
             helper = d / "github_api.py"
@@ -819,6 +816,7 @@ class PrBuildWiringTest(unittest.TestCase):
             out = subprocess.run(
                 ["bash", "-c", f"set -uo pipefail\nfiles={shlex.quote(files)}\n{block}"],
                 env={**os.environ, "GITHUB_ENV": str(github_env),
+                     "EVENT_NAME": event, "EVENT_ACTION": "", "REPOSITORY": "o/r", "SCOPE_NUM": "12",
                      "PR_HEAD_REF": "", "PR_HEAD_REPO": "", "PR_USER": "", **(env or {})},
                 capture_output=True, text=True)
             self.assertEqual(out.returncode, 0, out.stderr)
