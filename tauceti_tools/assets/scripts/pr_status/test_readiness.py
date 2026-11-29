@@ -482,7 +482,7 @@ class SelfTestedDiffGuards(unittest.TestCase):
                                       (readiness.SCOPE_UNMEASURED, "DIFF_UNKNOWN"),
                                       (readiness.SCOPE_NEW_FILE, "NEWFILE_TOO_LONG"),
                                       (readiness.SCOPE_CONTENT, "CONTENT_FORBIDDEN")):
-            self.assertIn(f'"${{{{ env.{variable} }}}}" = "1" ]; then\n'
+            self.assertIn(f'"${{{variable}:-}}" = "1" ]; then\n'
                           f'            sc_state=failure; sc_desc="{description}"', text)
 
     def assess(self, guards, statuses=None, labels=("self-tested",), comments=None, patch_api=True):

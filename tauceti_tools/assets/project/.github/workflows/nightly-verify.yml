@@ -392,12 +392,15 @@ jobs:
       # next step, which is why this is a step of its own.
       - name: Confirm the reference workspace really restored from the cache
         id: restored
+        env:
+          CACHE_ENABLED: ${{ steps.refcfg.outputs.enabled }}
+          RESTORE_OUTCOME: ${{ steps.restore.outcome }}
         run: |
           set -euo pipefail
-          if [ "${{ steps.refcfg.outputs.enabled }}" != "true" ]; then
+          if [ "$CACHE_ENABLED" != "true" ]; then
             echo "restored=false" >> "$GITHUB_OUTPUT"
             echo "why=the Lake cache endpoints are not configured" >> "$GITHUB_OUTPUT"
-          elif [ "${{ steps.restore.outcome }}" != "success" ]; then
+          elif [ "$RESTORE_OUTCOME" != "success" ]; then
             # `outcome` is the pre-continue-on-error result. Without this, a fetch that died
             # after leaving a partial cache but before writing its fallback flags would look
             # like a successful restore, and Lake rebuilding the gaps would look like agreement.
@@ -441,6 +444,13 @@ jobs:
           # would let candidate code drop a `lake` or `bash` earlier on PATH than the real one and
           # have the later audits run it. The explicit PATH below is the other half of that: it
           # never contains a directory the sandbox can write.
+          # Code the restored artifacts run can print anything: no workflow commands until it exits.
+          # The runner reads stderr separately from stdout, so join them to keep the order.
+          exec 2>&1
+          stop_token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+          [[ "$stop_token" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::could not draw a stop-commands token"; exit 1; }
+          echo "::stop-commands::$stop_token"
+          rc=0
           env -i /usr/bin/bwrap --tmpfs / \
             --ro-bind /usr /usr --ro-bind /etc /etc \
             --symlink usr/bin /bin --symlink usr/sbin /sbin \
@@ -458,7 +468,9 @@ jobs:
             --chdir "$PWD/reference" \
             --unshare-user --unshare-ipc --unshare-pid --unshare-net --unshare-uts \
             --unshare-cgroup --disable-userns --die-with-parent --new-session \
-            -- bash -euo pipefail -c 'export TMPDIR="$PWD/.lake/tmp" && exec lake build'
+            -- bash -euo pipefail -c 'export TMPDIR="$PWD/.lake/tmp" && exec lake build' || rc=$?
+          echo "::$stop_token::"
+          exit "$rc"
 
       # Outside the sandbox: the digests must be taken by code the build could not touch.
       - name: Record what the cache-restored build produced
@@ -470,16 +482,20 @@ jobs:
       - name: Compare the two builds
         id: compare
         if: ${{ !cancelled() }}
+        env:
+          RESTORED: ${{ steps.restored.outputs.restored }}
+          RESTORED_WHY: ${{ steps.restored.outputs.why }}
+          REFERENCE_BUILD_OUTCOME: ${{ steps.reference_build.outcome }}
         run: |
           set -euo pipefail
-          if [ "${{ steps.restored.outputs.restored }}" != "true" ]; then
+          if [ "$RESTORED" != "true" ]; then
             {
               echo "status=inconclusive"
-              echo "detail=nothing was compared: ${{ steps.restored.outputs.why }}"
+              echo "detail=nothing was compared: $RESTORED_WHY"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [ "${{ steps.reference_build.outcome }}" != "success" ]; then
+          if [ "$REFERENCE_BUILD_OUTCOME" != "success" ]; then
             {
               echo "status=inconclusive"
               echo "detail=the cache-restored build failed, which is itself what a poisoned or incomplete artifact looks like"

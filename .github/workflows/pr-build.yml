@@ -360,6 +360,11 @@ jobs:
       tested-sha: ${{ steps.integration.outputs.tested_sha }}
       tested-tree: ${{ steps.integration.outputs.tested_tree }}
     env:
+      # Scripts read the caller's inputs, step outputs and event fields from the environment and
+      # never through `${{ }}` inside `run:`, so no value can become shell syntax. The Resolve PR
+      # head step checks these two against a name pattern before anything uses them.
+      LEAN_ROOT: ${{ inputs.lean_root }}
+      ROADMAP_DIR: ${{ inputs.roadmap_dir }}
       BWRAP_VER: 0.9.0-1build1
       BWRAP_DEB_SHA256: dde30d1f24da50446d647ed504ec8dc5a714f171974d054c70a589b48ba38b48
       BWRAP_SHA256: 3e33f8255e1411ada346db27028c25ef5ba4fa3327754a2321ea4c8732a3bc10
@@ -492,7 +497,21 @@ jobs:
           CI_SOURCE_HARNESS_SHA: ${{ job.workflow_sha }}
           CI_SOURCE_HARNESS_REF: ${{ job.workflow_ref }}
           CI_SOURCE_HARNESS_FILE: ${{ job.workflow_file_path }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          REPOSITORY: ${{ github.repository }}
+          MG_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          # Attacker-chosen strings: read them from the environment and check them before use.
+          EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT_PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          EVENT_PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          EVENT_PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
+          [[ "$LEAN_ROOT" =~ ^[A-Za-z][A-Za-z0-9_]*$ && "$ROADMAP_DIR" =~ ^[A-Za-z][A-Za-z0-9_]*$ ]] || {
+            echo "::error::lean_root and roadmap_dir must be plain Lean module names"; exit 1;
+          }
           if [ "${SOURCE_CANDIDATE:-false}" = true ]; then
             exec python3 -m tauceti_tools.ci_candidate_workflow resolve \
               --policy gate/.tauceti/ci-source.json --configuration gate/tauceti.toml \
@@ -500,23 +519,23 @@ jobs:
               --members-output "$RUNNER_TEMP/source-members.json" \
               --github-output "$GITHUB_OUTPUT" --github-env "$GITHUB_ENV"
           fi
-          if [ "${{ github.event_name }}" = "merge_group" ]; then
+          if [ "$EVENT_NAME" = "merge_group" ]; then
             # Build the COMBINED merge-group commit (current base + ALL batched PRs, squash-merged by
             # GitHub onto the gh-readonly-queue ref), not any single PR — so a batch is tested as a
             # whole. The combined commit lives in THIS repo, is checked out exactly below, and the
             # required `build` status lands on that merge-group commit.
-            REPO='${{ github.repository }}'
-            SHA='${{ github.event.merge_group.head_sha }}'
+            REPO="$REPOSITORY"
+            SHA="$MG_HEAD_SHA"
             # Use the IMMUTABLE base SHA the queue synthesized this group on — NOT the mutable `main`
-            # tip, which may have advanced since the group was formed. Building the batch's ${{ inputs.lean_root }}/
+            # tip, which may have advanced since the group was formed. Building the batch's $LEAN_ROOT/
             # as a different commit would test (and green-light) the wrong batch. This base_sha
             # drives the combined-diff scope compare and forward-bump policy input below.
-            BASE_REF='${{ github.event.merge_group.base_sha }}'
-            STATUS_SHA='${{ github.event.merge_group.head_sha }}'
+            BASE_REF="$MG_BASE_SHA"
+            STATUS_SHA="$MG_HEAD_SHA"
             NUM="merge-group"   # not a single PR; scope/diff use the combined base..head diff below
             AUTHOR=""           # author was checked before enqueue; strict config validation repeats below
-          elif [ "${{ github.event_name }}" = "repository_dispatch" ] && { [ "${{ github.event.action }}" = "tauceti-bors-staging" ] || [ "${{ github.event.action }}" = "tauceti-bors-attested" ]; }; then
-            REPO='${{ github.repository }}'
+          elif [ "$EVENT_NAME" = "repository_dispatch" ] && { [ "$EVENT_ACTION" = "tauceti-bors-staging" ] || [ "$EVENT_ACTION" = "tauceti-bors-attested" ]; }; then
+            REPO="$REPOSITORY"
             SHA="$BORS_HEAD_SHA"
             BASE_REF="$BORS_BASE_SHA"
             STATUS_SHA="$SHA"
@@ -537,7 +556,7 @@ jobs:
             NUM="$REQUESTED_PR"
             SHA="$MI_HEAD_SHA"
             BASE_REF="$MI_MAIN_SHA"
-            REPO='${{ github.repository }}'
+            REPO="$REPOSITORY"
             STATUS_SHA="$SHA"
             AUTHOR=""
             SOURCE="${MI_SOURCE:-github}"
@@ -547,24 +566,34 @@ jobs:
             # A Forgejo PR's number can name an unrelated GitHub PR, so the steps below that read a
             # GitHub PR by number (the large-refactor exemption, the lint-scope labels) skip it.
             [[ "$SOURCE" =~ ^(github|forgejo)$ ]] || { echo "::error::main-integration source must be github or forgejo"; exit 1; }
-          elif [ "${{ github.event_name }}" = "pull_request_target" ]; then
-            NUM='${{ github.event.pull_request.number }}'
-            SHA='${{ github.event.pull_request.head.sha }}'
-            REPO='${{ github.event.pull_request.head.repo.full_name }}'
-            BASE_REF='${{ github.event.pull_request.base.ref }}'
+          elif [ "$EVENT_NAME" = "pull_request_target" ]; then
+            NUM="$EVENT_PR_NUMBER"
+            SHA="$EVENT_PR_HEAD_SHA"
+            REPO="$EVENT_PR_HEAD_REPO"
+            BASE_REF="$EVENT_PR_BASE_REF"
             STATUS_SHA="$SHA"
-            AUTHOR='${{ github.event.pull_request.user.login }}'
+            AUTHOR="$EVENT_PR_AUTHOR"
           else
             NUM="$REQUESTED_PR"
             [[ "$NUM" =~ ^[1-9][0-9]*$ ]] || { echo "::error::invalid PR number"; exit 1; }
             # One response supplies all fields; jq never sees an error body.
-            metadata=$(python3 gate/scripts/github_api.py "repos/${{ github.repository }}/pulls/$NUM")
+            metadata=$(python3 gate/scripts/github_api.py "repos/$REPOSITORY/pulls/$NUM")
             IFS=$'\t' read -r SHA REPO BASE_REF AUTHOR < <(printf '%s' "$metadata" | jq -r '[.head.sha,.head.repo.full_name,.base.ref,.user.login] | @tsv')
             STATUS_SHA="$SHA"
           fi
           # Keep the known head available to the always-run status reporter even
           # when Git is unavailable. This does not authorize a build or guess a base.
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid head SHA"; exit 1; }
+          # Later steps receive these as outputs, so allow only the shapes GitHub gives them. A value
+          # of any other shape is dropped; the known head is still recorded below so the reporter
+          # can post the failure, but nothing is built.
+          invalid=""
+          [[ "$NUM" =~ ^([1-9][0-9]*|merge-group|bors-batch)$ ]] || { NUM=""; invalid+=" PR number"; }
+          [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { REPO=""; invalid+=" head repository"; }
+          # A base is a commit SHA or a branch name Git accepts; neither starts with `-`.
+          [[ "$BASE_REF" != -* ]] && git check-ref-format --branch "$BASE_REF" >/dev/null 2>&1 \
+            || { BASE_REF=""; invalid+=" base ref"; }
+          [[ -z "$AUTHOR" || "$AUTHOR" =~ ^[A-Za-z0-9_-]+(\[bot\])?$ ]] || { AUTHOR=""; invalid+=" author"; }
           {
             echo "num=$NUM"
             echo "source=${SOURCE:-github}"
@@ -574,10 +603,15 @@ jobs:
             echo "status_sha=$STATUS_SHA"
             echo "author=$AUTHOR"
           } >> "$GITHUB_OUTPUT"
+          if [ -n "$invalid" ]; then
+            echo 'INFRA=1' >> "$GITHUB_ENV"
+            echo "::error::unexpected characters in the event's${invalid}; reporting failure on the known head without building"
+            exit 1
+          fi
           # Fetch immutable identities through Git, not REST. No candidate
           # configuration/hooks execute; the authority-selected staging ref is
           # checked against H and B must be its ancestor before anything builds.
-          identity_args=(--repository '${{ github.repository }}' --head-repository "$REPO"
+          identity_args=(--repository "$REPOSITORY" --head-repository "$REPO"
             --head "$SHA" --base-ref "$BASE_REF" --store "$RUNNER_TEMP/ci-identity.git")
           if [ -n "${STAGING_REF:-}" ]; then identity_args+=(--staging-ref "$STAGING_REF"); fi
           if ! identity=$(python3 gate/scripts/ci_git.py resolve "${identity_args[@]}"); then
@@ -661,13 +695,18 @@ jobs:
           PR_USER: ${{ github.event.pull_request.user.login }}
           SCOPE_BASE: ${{ env.IS_BATCH == 'true' && steps.pr.outputs.base_ref || steps.pr.outputs.mergebase }}
           SCOPE_HEAD: ${{ steps.pr.outputs.sha }}
+          SCOPE_MERGEBASE: ${{ steps.pr.outputs.mergebase }}
+          SCOPE_NUM: ${{ steps.pr.outputs.num }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          REPOSITORY: ${{ github.repository }}
         run: |
           # Complete immutable diff, including removals, using workflow-pinned
           # tooling and an isolated object reader. A batch's validated base is exact;
           # ordinary PRs need an exact merge base to exclude unrelated main changes.
           # Missing objects/metadata or unsafe line-format filenames fail closed.
           scope_diff_available=1
-          if { [ "${{ env.IS_BATCH }}" != "true" ] && [ "${MERGEBASE_EXACT:-0}" != "1" ]; } \
+          if { [ "${IS_BATCH:-}" != "true" ] && [ "${MERGEBASE_EXACT:-0}" != "1" ]; } \
               || ! files=$(python3 gate/scripts/lint_scope_files.py \
                    pr "$SCOPE_BASE" "$SCOPE_HEAD" --policy); then
             files=""
@@ -676,11 +715,12 @@ jobs:
             echo "INFRA=1" >> "$GITHUB_ENV"
             echo "::warning::cannot determine the complete immutable scope — routing to human"
           fi
-          echo "changed files:"; echo "$files"
+          # File names are candidate text: none of them can be read as a workflow command.
+          echo "changed files:"; bash gate/scripts/without-workflow-commands.sh printf '%s\n' "$files"
           printf '%s\n' "$files" > "$RUNNER_TEMP/scope-files"
-          # The root ${{ inputs.lean_root }}.lean is allowed alongside ${{ inputs.lean_root }}/: it is the (intentionally
+          # The root $LEAN_ROOT.lean is allowed alongside $LEAN_ROOT/: it is the (intentionally
           # empty) library root, normally untouched, but a PR may edit it. Everything else
-          # outside ${{ inputs.lean_root }}/ (scripts/, .github/, arbitrary Lake config) routes to a human.
+          # outside $LEAN_ROOT/ (scripts/, .github/, arbitrary Lake config) routes to a human.
           # Candidate scripts are never used by the trusted harness, and a changed lakefile is
           # rejected before Lake executes, independently of this merge-policy status.
           # lake-manifest.json and lean-toolchain are also permitted, but ONLY as a
@@ -695,7 +735,7 @@ jobs:
           # BibTeX consumed only by the pages build, never by Lake or the harness, so nothing
           # here executes it. The rest of docbuild/ stays human-owned: lakefile.toml, the pin,
           # and the two generator scripts all feed the docs build itself.
-          # Two independent questions: does this reach outside ${{ inputs.lean_root }}/, and does it change the
+          # Two independent questions: does this reach outside $LEAN_ROOT/, and does it change the
           # Lake pins. They used to share an `elif`, so a PR doing both was only ever answered as
           # out-of-scope: BUMP stayed unset, check-bump.sh never ran, and the report step could
           # not tell that apart from a PR with no pin change at all — so it posted the required
@@ -705,17 +745,17 @@ jobs:
           # bot (lint-full.yml); its first build is the full lint that shows what to repair. Only
           # that exact shape is exempt from routing an empty diff to a human.
           repair_pr=0
-          if [ -z "$files" ] && { [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "${{ github.event.action }}" = "tauceti-bors-pr-approved" ]; }; then
+          if [ -z "$files" ] && { [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$EVENT_ACTION" = "tauceti-bors-pr-approved" ]; }; then
             # A dispatched rebuild (e.g. `gh workflow run pr-build.yml -f pr=N`) carries no PR payload.
             IFS=$'\t' read -r PR_HEAD_REF PR_HEAD_REPO PR_USER < <(python3 gate/scripts/github_api.py \
-              "repos/${{ github.repository }}/pulls/${{ steps.pr.outputs.num }}" \
+              "repos/$REPOSITORY/pulls/$SCOPE_NUM" \
               --jq '[.head.ref, .head.repo.full_name, .user.login] | @tsv') || true
           fi
           if [ -z "$files" ] \
-              && { [ "${{ github.event_name }}" = "pull_request_target" ] \
-                   || [ "${{ github.event_name }}" = "workflow_dispatch" ] \
-                   || [ "${{ github.event.action }}" = "tauceti-bors-pr-approved" ]; } \
-              && [ "$PR_HEAD_REPO" = "${{ github.repository }}" ] \
+              && { [ "$EVENT_NAME" = "pull_request_target" ] \
+                   || [ "$EVENT_NAME" = "workflow_dispatch" ] \
+                   || [ "$EVENT_ACTION" = "tauceti-bors-pr-approved" ]; } \
+              && [ "$PR_HEAD_REPO" = "$REPOSITORY" ] \
               && [[ "$PR_HEAD_REF" == lint-repair/* ]] \
               && [ "$PR_USER" = "tauceti-review-bot[bot]" ]; then
             repair_pr=1
@@ -729,7 +769,7 @@ jobs:
           elif [ -n "$files" ]; then
             # The allowed set is TauCetiTools' shared `ci_git.out_of_scope`, the same one
             # `lake lint` applies locally. If it cannot answer, fail closed to a human.
-            if ! outside=$(printf '%s\n' "$files" | python3 gate/scripts/ci_git.py scope --lean-root '${{ inputs.lean_root }}'); then
+            if ! outside=$(printf '%s\n' "$files" | python3 gate/scripts/ci_git.py scope --lean-root "$LEAN_ROOT"); then
               outside=""
               echo "INFRA=1" >> "$GITHUB_ENV"
               echo "::warning::cannot classify the changed paths — routing to human"
@@ -739,7 +779,7 @@ jobs:
                 echo "HUMAN_LAKEFILE=1" >> "$GITHUB_ENV"
               fi
               echo "OUT_OF_SCOPE=1" >> "$GITHUB_ENV"
-              echo "::warning::PR changes paths outside ${{ inputs.lean_root }}/ + Lake pins — its integration is still sandbox-built when its Lake config is attested, but merging needs human review"
+              echo "::warning::PR changes paths outside $LEAN_ROOT/ + Lake pins — its integration is still sandbox-built when its Lake config is attested, but merging needs human review"
             fi
           fi
           # Whether THIS pull request changes the Lake pins, asked of the immutable commit this
@@ -754,7 +794,7 @@ jobs:
           # change the pins" rather than "have the pins moved since this branch was cut".
           # ci_git.py resolve supplies the exact merge base or fails setup. This
           # guard preserves an unknown pin state if setup did not produce that identity.
-          if [ "${{ env.IS_BATCH }}" != "true" ] && [ "${{ env.MERGEBASE_EXACT }}" != "1" ]; then
+          if [ "${IS_BATCH:-}" != "true" ] && [ "${MERGEBASE_EXACT:-}" != "1" ]; then
             pins_known=0
             echo "::warning::merge base unresolved — pin state unknown"
           else
@@ -772,8 +812,8 @@ jobs:
             python3 gate/scripts/ci_git.py tree-entry --checkout pr --commit "$1" --path "$2"
           }
           for f in lake-manifest.json lean-toolchain; do
-            mb_entry=$(tree_entry "${{ steps.pr.outputs.mergebase }}" "$f") || mb_entry=""
-            head_entry=$(tree_entry "${{ steps.pr.outputs.sha }}" "$f") || head_entry=""
+            mb_entry=$(tree_entry "$SCOPE_MERGEBASE" "$f") || mb_entry=""
+            head_entry=$(tree_entry "$SCOPE_HEAD" "$f") || head_entry=""
             if [ -z "$mb_entry" ] || [ -z "$head_entry" ]; then
               pins_known=0
               echo "::warning::could not read the tree entry for $f — pin state unknown"
@@ -854,14 +894,15 @@ jobs:
           SIZE_PR: ${{ steps.pr.outputs.source == 'github' && steps.pr.outputs.num || '' }}
           GH_READ_TOKEN: ${{ steps.ci-api.outputs.read-token || github.token }}
           TAUCETI_GITHUB_READ_ROLE: ${{ steps.ci-api.outputs.read-role }}
+          REPOSITORY: ${{ github.repository }}
         run: |
           size=""
           exemption=()
           if [[ "$SIZE_PR" =~ ^[1-9][0-9]*$ ]]; then
-            exemption=(--large-refactor-pr "${{ github.repository }}#$SIZE_PR")
+            exemption=(--large-refactor-pr "$REPOSITORY#$SIZE_PR")
           fi
           if [ "${MERGEBASE_EXACT:-0}" = "1" ]; then
-            size=$(python3 gate/scripts/ci_git.py pr-guards --no-scope --lean-root '${{ inputs.lean_root }}' --checkout pr --base "$SIZE_BASE" --head "$SIZE_HEAD" "${exemption[@]}") || size=""
+            size=$(python3 gate/scripts/ci_git.py pr-guards --no-scope --lean-root "$LEAN_ROOT" --checkout pr --base "$SIZE_BASE" --head "$SIZE_HEAD" "${exemption[@]}") || size=""
           fi
           printf '%s\n' "$size" > "$RUNNER_TEMP/review-size.json"
           read -r adds dels files pins too_large < <(printf '%s' "$size" | jq -r \
@@ -975,13 +1016,17 @@ jobs:
 
       - name: Attest exact-head Lake configuration before executing Lake
         if: ${{ env.INFRA != '1' }}
+        env:
+          ATTEST_HEAD: ${{ steps.pr.outputs.sha }}
+          ATTEST_MERGEBASE: ${{ steps.pr.outputs.mergebase }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          if bash gate/scripts/attest-pr-config.sh \
-               mergebase pr '${{ steps.pr.outputs.sha }}' '${{ github.event_name }}' \
+          if bash gate/scripts/without-workflow-commands.sh bash gate/scripts/attest-pr-config.sh \
+               mergebase pr "$ATTEST_HEAD" "$EVENT_NAME" \
                "${MERGEBASE_EXACT:-0}" "${BUMP:-0}"; then
             echo "CONFIG_ATTESTED=1" >> "$GITHUB_ENV"
-            echo "Exact candidate Lake configuration attested against merge base ${{ steps.pr.outputs.mergebase }}."
+            echo "Exact candidate Lake configuration attested against merge base $ATTEST_MERGEBASE."
           else
             echo "CONFIG_BAD=1" >> "$GITHUB_ENV"
             echo "INFRA=1" >> "$GITHUB_ENV"
@@ -1193,14 +1238,15 @@ jobs:
         if: ${{ env.INFRA != '1' && env.IS_BATCH != 'true' }}
         env:
           TESTED_SHA: ${{ steps.integration.outputs.tested_sha }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           delta=0
           for pin in lake-manifest.json lean-toolchain; do
             cmp -s "base/$pin" "pr/$pin" || delta=1
           done
-          if ! bash gate/scripts/attest-pr-config.sh base pr "$TESTED_SHA" \
-               '${{ github.event_name }}' 1 "$delta"; then
+          if ! bash gate/scripts/without-workflow-commands.sh bash gate/scripts/attest-pr-config.sh base pr "$TESTED_SHA" \
+               "$EVENT_NAME" 1 "$delta"; then
             echo "CONFIG_BAD=1" >> "$GITHUB_ENV"
             echo "INFRA=1" >> "$GITHUB_ENV"
             exit 1
@@ -1209,32 +1255,32 @@ jobs:
       - name: Candidate source shape guard (reject symlinks)
         if: ${{ env.INFRA != '1' }}
         run: |
-          test -d pr/${{ inputs.lean_root }} && test ! -L pr/${{ inputs.lean_root }}
-          if find pr/${{ inputs.lean_root }} -type l -print | grep -q .; then
-            echo "::error::symlinks are not allowed under ${{ inputs.lean_root }}/"
+          test -d "pr/$LEAN_ROOT" && test ! -L "pr/$LEAN_ROOT"
+          if find "pr/$LEAN_ROOT" -type l -print | grep -q .; then
+            echo "::error::symlinks are not allowed under $LEAN_ROOT/"
             echo "SOURCE_REJECTED=1" >> "$GITHUB_ENV"
             exit 1
           fi
-          test -f pr/${{ inputs.lean_root }}.lean && test ! -L pr/${{ inputs.lean_root }}.lean
+          test -f "pr/$LEAN_ROOT.lean" && test ! -L "pr/$LEAN_ROOT.lean"
 
       - name: Prepare inherited Mathlib shim obligations
         if: ${{ env.INFRA != '1' }}
         run: |
           # Preserve obligations inherited from the captured integration base.
           base_shims="$RUNNER_TEMP/base-mathlib-shims.json"
-          if [ -f base/${{ inputs.lean_root }}/mathlib-shims.json ]; then
-            cp base/${{ inputs.lean_root }}/mathlib-shims.json "$base_shims"
+          if [ -f "base/$LEAN_ROOT/mathlib-shims.json" ]; then
+            cp "base/$LEAN_ROOT/mathlib-shims.json" "$base_shims"
             echo "BASE_SHIM_REGISTRY=$base_shims" >> "$GITHUB_ENV"
             echo "BASE_SHIM_ROOT=$(realpath base)" >> "$GITHUB_ENV"
             echo "SHIM_CHECK=1" >> "$GITHUB_ENV"
             # Integration sources outside the ordinary PR's complete diff are the base's, which
             # passed the full scan, so only changed sources and dropped registry entries are
             # rescanned. Batches and Lake-pin bumps keep the full scan.
-            if [ "${{ env.IS_BATCH }}" != "true" ] && [ "${BUMP:-0}" != "1" ] \
+            if [ "${IS_BATCH:-}" != "true" ] && [ "${BUMP:-0}" != "1" ] \
                && [ -f "$RUNNER_TEMP/scope-files" ]; then
               echo "SHIM_SCOPE_FILES=$RUNNER_TEMP/scope-files" >> "$GITHUB_ENV"
             fi
-          elif [ -f pr/${{ inputs.lean_root }}/mathlib-shims.json ]; then
+          elif [ -f "pr/$LEAN_ROOT/mathlib-shims.json" ]; then
             # A PR that introduces the registry has no inherited obligations, but its entries are
             # all new and must still be checked. An older PR containing neither copy predates the
             # mechanism and is left alone until it rebases onto a registry-bearing main.
@@ -1249,8 +1295,8 @@ jobs:
       - name: Import-boundary guard (${{ inputs.lean_root }}/ and ${{ inputs.lean_root }}.lean ⊬ roadmap/review)
         if: ${{ env.INFRA != '1' }}
         run: |
-          if grep -rIn -E '^[[:space:]]*import[[:space:]]+(${{ inputs.roadmap_dir }}|TauCetiReview)\b' pr/${{ inputs.lean_root }}/ pr/${{ inputs.lean_root }}.lean; then
-            echo "::error::${{ inputs.lean_root }}/ must not import ${{ inputs.roadmap_dir }} or TauCetiReview"
+          if bash gate/scripts/without-workflow-commands.sh grep -rIn -E "^[[:space:]]*import[[:space:]]+($ROADMAP_DIR|TauCetiReview)\\b" "pr/$LEAN_ROOT/" "pr/$LEAN_ROOT.lean"; then
+            echo "::error::$LEAN_ROOT/ must not import $ROADMAP_DIR or TauCetiReview"
             echo "SOURCE_REJECTED=1" >> "$GITHUB_ENV"
             exit 1
           fi
@@ -1259,7 +1305,7 @@ jobs:
         if: ${{ env.INFRA != '1' }}
         run: |
           # Exit 1 is a rejected source; any other failure means the check did not complete.
-          rc=0; python3 gate/scripts/check_source_options.py pr/${{ inputs.lean_root }}/ pr/${{ inputs.lean_root }}.lean || rc=$?
+          rc=0; bash gate/scripts/without-workflow-commands.sh python3 gate/scripts/check_source_options.py "pr/$LEAN_ROOT/" "pr/$LEAN_ROOT.lean" || rc=$?
           if [ "$rc" = 1 ]; then echo "SOURCE_REJECTED=1" >> "$GITHUB_ENV"; fi
           exit "$rc"
 
@@ -1280,7 +1326,7 @@ jobs:
           # The build can change .lake/package artifacts. Any later Lake/Lean
           # execution stays in a fresh PID/network namespace with no host grants.
           probe_mounts=(--ro-bind "$CI_SOURCE_OBJECTS" "$CI_SOURCE_OBJECTS")
-          if [ "${{ env.IS_BATCH }}" != "true" ]; then
+          if [ "${IS_BATCH:-}" != "true" ]; then
             for objects in "$(realpath "$PWD/pr-raw-head/.git/objects")" "$(realpath "$PWD/base/.git/objects")"; do
               probe_mounts+=(--ro-bind "$objects" "$objects")
             done
@@ -1292,7 +1338,8 @@ jobs:
           if [ -n "${SHIM_SCOPE_FILES:-}" ]; then
             probe_mounts+=(--ro-bind "$SHIM_SCOPE_FILES" "$SHIM_SCOPE_FILES")
           fi
-          env -i /usr/bin/bwrap --tmpfs / \
+          # Sandbox output is candidate output: no workflow commands until the sandbox exits.
+          bash gate/scripts/without-workflow-commands.sh env -i /usr/bin/bwrap --tmpfs / \
             --ro-bind /usr /usr --ro-bind /etc /etc \
             --symlink usr/bin /bin --symlink usr/sbin /sbin \
             --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
@@ -1306,7 +1353,7 @@ jobs:
             --unshare-user --unshare-ipc --unshare-pid --unshare-net --unshare-uts \
             --unshare-cgroup --disable-userns --die-with-parent --new-session \
             -- python3 "$PWD/gate/scripts/check-expired-mathlib-shims.py" \
-            --repo-root "$PWD/pr" --manifest "$PWD/pr/${{ inputs.lean_root }}/mathlib-shims.json" "${args[@]}"
+            --repo-root "$PWD/pr" --manifest "$PWD/pr/$LEAN_ROOT/mathlib-shims.json" "${args[@]}"
           rc=$?
           echo "SHIM_COVERAGE_RC=$rc" >> "$GITHUB_ENV"
           exit "$rc"
@@ -1333,7 +1380,7 @@ jobs:
         id: import_headers
         if: ${{ env.INFRA != '1' }}
         run: |
-          rc=0; python3 gate/scripts/check-imports.py --root pr \
+          rc=0; bash gate/scripts/without-workflow-commands.sh python3 gate/scripts/check-imports.py --root pr \
             --lean "$(cd pr && elan which lean)" || rc=$?
           if [ "$rc" = 1 ]; then echo "SOURCE_REJECTED=1" >> "$GITHUB_ENV"; fi
           exit "$rc"
@@ -1484,7 +1531,7 @@ jobs:
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/lint-scope"
-          bash gate/scripts/lint-scope.sh "$out"
+          bash gate/scripts/without-workflow-commands.sh bash gate/scripts/lint-scope.sh "$out"
           echo "LINT_SCOPE_DIR=$out" >> "$GITHUB_ENV"
 
       # Ordinary PRs run a fast preflight on declarations in changed modules only.
@@ -1497,7 +1544,7 @@ jobs:
         if: ${{ env.INFRA != '1' }}
         run: |
           set -euo pipefail
-          if [ -n "${LINT_ONLY_MODULES:-}" ] && [ "${{ env.IS_BATCH }}" != "true" ] \
+          if [ -n "${LINT_ONLY_MODULES:-}" ] && [ "${IS_BATCH:-}" != "true" ] \
              && [ "${BUMP:-0}" != "1" ] && [ -f "$LINT_ONLY_MODULES" ] \
              && [ -f "$LINT_SCOPE_DIR/unmatched.txt" ] && [ ! -s "$LINT_SCOPE_DIR/unmatched.txt" ]; then
             echo "LINT_CHANGED_ONLY=1" >> "$GITHUB_ENV"
@@ -1530,12 +1577,12 @@ jobs:
         continue-on-error: ${{ env.IS_BATCH == 'true' }}
         run: |
           rc=0
-          python3 gate/scripts/lint-dot-notation.py \
+          bash gate/scripts/without-workflow-commands.sh python3 gate/scripts/lint-dot-notation.py \
             --context-cache ".ci-dot-notation-context/context.json" \
             --baseline gate/scripts/lint-dot-notation-baseline.txt \
             --mathlib-root pr/.lake/packages/mathlib/Mathlib \
-            --source-root pr/${{ inputs.lean_root }} \
-            ${DOT_ONLY_MODULES:+--only-modules "$DOT_ONLY_MODULES" --base-source-root base/${{ inputs.lean_root }}} || rc=$?
+            --source-root "pr/$LEAN_ROOT" \
+            ${DOT_ONLY_MODULES:+--only-modules "$DOT_ONLY_MODULES" --base-source-root "base/$LEAN_ROOT"} || rc=$?
           # Exit 1 reports new findings; 2 means the lint could not run.
           if [ "$rc" = 1 ]; then echo "SOURCE_REJECTED=1" >> "$GITHUB_ENV"; fi
           exit "$rc"
@@ -1573,14 +1620,14 @@ jobs:
               echo "LAKE_RESTORE_ARTIFACTS=true"
               echo "TAUCETI_CACHE_ENABLED=1"
             } >> "$GITHUB_ENV"
-            echo "::notice::Lake artifact cache enabled — will fetch ${{ inputs.lean_root }}'s oleans and build incrementally"
+            echo "::notice::Lake artifact cache enabled — will fetch $LEAN_ROOT's oleans and build incrementally"
           else
-            echo "::notice::Lake artifact cache not configured — building ${{ inputs.lean_root }}/ from scratch (set the LAKE_CACHE_*_PUBLIC repo variables to enable)"
+            echo "::notice::Lake artifact cache not configured — building $LEAN_ROOT/ from scratch (set the LAKE_CACHE_*_PUBLIC repo variables to enable)"
           fi
           # A merge-group head is the exact commit GitHub will land. Stage its outputs after every
           # sandboxed audit so the required build can wait for publication. A per-PR
           # source request is not a landing candidate, so its trusted bootstrap disables staging.
-          if [ "${{ env.IS_BATCH }}" = "true" ] \
+          if [ "${IS_BATCH:-}" = "true" ] \
              && { [ "${SOURCE_CANDIDATE:-false}" != true ] || [ "${CI_SOURCE_STAGE_CACHE:-true}" != false ]; } \
              && [ -n "$S3_ARTIFACT_ENDPOINT" ] && [ -n "$S3_REVISION_ENDPOINT" ]; then
             echo "STAGE_LAKE_CACHE=1" >> "$GITHUB_ENV"
@@ -1709,7 +1756,7 @@ jobs:
           CI_RESOURCE_EXPERIMENT: ${{ vars.CI_RESOURCE_EXPERIMENT }}
           # The sandboxed build is always offline: never let Lake reach out to a remote
           # cache from inside the sandbox. When the artifact cache is enabled above, it
-          # restores ${{ inputs.lean_root }}'s oleans purely from the locally-populated $LAKE_CACHE_DIR; when it is
+          # restores the Lean root's oleans purely from the locally-populated $LAKE_CACHE_DIR; when it is
           # not, this is a normal full build. Either way, no network from in here.
           LAKE_NO_CACHE: "true"
           CI_RESOURCE_WORKFLOW_SHA: ${{ github.workflow_sha }}
@@ -1733,7 +1780,7 @@ jobs:
           # Frozen candidates also borrow the complete source store. Bind only
           # objects, at the canonical paths recorded by the trusted Git helpers.
           object_mounts=(--ro-bind "$CI_SOURCE_OBJECTS" "$CI_SOURCE_OBJECTS")
-          if [ "${{ env.IS_BATCH }}" != "true" ]; then
+          if [ "${IS_BATCH:-}" != "true" ]; then
             for objects in "$(realpath "$PWD/pr-raw-head/.git/objects")" "$(realpath "$PWD/base/.git/objects")"; do
               object_mounts+=(--ro-bind "$objects" "$objects")
             done
@@ -1764,15 +1811,22 @@ jobs:
           # bwrap --die-with-parent ends the sandbox when the limit stops the process tree above it.
           time_limit=()
           timeout_marker="$RUNNER_TEMP/hosted-build-timeout"
-          if [ "$SANDBOX_PHASE" = build ]; then rm -f "$timeout_marker"; fi
+          # The build's thread-exhaustion verdict, kept like the timeout verdict in a host-only file
+          # outside the sandbox's mounts rather than in a step output.
+          threads_marker="$RUNNER_TEMP/thread-exhaustion"
+          if [ "$SANDBOX_PHASE" = build ]; then rm -f "$timeout_marker" "$threads_marker"; fi
           if [ "$SANDBOX_PHASE" = build ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] && [ "${IS_BATCH:-}" != true ]; then
             limit_minutes="${HOSTED_BUILD_TIMEOUT_MINUTES:-120}"
             [[ "$limit_minutes" =~ ^[0-9]{1,4}$ ]] || limit_minutes=120
             limit_minutes=$(( 10#$limit_minutes < 30 ? 30 : 10#$limit_minutes > 330 ? 330 : 10#$limit_minutes ))
             time_limit=(timeout --kill-after=2m "${limit_minutes}m")
           fi
+          attested_build=""
+          if [ "${ATTESTED:-}" = true ]; then attested_build=1; fi
+          # Everything the sandbox prints is candidate output, so the runner reads none of it as a
+          # workflow command (a step output, a mask, an annotation) until the sandbox has exited.
           phase_started=$SECONDS
-          "${time_limit[@]}" "${progress_observer[@]}" "${resource_observer[@]}" env -i /usr/bin/bwrap --tmpfs / \
+          bash gate/scripts/without-workflow-commands.sh "${time_limit[@]}" "${progress_observer[@]}" "${resource_observer[@]}" env -i /usr/bin/bwrap --tmpfs / \
             --ro-bind /usr /usr --ro-bind /etc /etc \
             --symlink usr/bin /bin --symlink usr/sbin /sbin \
             --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
@@ -1802,7 +1856,7 @@ jobs:
             --setenv STAGE_LAKE_CACHE "${STAGE_LAKE_CACHE:-}" \
             --setenv IS_BATCH "${IS_BATCH:-}" \
             --setenv SHARED_TREE_HIT "${SHARED_TREE_HIT:-}" \
-            --setenv ATTESTED_BUILD "${{ env.ATTESTED == 'true' && '1' || '' }}" \
+            --setenv ATTESTED_BUILD "$attested_build" \
             --setenv CI_RESOURCE_TESTED_HEAD "${CI_RESOURCE_TESTED_HEAD:-}" \
             --setenv CI_RESOURCE_TESTED_BASE "${CI_RESOURCE_TESTED_BASE:-}" \
             --setenv CI_RESOURCE_TESTED_COMMIT "${CI_RESOURCE_TESTED_COMMIT:-}" \
@@ -1816,11 +1870,11 @@ jobs:
           # The build phase exits 75 only when thread_exhaustion.py found that the host ran out of
           # threads and nothing else failed; the report step then posts an infrastructure failure.
           if [ "${phase_status:-0}" = 75 ] && [ "$SANDBOX_PHASE" = build ]; then
-            echo 'infra=thread-exhaustion' >> "$GITHUB_OUTPUT"
+            echo thread-exhaustion > "$threads_marker"
           fi
           # The limit stopped the build when `timeout` reports it (124, or 137 after the kill) and the
           # whole limit has elapsed, so candidate code cannot claim it without using the time. The
-          # verdict goes to a host-only file, never a step output, which candidate output could set.
+          # verdict goes to a host-only file, never a step output.
           if [ "${#time_limit[@]}" -gt 0 ] && { [ "${phase_status:-0}" = 124 ] || [ "${phase_status:-0}" = 137 ]; } \
              && [ $(( SECONDS - phase_started )) -ge $(( limit_minutes * 60 - 5 )) ]; then
             echo "::error::the build ran past the ${limit_minutes}-minute time limit for GitHub-hosted runners and was stopped; this is an infrastructure failure, and CI recovery retries it once"
@@ -1946,10 +2000,12 @@ jobs:
         if: ${{ !cancelled() && env.IS_BATCH == 'true' && env.STAGE_LAKE_CACHE == '1' && steps.build.outcome == 'success' }}
         run: |
           set -euo pipefail
-          python3 gate/scripts/lake_cache_publish.py stage pr/.lake/publication-stage "$RUNNER_TEMP/lake-cache-staging"
+          # The staged tree was written inside the sandbox, so what these print about it is candidate
+          # output: no workflow commands from it (this step's outputs drive publication).
+          bash gate/scripts/without-workflow-commands.sh python3 gate/scripts/lake_cache_publish.py stage pr/.lake/publication-stage "$RUNNER_TEMP/lake-cache-staging"
           test -s "$RUNNER_TEMP/lake-cache-staging/outputs.jsonl"
           # Five artifacts, which the publisher downloads at once (see lake_cache_publish.py split).
-          python3 gate/scripts/lake_cache_publish.py split "$RUNNER_TEMP/lake-cache-staging" \
+          bash gate/scripts/without-workflow-commands.sh python3 gate/scripts/lake_cache_publish.py split "$RUNNER_TEMP/lake-cache-staging" \
             "$RUNNER_TEMP/lake-cache-staging-parts" --parts 5
           TOOLCHAIN="$(cat pr/lean-toolchain)"
           case "$TOOLCHAIN" in
@@ -2032,7 +2088,7 @@ jobs:
           # The build can change .lake/package artifacts. Any later Lake/Lean
           # execution stays in a fresh PID/network namespace with no host grants.
           probe_mounts=(--ro-bind "$CI_SOURCE_OBJECTS" "$CI_SOURCE_OBJECTS")
-          if [ "${{ env.IS_BATCH }}" != "true" ]; then
+          if [ "${IS_BATCH:-}" != "true" ]; then
             for objects in "$(realpath "$PWD/pr-raw-head/.git/objects")" "$(realpath "$PWD/base/.git/objects")"; do
               probe_mounts+=(--ro-bind "$objects" "$objects")
             done
@@ -2044,7 +2100,8 @@ jobs:
           if [ -n "${SHIM_SCOPE_FILES:-}" ]; then
             probe_mounts+=(--ro-bind "$SHIM_SCOPE_FILES" "$SHIM_SCOPE_FILES")
           fi
-          env -i /usr/bin/bwrap --tmpfs / \
+          # Sandbox output is candidate output: no workflow commands until the sandbox exits.
+          bash gate/scripts/without-workflow-commands.sh env -i /usr/bin/bwrap --tmpfs / \
             --ro-bind /usr /usr --ro-bind /etc /etc \
             --symlink usr/bin /bin --symlink usr/sbin /sbin \
             --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
@@ -2058,7 +2115,7 @@ jobs:
             --unshare-user --unshare-ipc --unshare-pid --unshare-net --unshare-uts \
             --unshare-cgroup --disable-userns --die-with-parent --new-session \
             -- python3 "$PWD/gate/scripts/check-expired-mathlib-shims.py" \
-            --repo-root "$PWD/pr" --manifest "$PWD/pr/${{ inputs.lean_root }}/mathlib-shims.json" "${args[@]}"
+            --repo-root "$PWD/pr" --manifest "$PWD/pr/$LEAN_ROOT/mathlib-shims.json" "${args[@]}"
           rc=$?
           echo "SHIM_EXPIRY_RC=$rc" >> "$GITHUB_ENV"
           exit "$rc"
@@ -2099,7 +2156,25 @@ jobs:
           SCOPE_PR: ${{ steps.pr.outputs.num }}
           SCOPE_EVENT: ${{ github.event.action }}
           SCOPE_BATCH: ${{ github.event.client_payload.batch_id }}
+          STATUS_SHA: ${{ steps.pr.outputs.status_sha }}
+          STATUS_PR: ${{ steps.pr.outputs.num }}
+          STATUS_BASE_REF: ${{ steps.pr.outputs.base_ref }}
+          # Outcomes are GitHub's own (success, failure, cancelled, skipped or empty).
+          SOURCE_FETCH_OUTCOME: ${{ steps.source_fetch.outcome }}
+          IMPORT_HEADERS_OUTCOME: ${{ steps.import_headers.outcome }}
+          DOT_NOTATION_OUTCOME: ${{ steps.dot_notation.outcome }}
+          SANDBOX_BUILD_OUTCOME: ${{ steps.sandbox_build.outcome }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          SHIM_COVERAGE_OUTCOME: ${{ steps.shim_coverage.outcome }}
+          SHIM_EXPIRY_OUTCOME: ${{ steps.shim_expiry.outcome }}
         run: |
+          # Every value below comes from the environment, never from an expression in this script:
+          # this step holds the status credentials, and a value pasted into the script would run as
+          # shell. The identifiers that reach ci_status.py are checked against their shapes first.
+          [[ "$STATUS_SHA" =~ ^[0-9a-f]{40}$ ]] || STATUS_SHA=""
+          [[ "$STATUS_PR" =~ ^([1-9][0-9]*|merge-group|bors-batch)$ ]] || STATUS_PR=""
+          [[ "$STATUS_BASE_REF" != -* ]] && git check-ref-format --branch "$STATUS_BASE_REF" >/dev/null 2>&1 || STATUS_BASE_REF=""
+
           # Posting the three statuses is deliberately NOT all-or-nothing. These are three
           # sequential API calls under `set -e`: a single transient error on an early one used to
           # abort the step and leave the commit with a partial set. A MISSING required status is
@@ -2146,10 +2221,10 @@ jobs:
             fi
             # Save every result before the first write. The status-only retry
             # workflow replays these records without rerunning the build.
-            args=(post --record-only --sha '${{ steps.pr.outputs.status_sha }}'
+            args=(post --record-only --sha "$STATUS_SHA"
               --context "$ctx" --state "$st" --description "$dsc")
             if [ "$IS_BATCH" != true ]; then
-              args+=(--pr '${{ steps.pr.outputs.num }}' --base-ref '${{ steps.pr.outputs.base_ref }}')
+              args+=(--pr "$STATUS_PR" --base-ref "$STATUS_BASE_REF")
             fi
             if [ "$ctx" = scope ] && [ "$st" = success ] && [ "${OUT_OF_SCOPE:-}" = 1 ] && [ "$MERGE_BACKEND" = bors ]; then
               args+=(--scope-approval-base "$TESTED_SCOPE_BASE")
@@ -2168,14 +2243,14 @@ jobs:
           # only when a manifest/toolchain change failed that validator; anything else (no pin
           # change, or a validated forward bump) is a pass. Posting it from this job also means
           # both required statuses land together for the queue service's admission policy.
-          if [ "${{ env.BUMP_BAD }}" = "1" ]; then
+          if [ "${BUMP_BAD:-}" = "1" ]; then
             bg_state=failure; bg_desc="Lake pin change is not a validated forward bump — needs human review"
-          elif [ "${{ env.BUMP }}" = "1" ] && [ "${{ env.BUMP_VALIDATED }}" != "1" ]; then
+          elif [ "${BUMP:-}" = "1" ] && [ "${BUMP_VALIDATED:-}" != "1" ]; then
             # The pins changed and the validator never got to run — the build was abandoned
             # earlier for some unrelated reason. Knowing a bump is present is not knowing it is
             # a safe one, so do not say it is.
             bg_state=failure; bg_desc="Lake pin change was not validated — the build did not get that far; re-run pr-build"
-          elif [ "${{ env.PINS_KNOWN }}" != "1" ]; then
+          elif [ "${PINS_KNOWN:-}" != "1" ]; then
             # The pin state could not be established: an unresolved merge base, an unreadable
             # tree entry, or a pin path that is not an ordinary file. Neither "validated" nor
             # "no pin change" is something this run knows, so assert neither. Kept separate from
@@ -2183,7 +2258,7 @@ jobs:
             # pins — a conflict, a moved head — and keying off it would tell a merely conflicting
             # pull request that its pin state was unknown when it is perfectly well known.
             bg_state=failure; bg_desc="could not determine whether the Lake pins changed — re-run pr-build"
-          elif [ "${{ env.HUMAN_LAKEFILE }}" = "1" ]; then
+          elif [ "${HUMAN_LAKEFILE:-}" = "1" ]; then
             bg_state=success; bg_desc="lakefile is human-owned; pin policy passed, but candidate config was not executed"
           else
             bg_state=success; bg_desc="validated forward Lake pin bump (or no pin change)"
@@ -2202,52 +2277,52 @@ jobs:
           # a useful build because all harness code is workflow-pinned. A lakefile edit or invalid
           # pin is never executed and therefore reports a required failure rather than pretending
           # that a different configuration built.
-          if [ "${{ env.INTEGRATION_CONFLICT }}" = "1" ]; then
+          if [ "${INTEGRATION_CONFLICT:-}" = "1" ]; then
             state=failure; desc="integration with captured main conflicts; the PR needs a rebase onto main, see H/B in run"
-          elif [ "${{ env.INTEGRATION_BAD }}" = "1" ]; then
+          elif [ "${INTEGRATION_BAD:-}" = "1" ]; then
             state=failure; desc="build not run — integration preparation failed; see H/B diagnostics in run"
-          elif [ "${{ env.CONFIG_BAD }}" = "1" ]; then
+          elif [ "${CONFIG_BAD:-}" = "1" ]; then
             state=failure; desc="build not run — candidate Lake configuration failed trusted attestation"
-          elif [ "${{ env.BUMP_BAD }}" = "1" ] || [ "${{ env.INFRA }}" = "1" ] \
-             || [ "${{ env.TOO_LARGE }}" = "1" ] || [ "${{ env.DIFF_UNKNOWN }}" = "1" ]; then
+          elif [ "${BUMP_BAD:-}" = "1" ] || [ "${INFRA:-}" = "1" ] \
+             || [ "${TOO_LARGE:-}" = "1" ] || [ "${DIFF_UNKNOWN:-}" = "1" ]; then
             state=failure; desc="build not run — see the scope check"
-          elif [ "${{ steps.source_fetch.outcome }}" = "failure" ]; then
+          elif [ "$SOURCE_FETCH_OUTCOME" = "failure" ]; then
             state=failure; desc="build not run — complete source fetch failed; re-run pr-build"
           elif [ "$identity_ok" != 1 ]; then
             state=failure; desc="build not run — tested H/B/T identity missing or invalid"
-          elif [ "${{ steps.import_headers.outcome }}" = "failure" ]; then
+          elif [ "$IMPORT_HEADERS_OUTCOME" = "failure" ]; then
             state=failure; desc="import header preflight failed — see importing-file/header diagnostics"
-          elif [ "${{ steps.dot_notation.outcome }}" = "failure" ] && [ "$source_check" != failure ]; then
+          elif [ "$DOT_NOTATION_OUTCOME" = "failure" ] && [ "$source_check" != failure ]; then
             # A queue batch continues past this lint (continue-on-error); its exit 2 means it could not run.
             state=failure; desc="dot-notation lint did not complete; re-run pr-build"
           elif [ "$source_check" = failure ]; then
             state=failure; desc="a pre-build source check failed; see the failed guard step"
-          elif [ "${{ steps.build.outcome }}" = "failure" ] && [ "${{ env.IS_BATCH }}" != "true" ] \
-             && [ "${{ steps.sandbox_build.outputs.infra }}" = "thread-exhaustion" ]; then
+          elif [ "$BUILD_OUTCOME" = "failure" ] && [ "${IS_BATCH:-}" != "true" ] \
+             && [ "$SANDBOX_BUILD_OUTCOME" = "failure" ] && [ -s "$RUNNER_TEMP/thread-exhaustion" ]; then
             # ci_recovery.py and self_tested.py match this description word for word: the CI recovery
             # pass retries the head once, and the failure does not count against `self-tested`.
             state=failure; desc="infrastructure failure: the CI host ran out of threads; CI recovery retries once"
-          elif [ "${{ steps.build.outcome }}" = "failure" ] && [ "${{ env.IS_BATCH }}" != "true" ] \
-             && [ "${{ steps.sandbox_build.outcome }}" = "failure" ] && [ -s "$RUNNER_TEMP/hosted-build-timeout" ]; then
+          elif [ "$BUILD_OUTCOME" = "failure" ] && [ "${IS_BATCH:-}" != "true" ] \
+             && [ "$SANDBOX_BUILD_OUTCOME" = "failure" ] && [ -s "$RUNNER_TEMP/hosted-build-timeout" ]; then
             # ci_recovery.py and self_tested.py match this description word for word, as above.
             state=failure; desc="infrastructure failure: the build ran past the hosted runner time limit; CI recovery retries once"
-          elif [ "${{ steps.build.outcome }}" = "failure" ]; then
+          elif [ "$BUILD_OUTCOME" = "failure" ]; then
             state=failure; desc="sandboxed build, audit, or simp-NF lint failed"
-          elif { [ -n "${{ env.SHIM_COVERAGE_RC }}" ] \
-                 && [ "${{ env.SHIM_COVERAGE_RC }}" != "0" ]; } \
-               || [ "${{ steps.shim_coverage.outcome }}" = "failure" ]; then
+          elif { [ -n "${SHIM_COVERAGE_RC:-}" ] \
+                 && [ "${SHIM_COVERAGE_RC:-}" != "0" ]; } \
+               || [ "$SHIM_COVERAGE_OUTCOME" = "failure" ]; then
             state=failure; desc="shim expiry metadata invalid — see failed checker step"
-          elif [ "${{ env.SHIM_EXPIRY_RC }}" = "3" ]; then
+          elif [ "${SHIM_EXPIRY_RC:-}" = "3" ]; then
             state=failure; desc="Mathlib replacements landed — autonomous shim migration required"
-          elif { [ -n "${{ env.SHIM_EXPIRY_RC }}" ] \
-                 && [ "${{ env.SHIM_EXPIRY_RC }}" != "0" ]; } \
-               || [ "${{ steps.shim_expiry.outcome }}" = "failure" ]; then
+          elif { [ -n "${SHIM_EXPIRY_RC:-}" ] \
+                 && [ "${SHIM_EXPIRY_RC:-}" != "0" ]; } \
+               || [ "$SHIM_EXPIRY_OUTCOME" = "failure" ]; then
             state=failure; desc="shim expiry probe failed — see failed checker step"
-          elif [ "${{ steps.build.outcome }}" = "success" ]; then
+          elif [ "$BUILD_OUTCOME" = "success" ]; then
             state=success
             if [ "${ATTESTED:-false}" = true ]; then
               desc="attested by the queue's trusted verification; every output restored without a build"
-            elif [ "${{ env.IS_BATCH }}" = "true" ]; then
+            elif [ "${IS_BATCH:-}" = "true" ]; then
               desc="frozen candidate sandboxed build and workflow-pinned audits passed"
             else
               desc="integration B=${CAPTURED_BASE:0:12} T=${TESTED_SHA:0:12} passed sandboxed build and audits"
@@ -2267,7 +2342,7 @@ jobs:
           {
             echo "build-state=$state"
             echo "build-description=$desc"
-            if [ "${{ env.IS_BATCH }}" = "true" ] && [ "${STAGE_LAKE_CACHE:-}" = "1" ]; then
+            if [ "${IS_BATCH:-}" = "true" ] && [ "${STAGE_LAKE_CACHE:-}" = "1" ]; then
               echo 'publication-required=true'
             else
               echo 'publication-required=false'
@@ -2275,7 +2350,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           # Failed batches and PR heads are reported immediately. Only a successful
           # batch waits for the finalizer to confirm exact-revision cache publication.
-          if [ "${{ env.IS_BATCH }}" != "true" ] || [ "$state" = failure ]; then
+          if [ "${IS_BATCH:-}" != "true" ] || [ "$state" = failure ]; then
             post_status build "$state" "$desc"
           fi
 
@@ -2285,21 +2360,21 @@ jobs:
           # Required for ordinary automated merging. An administrator overrides a
           # restricted-path block with an admin merge when using the GitHub queue,
           # or with bors merge when using Bors. Ordinary review is not a waiver.
-          if [ "${{ env.SCOPE_OK }}" != "1" ]; then
+          if [ "${SCOPE_OK:-}" != "1" ]; then
             sc_state=failure; sc_desc="trusted scope guard did not complete — re-run pr-build"
-          elif [ "${{ env.BUMP_BAD }}" = "1" ]; then
+          elif [ "${BUMP_BAD:-}" = "1" ]; then
             sc_state=failure; sc_desc="Lake pin change failed the trusted bump validator"
-          elif [ "${{ env.INFRA }}" = "1" ] && [ "${{ env.INTEGRATION_BAD }}" != "1" ]; then
+          elif [ "${INFRA:-}" = "1" ] && [ "${INTEGRATION_BAD:-}" != "1" ]; then
             sc_state=failure; sc_desc="trusted scope/config checks did not complete — see the run; human review may be required"
-          elif [ "${{ env.TOO_LARGE }}" = "1" ]; then
+          elif [ "${TOO_LARGE:-}" = "1" ]; then
             sc_state=failure; sc_desc="diff exceeds 3000 added lines, 2000 removed lines or 2000 files — split into smaller PRs to keep review manageable"
-          elif [ "${{ env.DIFF_UNKNOWN }}" = "1" ]; then
+          elif [ "${DIFF_UNKNOWN:-}" = "1" ]; then
             sc_state=failure; sc_desc="could not measure the PR diff from local Git objects — re-run pr-build"
-          elif [ "${{ env.NEWFILE_TOO_LONG }}" = "1" ]; then
+          elif [ "${NEWFILE_TOO_LONG:-}" = "1" ]; then
             sc_state=failure; sc_desc="a newly added .lean file exceeds 1250 lines — split it (existing files may grow to 1500)"
-          elif [ "${{ env.CONTENT_FORBIDDEN }}" = "1" ]; then
+          elif [ "${CONTENT_FORBIDDEN:-}" = "1" ]; then
             sc_state=failure; sc_desc="adds binary or non-UTF-8 content, an LFS pointer, a submodule or a diff-hiding .gitattributes; see the run"
-          elif [ "${{ env.OUT_OF_SCOPE }}" = "1" ]; then
+          elif [ "${OUT_OF_SCOPE:-}" = "1" ]; then
             # Only the path restriction is waivable. Every other scope/config/size
             # guard above must pass first. Approval comes from bors's HTTPS state,
             # never the dispatch payload or candidate files. Check at report time
@@ -2315,7 +2390,7 @@ jobs:
               sc_state=failure; sc_desc="restricted paths need an administrator's admin merge; ordinary automation cannot merge this PR"
             fi
           else
-            sc_state=success; sc_desc="changes are in scope (${{ inputs.lean_root }}/, the allowed root files, and the bibliography only)"
+            sc_state=success; sc_desc="changes are in scope ($LEAN_ROOT/, the allowed root files, and the bibliography only)"
           fi
           post_status scope "$sc_state" "$sc_desc"
           if [ "${SOURCE_CANDIDATE:-false}" = true ]; then
@@ -2339,11 +2414,11 @@ jobs:
             mi_base="B=${CAPTURED_BASE:0:12} T=${TESTED_SHA:0:12}"
             if [ "$state" = success ]; then
               mi_state=success; mi_desc="$mi_base passed sandboxed build and audits"
-            elif [ "${{ env.INTEGRATION_CONFLICT }}" = "1" ]; then
+            elif [ "${INTEGRATION_CONFLICT:-}" = "1" ]; then
               mi_state=error; mi_desc="B=${CAPTURED_BASE:0:12} conflict: H does not merge onto main"
-            elif [ "${{ env.INFRA }}" != "1" ] && [ "$identity_ok" = 1 ] && {
-                   [ "${{ steps.build.outcome }}" = "failure" ] || [ "$source_check" = failure ] \
-                   || [ "${{ env.SHIM_EXPIRY_RC }}" = "3" ]; }; then
+            elif [ "${INFRA:-}" != "1" ] && [ "$identity_ok" = 1 ] && {
+                   [ "$BUILD_OUTCOME" = "failure" ] || [ "$source_check" = failure ] \
+                   || [ "${SHIM_EXPIRY_RC:-}" = "3" ]; }; then
               # The same evidence staging's source verdict accepts (a combined sandbox phase
               # failure, a completed pre-build check's rejection, a concrete shim replacement);
               # the queue still confirms a failure with a second run before acting on it.
@@ -2351,7 +2426,7 @@ jobs:
             else
               mi_state=error; mi_desc="B=${CAPTURED_BASE:0:12} no verdict: $desc"
             fi
-            python3 gate/scripts/ci_status.py post --record-only --sha '${{ steps.pr.outputs.status_sha }}' \
+            python3 gate/scripts/ci_status.py post --record-only --sha "$STATUS_SHA" \
               --context main-integration --state "$mi_state" --description "${mi_desc:0:140}" || post_fail=1
           fi
 
@@ -2443,8 +2518,9 @@ jobs:
               exit 0
             fi
           fi
-          python3 gate/scripts/ci_telemetry.py --dir pr/.lake/telemetry --out "$RUNNER_TEMP/telemetry.json" \
-            --meta "event=${{ github.event_name }}" --meta "runner=$PICKED" \
+          # The telemetry directory is writable by the sandbox: no workflow commands while it is read.
+          bash gate/scripts/without-workflow-commands.sh python3 gate/scripts/ci_telemetry.py --dir pr/.lake/telemetry --out "$RUNNER_TEMP/telemetry.json" \
+            --meta "event=$BUILD_EVENT" --meta "runner=$PICKED" \
             --meta "picker_busy=$PICKER_BUSY" --meta "picker_budget=$PICKER_BUDGET" \
             --meta "head_sha=$TESTED_HEAD" --meta "base_sha=$TESTED_BASE" \
             --meta "tested_sha=$TESTED_COMMIT" --meta "tested_tree=$TESTED_TREE" \
@@ -2468,7 +2544,7 @@ jobs:
         if: ${{ always() && steps.build.outcome == 'failure' }}
         continue-on-error: true
         run: |
-          python3 gate/scripts/ci_failure_logs.py --candidate pr --runner-temp "$RUNNER_TEMP" \
+          bash gate/scripts/without-workflow-commands.sh python3 gate/scripts/ci_failure_logs.py --candidate pr --runner-temp "$RUNNER_TEMP" \
             --out "$RUNNER_TEMP/ci-failure-logs"
 
       - name: Upload raw failure logs

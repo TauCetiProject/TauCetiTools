@@ -112,9 +112,8 @@ if name == 'local-axioms': sys.exit(int(os.environ['LOCAL_STATUS']))
                 (root / 'unmatched.txt').write_text(unmatched)
                 output = root / 'environment'
                 env = dict(os.environ, LINT_ONLY_MODULES=str(root / 'modules.txt'), LINT_SCOPE_DIR=str(root),
-                           GITHUB_ENV=str(output), BUMP=bump)
-                result = subprocess.run(['bash', '-euo', 'pipefail', '-c',
-                                         step['run'].replace('${{ env.IS_BATCH }}', batch)],
+                           GITHUB_ENV=str(output), BUMP=bump, IS_BATCH=batch)
+                result = subprocess.run(['bash', '-euo', 'pipefail', '-c', step['run']],
                                         env=env, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 values = dict(line.split('=', 1) for line in output.read_text().splitlines())
