@@ -1313,3 +1313,91 @@ class PriorityLabel(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HostedSlot(unittest.TestCase):
+    """A hosted build takes the least loaded of a few concurrency groups, never a stranded one."""
+
+    def reader(self, loads, calls=None):
+        def read(path):
+            if calls is not None:
+                calls.append(path)
+            slot = int(path.rsplit("-", 1)[1])
+            value = loads.get(slot, 0)
+            if isinstance(value, Exception):
+                raise value
+            if value == 0:
+                raise urllib.error.HTTPError(path, 404, "Not Found", {}, None)
+            return fleet_runner.APIPage(dict(total_count=value, group_members=[]), False)
+        return read
+
+    def test_candidates_start_with_the_fixed_group_and_are_distinct_and_spread(self):
+        for slots in range(1, 20):
+            for run_id in range(200):
+                candidates = fleet_runner.hosted_slot_candidates(run_id, slots)
+                self.assertEqual(candidates[0], run_id % slots)
+                self.assertEqual(len(candidates), min(3, slots))
+                self.assertEqual(len(set(candidates)), len(candidates))
+                self.assertTrue(all(0 <= c < slots for c in candidates))
+        seconds = {fleet_runner.hosted_slot_candidates(run_id, 12)[1] for run_id in range(0, 1200, 12)}
+        self.assertEqual(seconds, set(range(1, 12)))
+
+    def test_the_least_loaded_candidate_wins_and_ties_keep_the_earlier(self):
+        run_id = 46140246463
+        first, second, third = fleet_runner.hosted_slot_candidates(run_id, 12)
+        loads = {first: 28, second: 13, third: 5}
+        self.assertEqual(fleet_runner.choose_hosted_slot(self.reader(loads), "o/r", run_id, 12)[0], third)
+        loads = {first: 5, second: 5, third: 5}
+        self.assertEqual(fleet_runner.choose_hosted_slot(self.reader(loads), "o/r", run_id, 12)[0], first)
+
+    def test_an_inactive_group_is_taken_without_reading_the_rest(self):
+        run_id = 46140246463
+        first, second, _ = fleet_runner.hosted_slot_candidates(run_id, 12)
+        calls = []
+        slot, loads = fleet_runner.choose_hosted_slot(self.reader({first: 40, second: 0}, calls), "o/r", run_id, 12)
+        self.assertEqual(slot, second)
+        self.assertEqual(loads, {first: 40, second: 0})
+        self.assertEqual(calls, [f"repos/o/r/actions/concurrency_groups/tauceti-hosted-bulk-{first}",
+                                 f"repos/o/r/actions/concurrency_groups/tauceti-hosted-bulk-{second}"])
+
+    def test_an_unreadable_or_invalid_group_is_an_error(self):
+        first = fleet_runner.hosted_slot_candidates(7, 12)[0]
+        for value in (urllib.error.HTTPError("x", 403, "Forbidden", {}, None), OSError("down")):
+            with self.assertRaises(OSError):
+                fleet_runner.choose_hosted_slot(self.reader({first: value}), "o/r", 7, 12)
+        read = lambda path: fleet_runner.APIPage(dict(total_count="many"), False)
+        with self.assertRaises(fleet_runner.ObservationError):
+            fleet_runner.choose_hosted_slot(read, "o/r", 7, 12)
+
+    def test_budget_is_clamped_like_the_fixed_group(self):
+        for raw, expected in (("", 12), (None, 12), ("abc", 12), ("0", 1), ("12", 12), ("40", 19), (" 16 ", 16)):
+            self.assertEqual(fleet_runner.hosted_budget(raw), expected)
+
+    def entry(self, read=None, preflight=None, **environment):
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "output"
+            values = dict(GITHUB_REPOSITORY="Test/code", GITHUB_RUN_ID="46140246463", GITHUB_OUTPUT=str(output),
+                          GH_TOKEN="token", BUDGET="12")
+            values.update(environment)
+            with patch.dict(os.environ, values, clear=True), \
+                    patch.object(fleet_runner.GitHubRead, "preflight", preflight or (lambda self: None)), \
+                    patch.object(fleet_runner.GitHubRead, "read", lambda self, path: read(path)), \
+                    redirect_stdout(io.StringIO()) as captured:
+                fleet_runner.hosted_slot_main()
+            return output.read_text(), captured.getvalue()
+
+    def test_entrypoint_writes_the_balanced_slot(self):
+        first, second, third = fleet_runner.hosted_slot_candidates(46140246463, 12)
+        output, log = self.entry(self.reader({first: 28, second: 13, third: 5}))
+        self.assertEqual(output, f"slot={third}\n")
+        self.assertIn(f"Hosted bulk group {third} of 12", log)
+
+    def test_entrypoint_falls_back_to_the_fixed_group(self):
+        def protected(self):
+            raise fleet_runner.ObservationError("API quota reserve protected")
+        for kwargs in (dict(read=self.reader({7: OSError("down"), 1: 3, 5: 3})), dict(read=None, preflight=protected),
+                       dict(read=self.reader({}), GITHUB_REPOSITORY="bad repo")):
+            with self.subTest(kwargs=kwargs):
+                output, log = self.entry(**kwargs)
+                self.assertEqual(output, f"slot={46140246463 % 12}\n")
+                self.assertIn("using the fixed group", log)

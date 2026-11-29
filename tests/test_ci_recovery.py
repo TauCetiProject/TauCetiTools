@@ -833,6 +833,22 @@ class ThreadExhaustionTests(unittest.TestCase):
         self.assertEqual(len(recovery.recover(moved, "owner/project", now=NOW, cleanup=False,
                                               stuck_report=self.report, apply=True)), 1)
 
+    def test_a_hosted_timeout_is_retried_once_like_a_thread_failure(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/pr-build.yml").read_text()
+        self.assertIn(f'state=failure; desc="{recovery.HOSTED_TIMEOUT_DESCRIPTION}"', workflow)
+        api = self.api(description=recovery.HOSTED_TIMEOUT_DESCRIPTION)
+        selected = self.recover(api, apply=True)
+        self.assertEqual([s["retry_of_interrupted"] for s in selected], [30])
+        self.assertEqual(dispatches(api), ["1"])
+        self.assertFalse(any("/jobs?" in path for path in api.paths))
+        self.assertEqual(self.recover(api, apply=True), [])  # the retry is spent
+        self.assertEqual(dispatches(api), ["1"])
+
+    def test_an_ordinary_failure_is_not_retried(self):
+        api = self.api(description="sandboxed build, audit, or simp-NF lint failed")
+        self.assertEqual(self.recover(api, apply=True), [])
+        self.assertEqual(dispatches(api), [])
+
     def test_a_later_cancellation_on_the_head_keeps_the_retry_spent(self):
         threads = self.api().pulls[0]
         cancelled_head = pull(state="FAILURE", run_id=33)

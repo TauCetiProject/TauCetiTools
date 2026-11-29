@@ -101,6 +101,13 @@ the same text from a module it compiles. Candidate code that subverts the sandbo
 (writing to Lake's output through /proc, then killing Lake) can still forge the verdict. That earns
 at most one extra build per head, so it is accepted (thread_exhaustion.py explains why).
 
+A build on a GitHub-hosted runner whose build phase ran past its time limit (`HOSTED_BUILD_TIMEOUT_MINUTES`,
+120 minutes by default) is handled the same way. PR CI stops the phase, and when `timeout` reports
+that it stopped the phase after the whole limit had elapsed, it posts the `build` description "infrastructure failure: the
+build ran past the hosted runner time limit; CI recovery retries once". The retry goes through the
+picker again, so it builds on Fleet when Fleet has room. Candidate code cannot claim the retry without
+spending the full limit on a hosted runner. Queue batches and source candidates have no such limit.
+
 Each pass also reports stuck heads: open, non-draft, non-`self-tested` heads that, three hours after
 their last push, have no `build` status and no live pr-build, or whose build and its one retry were
 both interrupted, and that carry none of the final-state labels (`awaiting-author`,
