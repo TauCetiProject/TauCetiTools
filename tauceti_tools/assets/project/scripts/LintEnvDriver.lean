@@ -46,6 +46,10 @@ comes before the report header, and `lint-env.sh` parses only what follows the h
 reports per-linter cost on those trace lines, CI logs will record what each linter costs.
 -/
 
+-- The driver builds against the project's own Batteries. Batteries moved the linter framework to
+-- `Batteries.Linter` in 2026-11, keeping deprecated aliases here, so the driver uses the old names and
+-- writes `NamedLinter.name l`, not `l.name`: field notation on the deprecated `NamedLinter` abbrev
+-- finds the alias `NamedLinter.name` and rejects it, while the application works with either Batteries.
 open Lean Core Batteries.Tactic.Lint
 
 /-- The package whose declarations are linted. -/
@@ -88,7 +92,7 @@ def linterOrigins (modules : Array Name)
       -- Keep the actual environment name too; never infer an origin from either name.
       let rendered ← (← addMessageContext m!"{← mkConstWithLevelParams decl}").toString
       let reportName := if rendered.startsWith "@" then rendered.drop 1 |>.toString else rendered
-      let mut fields := [("linter", toJson linter.name.toString),
+      let mut fields := [("linter", toJson (NamedLinter.name linter).toString),
         ("declaration", toJson decl.toString), ("report_name", toJson reportName)]
       let unknown (reason : String) := Json.mkObj (fields ++ [("unknown", toJson reason)])
       let record ← do
@@ -160,22 +164,22 @@ unsafe def main (args : List String) : IO UInt32 := do
       (runAlways := none)
     -- `getChecks` silently drops an unknown name; `#lint only` rejected it. Keep that behaviour.
     for n in linterNames do
-      unless linters.any (·.name == n.toName) do
+      unless linters.any (NamedLinter.name · == n.toName) do
         throwError "not a linter: {n}"
     let mut results ← lintCore decls linters (inIO := true)
     let mut reportDecls := decls
     if downstreamFile.isSome then
-      unless linters.any (·.name == `unusedArguments) do
+      unless linters.any (NamedLinter.name · == `unusedArguments) do
         throwError "downstream scope requires unusedArguments"
       let downstream := downstreamModules env modules
       let extraDecls := allDecls.filter fun d => (env.getModuleIdxFor? d).any fun idx =>
         let mod := env.header.moduleNames[idx.toNat]!
         downstream.contains mod && !modules.contains mod
-      let extraResults ← lintCore extraDecls (linters.filter (·.name == `unusedArguments)) (inIO := true)
+      let extraResults ← lintCore extraDecls (linters.filter (NamedLinter.name · == `unusedArguments)) (inIO := true)
       reportDecls := decls ++ extraDecls
       for (linter, findings) in extraResults do
         results := results.map fun (original, messages) =>
-          if original.name == linter.name then
+          if NamedLinter.name original == NamedLinter.name linter then
             (original, findings.fold (fun acc name msg => acc.insert name msg) messages)
           else (original, messages)
       IO.println s!"lint-env: unusedArguments additionally checked {extraDecls.size} declarations \
