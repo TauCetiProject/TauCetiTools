@@ -429,6 +429,7 @@ class NightlyVerification(unittest.TestCase):
             (((killed, 1), (killed, 1)), 1, 2),
             (((broken, 1),), 1, 1),
             (((killed + broken, 1),), 1, 1),
+            (((killed + broken * 20000, 1),), 1, 1),
         )
         for passes, code, calls in cases:
             with self.subTest(passes=passes):

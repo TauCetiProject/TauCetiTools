@@ -286,8 +286,11 @@ jobs:
           if [ "$rc" -eq 0 ]; then
             exit 0
           fi
-          if ! grep -q 'error: Lean exited with code 137' "$log" \
-              || grep -E '^error: ' "$log" | grep -qvE '^error: (Lean exited with code 137|build failed)$'; then
+          # Any other error line (a compile error) fails at once. The second grep reads its whole
+          # input: `grep -q` would stop at the first match, SIGPIPE the first grep on a long log
+          # and, under pipefail, read as no match.
+          if ! grep -q '^error: Lean exited with code 137$' "$log" \
+              || grep -E '^error: ' "$log" | grep -vE '^error: (Lean exited with code 137|build failed)$' >/dev/null; then
             exit "$rc"
           fi
           echo "::warning::The clean build lost Lean processes to SIGKILL (exit 137, most likely out of memory); building the rest once more, still from source."
