@@ -51,10 +51,11 @@
 #
 # So that new default linters added upstream are not silently missed, the docstring
 # scan driver re-derives the default set from the environment and FAILS unless it
-# equals one of the explicitly approved sets below. There are temporarily two sets
-# while the Mathlib bump that adds tacticAlt crosses the trusted-script boundary:
-# current main's set and that set plus tacticAlt. Any other Batteries/Mathlib change
-# still turns into a loud CI failure asking for a human update here.
+# equals one of the explicitly approved sets below. There are temporarily three sets
+# while Mathlib bumps cross the trusted-script boundary: current main's set, that set
+# plus tacticAlt, and that set without checkType (see LINTERS_NO_DEFAULT_CHECK_TYPE).
+# Any other Batteries/Mathlib change still turns into a loud CI failure asking for a
+# human update here.
 # The docstring check itself runs as a
 # generated LEGACY (non-module) driver with plain imports: with a non-module root,
 # Lean imports the whole closure at the `private` olean level, where both docstrings
@@ -310,12 +311,17 @@ fi
 # lands, a follow-up may collapse these back to a single set.
 LINTERS_BASE="checkType defsWithUnderscore deprecatedNoSince impossibleInstance nonClassInstance simpComm simpNF structureInType subsetDotNotationLinter synTaut tacticDocs unusedArguments unusedHavesSuffices"
 LINTERS_TACTIC_ALT="checkType defsWithUnderscore deprecatedNoSince impossibleInstance nonClassInstance simpComm simpNF structureInType subsetDotNotationLinter synTaut tacticAlt tacticDocs unusedArguments unusedHavesSuffices"
+# Batteries 3c6c10138 (2026-11) took checkType out of the default set again. An environment whose
+# defaults are LINTERS_TACTIC_ALT without checkType is approved, and still runs LINTERS_TACTIC_ALT:
+# `#lint only` runs a disabled linter, so TauCeti keeps checking checkType as before.
+LINTERS_NO_DEFAULT_CHECK_TYPE="defsWithUnderscore deprecatedNoSince impossibleInstance nonClassInstance simpComm simpNF structureInType subsetDotNotationLinter synTaut tacticAlt tacticDocs unusedArguments unusedHavesSuffices"
 
-# Both approved sets rendered as Lean string literals, for the freshness guard in
+# The approved sets rendered as Lean string literals, for the freshness guard in
 # the driver. The shell selects the same set only after the nonce-bearing driver
 # output proves which exact set the imported environment exposes.
 LINTERS_BASE_LEAN=$(printf '"%s", ' $LINTERS_BASE | sed 's/, $//')
 LINTERS_TACTIC_ALT_LEAN=$(printf '"%s", ' $LINTERS_TACTIC_ALT | sed 's/, $//')
+LINTERS_NO_DEFAULT_CHECK_TYPE_LEAN=$(printf '"%s", ' $LINTERS_NO_DEFAULT_CHECK_TYPE | sed 's/, $//')
 
 # --- 0c. the inputs that fix the drivers' scope (see SECURITY MODEL) ----------------
 # Generated here before any candidate code runs, or with LINT_ENV_INPUTS read from a directory that
@@ -427,6 +433,7 @@ run_meta do
   -- scripts/lint-env.sh must equal one of the approved default sets minus docBlame.
   let base : Array String := #[$LINTERS_BASE_LEAN]
   let withTacticAlt : Array String := #[$LINTERS_TACTIC_ALT_LEAN]
+  let noDefaultCheckType : Array String := #[$LINTERS_NO_DEFAULT_CHECK_TYPE_LEAN]
   let mut actual : Array String := #[]
   for (name, _, dflt) in Batteries.Tactic.Lint.batteriesLinterExt.getState env do
     if dflt && name != \`docBlame then actual := actual.push s!"{name}"
@@ -434,10 +441,11 @@ run_meta do
   let selected :=
     if actual == base then some "base"
     else if actual == withTacticAlt then some "tacticAlt"
+    else if actual == noDefaultCheckType then some "noDefaultCheckType"
     else none
   let some selected := selected | throwError
-    "the default env-linter set changed: scripts/lint-env.sh approves {base} or \
-      {withTacticAlt}, but the environment's defaults minus docBlame are {actual}; \
+    "the default env-linter set changed: scripts/lint-env.sh approves {base}, \
+      {withTacticAlt} or {noDefaultCheckType}, but the environment's defaults minus docBlame are {actual}; \
       update the approved LINTERS sets in scripts/lint-env.sh (and triage any new \
       linter's findings)"
   IO.println s!"LINTERSET {selected} $LINTERSETMARKER"
@@ -519,15 +527,15 @@ if ! run_lean "$DOCDRIVER" > "$TMP/docscan.txt" 2>&1; then
   fail "driver failure: the docstring-scan driver did not elaborate cleanly — see output above"
 fi
 echo "lint-env: timing docscan_seconds=$((SECONDS - docscan_started))"
-nsets=$(grep -cE "^LINTERSET (base|tacticAlt) $LINTERSETMARKER\$" "$TMP/docscan.txt" || true)
+nsets=$(grep -cE "^LINTERSET (base|tacticAlt|noDefaultCheckType) $LINTERSETMARKER\$" "$TMP/docscan.txt" || true)
 if [ "${nsets:-0}" -ne 1 ]; then
   cat "$TMP/docscan.txt"
   fail "driver failure: expected exactly 1 selected-linter-set line, found ${nsets:-0}"
 fi
-selected_linters=$(sed -nE "s/^LINTERSET (base|tacticAlt) $LINTERSETMARKER\$/\1/p" "$TMP/docscan.txt")
+selected_linters=$(sed -nE "s/^LINTERSET (base|tacticAlt|noDefaultCheckType) $LINTERSETMARKER\$/\1/p" "$TMP/docscan.txt")
 case "$selected_linters" in
   base) LINTERS="$LINTERS_BASE" ;;
-  tacticAlt) LINTERS="$LINTERS_TACTIC_ALT" ;;
+  tacticAlt|noDefaultCheckType) LINTERS="$LINTERS_TACTIC_ALT" ;;
   *) fail "internal error: unrecognized selected linter set '$selected_linters'" ;;
 esac
 nsummaries=$(grep -c "^DOCSCAN-SUMMARY scanned=[0-9]* documented=[0-9]* undocumented=[0-9]* nolints=[0-9]* $DOCMARKER\$" "$TMP/docscan.txt" || true)
