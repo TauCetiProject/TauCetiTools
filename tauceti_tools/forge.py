@@ -517,7 +517,10 @@ class Forgejo:
     def statuses(self, repository, revision):
         if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision):
             raise ValueError("commit statuses require an immutable object ID")
-        return self.collection(f"{self._repo(repository)}/commits/{revision}/statuses?sort=highestindex")
+        # `statuses/{sha}`, not `commits/{ref}/statuses`: the latter first resolves its ref against
+        # every branch and tag (two `git for-each-ref` runs per request), which on a repository with
+        # thousands of refs took seconds and timed out under load; both return the same rows.
+        return self.collection(f"{self._repo(repository)}/statuses/{revision}?sort=highestindex")
 
     def comments(self, repository, number):
         repository.pull_url(number)
