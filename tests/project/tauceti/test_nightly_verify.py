@@ -94,7 +94,7 @@ class NightlyVerification(unittest.TestCase):
                                     "'nightly-verify') || format('nightly-verify-not-admitted-{0}', "
                                     "github.run_id) }}")
             self.assertEqual(caller['with']['tag'], '${{ needs.admit.outputs.tag }}')
-            self.assertTagRunsAreAdmittedAndMainGetsItsSnapshotTag()
+            self.assertTagRunsAreAdmittedAndMainBecomesASnapshotCandidate()
         else:
             self.assertEqual(group, "${{ needs.admit.outputs.main == 'true' && 'nightly-verify' || "
                                     "format('nightly-verify-not-admitted-{0}', github.run_id) }}")
@@ -110,7 +110,7 @@ class NightlyVerification(unittest.TestCase):
                                env={**os.environ, 'GITHUB_REF': ref, 'GITHUB_OUTPUT': str(output)})
                 self.assertEqual(output.read_text(), f'main={admitted}\n', ref)
 
-    def assertTagRunsAreAdmittedAndMainGetsItsSnapshotTag(self):
+    def assertTagRunsAreAdmittedAndMainBecomesASnapshotCandidate(self):
         jobs = SCHEDULE['jobs']
         # A tag push runs the tagged commit's copy of the caller, which TauCetiNightly does not
         # admit; it only dispatches main's copy with the tag.
@@ -131,15 +131,21 @@ class NightlyVerification(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, admitted, tag)
                 if admitted:
                     self.assertEqual(output.read_text(), f'tag={tag}\n', tag)
-        # Only a main run whose trusted publication succeeded is tagged, and only that job may
-        # write the repository.
-        snapshot = jobs['snapshot-tag']
-        self.assertEqual(snapshot['permissions'], {'actions': 'read', 'contents': 'write'})
-        for tag, published, expected in (('', 'true', True), ('', '', False), ('', 'false', False),
-                                         ('v4.36.0', 'true', False)):
+        # Only a main run whose trusted publication succeeded, of the commit the run was created
+        # for, becomes a `main-YYYY-MM-DD` candidate. The job holds no permission: the
+        # security-audit pool reads its success and pushes the tag itself.
+        snapshot = jobs['snapshot-candidate']
+        self.assertEqual(snapshot['permissions'], {})
+        self.assertNotIn('snapshot-tag', jobs)
+        head = 'a' * 40
+        for tag, published, revision, expected in (
+                ('', 'true', head, True), ('', '', head, False), ('', 'false', head, False),
+                ('v4.36.0', 'true', head, False), ('', 'true', 'b' * 40, False), ('', 'true', '', False)):
             needs = SimpleNamespace(admit=SimpleNamespace(outputs=SimpleNamespace(tag=tag)),
-                                    run=SimpleNamespace(outputs=SimpleNamespace(trusted_published=published)))
-            self.assertEqual(condition(snapshot['if'], needs=needs), expected, (tag, published))
+                                    run=SimpleNamespace(outputs=SimpleNamespace(trusted_published=published,
+                                                                                revision=revision)))
+            self.assertEqual(condition(snapshot['if'], needs=needs, github=SimpleNamespace(sha=head)),
+                             expected, (tag, published, revision))
 
     def test_jobs_have_separate_budgets_and_transfer_only_the_clean_manifest(self):
         # Full source builds run on Fleet's protected nightly slot, with a long budget.
@@ -392,6 +398,45 @@ class NightlyVerification(unittest.TestCase):
             self.assertIn('recorded no build outcome', content)
             self.assertIn('run log shows what happened', content)
             self.assertNotIn('runner stopped reporting', content)
+
+    def run_clean_build(self, *passes):
+        """Run the clean-build step with a fake `lake` whose successive calls print and exit as given."""
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir()
+        for i, (output, code) in enumerate(passes):
+            (self.root / f'pass-{i}').write_text(output)
+            (self.root / f'code-{i}').write_text(str(code))
+        lake = bin_dir / 'lake'
+        lake.write_text('#!/usr/bin/env bash\n'
+                        f'calls={self.root}/calls; n=$(wc -l < "$calls" 2>/dev/null || echo 0)\n'
+                        'echo "$*" >> "$calls"\n'
+                        f'cat {self.root}/pass-$n; exit $(cat {self.root}/code-$n)\n')
+        lake.chmod(0o755)
+        body = step('verify', 'fresh_build')['run'].replace('/usr/bin/time -v ', '')
+        self.env['PATH'] = f"{bin_dir}:{self.env['PATH']}"
+        result = self.shell(body)
+        calls = (self.root / 'calls').read_text().splitlines()
+        self.assertTrue(all(c == 'build -o .lake/outputs.jsonl' for c in calls), calls)
+        return result, len(calls)
+
+    def test_clean_build_reruns_once_only_after_killed_compilers(self):
+        killed = ('✖ [3/9] Building TauCeti.Big (257s)\nerror: Lean exited with code 137\n'
+                  'Some required targets logged failures:\n- TauCeti.Big\nerror: build failed\n')
+        broken = 'error: TauCeti/Foo.lean:3:0: unknown identifier\nerror: build failed\n'
+        cases = (
+            ((('ok\n', 0),), 0, 1),
+            (((killed, 1), ('ok\n', 0)), 0, 2),
+            (((killed, 1), (killed, 1)), 1, 2),
+            (((broken, 1),), 1, 1),
+            (((killed + broken, 1),), 1, 1),
+        )
+        for passes, code, calls in cases:
+            with self.subTest(passes=passes):
+                shutil.rmtree(self.root / 'bin', ignore_errors=True)
+                (self.root / 'calls').unlink(missing_ok=True)
+                result, made = self.run_clean_build(*passes)
+                self.assertEqual((result.returncode != 0, made), (code != 0, calls), result.stdout + result.stderr)
+                self.assertEqual('exit 137' in result.stdout, calls == 2)
 
     def test_all_workflow_shell_steps_parse(self):
         for job in JOBS.values():

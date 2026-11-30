@@ -270,6 +270,28 @@ jobs:
           df -h .
           # `-o` records the root package's input-to-output map for the trusted channel; it changes
           # nothing about what is built.
+          #
+          # Lake runs one Lean process per CPU and has no job limit, so the 48 compilers share the
+          # guest's 64 GiB. TauCeti.GroupTheory.SpecificGroups.Sporadic.Janko.Three.Basic alone
+          # peaks near 25 GiB and builds beside the other sporadic-group modules; the scheduled
+          # runs of 27, 28 and 29 Nov 2026 lost it (and once Fischer.TwentyTwo.Presentation) to
+          # the kernel OOM killer, exit 137, while two manual runs on the same guest shape passed.
+          # So a build whose only failures are killed compilers runs once more. The second pass
+          # is still from source with nothing restored: it rebuilds just the killed modules and
+          # their dependents, beside far fewer neighbours. `-o` records modules that are already
+          # up to date as well, so the map stays complete. A compile error fails both passes.
+          log="$RUNNER_TEMP/clean-build.log"
+          rc=0
+          /usr/bin/time -v lake build -o .lake/outputs.jsonl 2>&1 | tee "$log" || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            exit 0
+          fi
+          if ! grep -q 'error: Lean exited with code 137' "$log" \
+              || grep -E '^error: ' "$log" | grep -qvE '^error: (Lean exited with code 137|build failed)$'; then
+            exit "$rc"
+          fi
+          echo "::warning::The clean build lost Lean processes to SIGKILL (exit 137, most likely out of memory); building the rest once more, still from source."
+          free -h
           /usr/bin/time -v lake build -o .lake/outputs.jsonl
 
       # Snapshot before the audits add their own artifacts. Transfer only the digest manifest;
