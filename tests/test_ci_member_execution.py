@@ -219,6 +219,38 @@ class ManifestExecution(unittest.TestCase):
         self.assertIn(b"HTTP 504", error.exception.stderr)
         self.assertIn("the GitHub transfer failed too", self.warnings)
 
+    def test_a_timed_out_source_forge_falls_back_and_later_transfers_recover_through_it(self):
+        original, source = self.real_transfer, self.config.source.repository.clone_url
+        github, calls = self.config.execution.repository.clone_url, []
+
+        def transfer(instance, url, references):
+            calls.append(url)
+            if url == source and len(calls) <= 3:
+                raise subprocess.TimeoutExpired(["git", "fetch"], 600)
+            if url == github and len(calls) > 4:
+                raise subprocess.CalledProcessError(128, ["git", "fetch"], b"", b"HTTP 500")
+            return original(instance, self.remote.as_uri(), references)
+
+        job = self.root / "timeout"
+        job.mkdir()
+        with (
+            patch.object(cw.ci_checkout.SourceGit, "transfer", transfer),
+            patch.object(cw.ci_checkout.time, "sleep"),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            fetched = cw.fetch(self.req, self.config, self.ctx, job, client=self.client)
+        self.assertEqual(fetched["source_fallback"], "github")
+        # The manifest tries GitHub first, then recovers through the source forge.
+        self.assertEqual(calls, [source] * 3 + [github] * 4 + [source])
+
+    def test_inline_members_fall_back_to_github_by_their_heads(self):
+        req = replace(self.req, member_manifest=None)
+        for member in req.accepted_members:
+            self.git("update-ref", req.member_ref(member), member.head)
+        fetched, calls, _job = self.fetch_with_source_down(req)
+        self.assertEqual(fetched["source_fallback"], "github")
+        self.assertEqual(calls[-1][1], tuple((m.head, f"refs/ci/member-{m.ref_key}") for m in req.accepted_members))
+
     def test_a_healthy_source_forge_is_never_bypassed(self):
         job = self.root / "healthy"
         job.mkdir()
