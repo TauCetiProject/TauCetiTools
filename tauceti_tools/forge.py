@@ -519,7 +519,8 @@ class Forgejo:
             raise ValueError("commit statuses require an immutable object ID")
         # `statuses/{sha}`, not `commits/{ref}/statuses`: the latter first resolves its ref against
         # every branch and tag (two `git for-each-ref` runs per request), which on a repository with
-        # thousands of refs took seconds and timed out under load; both return the same rows.
+        # thousands of refs took seconds and timed out under load. For a full commit ID that no
+        # branch or tag is named after, both run the same status query.
         return self.collection(f"{self._repo(repository)}/statuses/{revision}?sort=highestindex")
 
     def comments(self, repository, number):
