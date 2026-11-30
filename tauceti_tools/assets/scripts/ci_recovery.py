@@ -236,6 +236,9 @@ THREADS_DESCRIPTION = self_tested_route.THREADS_DESCRIPTION
 # The `build` description PR CI posts when a build on a GitHub-hosted runner ran past the hosted
 # build time limit (pr-build.yml). It is handled exactly like the thread failure.
 HOSTED_TIMEOUT_DESCRIPTION = self_tested_route.HOSTED_TIMEOUT_DESCRIPTION
+# The `build` description PR CI posts when a runner setup step failed before the build (pr-build.yml),
+# handled the same way.
+SETUP_DESCRIPTION = self_tested_route.SETUP_DESCRIPTION
 INFRASTRUCTURE_DESCRIPTIONS = self_tested_route.INFRASTRUCTURE_DESCRIPTIONS
 # How far back the hourly pass lists cancelled runs. Every interruption is seen by many passes
 # within it; the report's memory keeps what an earlier pass learned about a head after that.
@@ -266,8 +269,8 @@ def interrupted(api, repo, run):
 
 def failed_on_infrastructure(repo, run):
     """The run is an ordinary PR build that completed as a failure (its head's `build` status says
-    the host ran out of threads or that a hosted build ran past its time limit; that status is what
-    made it a candidate)."""
+    the host ran out of threads, that a hosted build ran past its time limit or that a runner setup
+    step failed; that status is what made it a candidate)."""
     return ordinary(run, repo) and run.get("status") == "completed" and run.get("conclusion") == "failure"
 
 
@@ -340,9 +343,9 @@ def interrupted_heads(api, repo, observed, now, memory, api_reserve=0, api_budge
         if run["id"] in candidates:
             classify(run)
     # A head whose build was cut off before the listing window, or whose build failed only because
-    # the host ran out of threads or a hosted build ran past its time limit (a failure, so never
-    # listed above), still owes its one retry: read its run directly. Only those descriptions
-    # qualify, so real failures cost nothing here.
+    # the host ran out of threads, a hosted build ran past its time limit or a runner setup step
+    # failed (a failure, so never listed above), still owes its one retry: read its run directly.
+    # Only those descriptions qualify, so real failures cost nothing here.
     for run_id, pulls in candidates.items():
         infrastructure = any(infrastructure_build(p) for p in pulls)
         if run_id in listed or not (infrastructure or any(cut_off_build(p) for p in pulls)):
@@ -374,7 +377,8 @@ def cut_off_build(pull):
 
 def infrastructure_build(pull):
     """Whether the head's failing `build` status is PR CI's report of a build failed only on
-    infrastructure: the CI host ran out of threads, or a hosted build ran past its time limit."""
+    infrastructure: the CI host ran out of threads, a hosted build ran past its time limit, or a
+    runner setup step failed."""
     row = build_status(pull["commits"]["nodes"][-1]["commit"]) or {}
     return row.get("state", "").lower() == "failure" and (row.get("description") or "").startswith(INFRASTRUCTURE_DESCRIPTIONS)
 

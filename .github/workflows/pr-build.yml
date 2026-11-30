@@ -1046,6 +1046,7 @@ jobs:
       # confines anything, so a substituted one would sit outside the sandbox by construction.
       # Same idiom as the bwrap pin below; scripts/test_elan_pin.py keeps the copies honest.
       - name: Install elan (trusted, pinned + checksum)
+        id: install_elan
         if: ${{ env.INFRA != '1' }}
         env:
           ELAN_SHA256: df0b2b3a439961ffcbb3985214365ffe40f49bc871df04dff268c7d8e21ca8b2
@@ -1063,6 +1064,7 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
       - name: Install bubblewrap (pinned + checksum) and self-test (fail closed)
+        id: install_bwrap
         if: ${{ env.INFRA != '1' }}
         run: |
           set -euo pipefail
@@ -1368,6 +1370,7 @@ jobs:
       # Restore-only and after config/bump validation. The isolated main-defined warmer
       # writes official release snapshots; candidate code sees .elan only read-only below.
       - name: Restore or install the exact official Lean toolchain
+        id: lean_toolchain
         if: ${{ env.INFRA != '1' }}
         uses: ./.tauceti-tools/.github/actions/restore-lean-toolchain
         with:
@@ -1394,6 +1397,7 @@ jobs:
 
       # Before the shared tree's key, which names this exact watchdog by content.
       - name: Prepare trusted read-only Lean watchdog toolchain
+        id: watchdog_toolchain
         if: ${{ env.INFRA != '1' }}
         run: |
           set -euo pipefail
@@ -1449,6 +1453,7 @@ jobs:
       # workflow-pinned local action credits the corresponding Mathlib design and owns the key
       # namespace shared with ci.yml. This is separate from the much larger `./.lake` cache.
       - name: Restore Mathlib's compressed download cache from main
+        id: mathlib_ltars
         if: ${{ env.INFRA != '1' }}
         uses: ./.tauceti-tools/.github/actions/restore-mathlib-ltars
         with:
@@ -1465,6 +1470,7 @@ jobs:
       # so the code run here is still trusted Mathlib master under the project's "track master"
       # policy; only the PR's ${{ inputs.lean_root }}/ code stays untrusted and runs solely under bwrap below.
       - name: Fetch Mathlib with the (bump-validated) config (network, no token; no PR code)
+        id: mathlib_fetch
         if: ${{ env.INFRA != '1' }}
         # `set -o pipefail` is not optional here. A `run:` step with no explicit `shell:`
         # gets the runner default `bash -e {0}`, which does NOT set pipefail, so piping
@@ -1646,6 +1652,7 @@ jobs:
       # downloads. If all attempts remain incomplete, it discards the partial cache and falls
       # back to no cache so ci.yml's post-merge build has the same final semantics.
       - name: Fetch ${{ inputs.lean_root }}'s own oleans from the Lake cache (network, no token; no PR code)
+        id: root_cache
         if: ${{ env.INFRA != '1' && env.TAUCETI_CACHE_ENABLED == '1' }}
         env:
           # Passed under non-LAKE_ names so Lake never sees the deprecated endpoint
@@ -1736,6 +1743,26 @@ jobs:
           fi
           echo "LINT_DRIVER_DIR=$out" >> "$GITHUB_ENV"
           echo "LINT_ENV_INPUTS=$inputs" >> "$GITHUB_ENV"
+
+      # A failed install or download says nothing about the candidate. The report posts it as an
+      # infrastructure failure, and the shim probe, which needs elan and bwrap, is skipped.
+      - name: Name the runner setup step that failed, if any
+        if: ${{ always() && env.INFRA != '1' }}
+        env:
+          FAILED_SETUP: >-
+            ${{ steps.install_elan.outcome == 'failure' && 'elan install'
+            || steps.install_bwrap.outcome == 'failure' && 'bubblewrap install'
+            || steps.lean_toolchain.outcome == 'failure' && 'Lean toolchain install'
+            || steps.watchdog_toolchain.outcome == 'failure' && 'watchdog toolchain'
+            || steps.mathlib_ltars.outcome == 'failure' && 'Mathlib cache restore'
+            || steps.mathlib_fetch.outcome == 'failure' && 'Mathlib fetch'
+            || steps.root_cache.outcome == 'failure' && 'Lake cache fetch'
+            || '' }}
+        run: |
+          if [ -n "$FAILED_SETUP" ]; then
+            echo "SETUP_FAILED=$FAILED_SETUP" >> "$GITHUB_ENV"
+            echo "::warning::runner setup failed ($FAILED_SETUP); the candidate was not built"
+          fi
 
       # Environment lint checks changed modules in PR CI; every staging batch, and full-lint and
       # repair PRs, select all modules (scripts/lint-scope.sh). Docstrings and style
@@ -2083,7 +2110,7 @@ jobs:
       # path first. Only concrete replacements block; broader sentinels remain audit warnings.
       - name: Migrate shims whose exact replacements exist in pinned Mathlib
         id: shim_expiry
-        if: ${{ always() && env.INFRA != '1' && env.SHIM_CHECK == '1' }}
+        if: ${{ always() && env.INFRA != '1' && env.SHIM_CHECK == '1' && !env.SETUP_FAILED }}
         continue-on-error: true
         run: |
           set +e
@@ -2296,6 +2323,13 @@ jobs:
             state=failure; desc="build not run — see the scope check"
           elif [ "$SOURCE_FETCH_OUTCOME" = "failure" ]; then
             state=failure; desc="build not run — complete source fetch failed; re-run pr-build"
+          elif [ -n "${SETUP_FAILED:-}" ] && [ "${IS_BATCH:-}" != "true" ]; then
+            # ci_recovery.py and self_tested.py match this description word for word, like the thread
+            # failure below. It precedes the identity check because elan and bwrap install before the
+            # tested identity is recorded, so the identity branch would report a cut-off build.
+            state=failure; desc="infrastructure failure: a runner setup step failed; CI recovery retries once"
+          elif [ -n "${SETUP_FAILED:-}" ]; then
+            state=failure; desc="build not run — runner setup failed ($SETUP_FAILED)"
           elif [ "$identity_ok" != 1 ]; then
             state=failure; desc="build not run — tested H/B/T identity missing or invalid"
           elif [ "$IMPORT_HEADERS_OUTCOME" = "failure" ]; then

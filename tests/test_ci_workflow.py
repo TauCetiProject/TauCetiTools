@@ -636,7 +636,7 @@ def evaluate(expression, context):
         return key
 
     python = re.sub(r"'([^']*)'", lambda m: f"Text({m[1]!r})", expression)
-    python = re.sub(r"(?<![\w.'])(github|inputs|vars|needs)\.[\w.-]+", name, python)
+    python = re.sub(r"(?<![\w.'])(github|inputs|vars|needs|steps|env)\.[\w.-]+", name, python)
     python = python.replace("&&", " and ").replace("||", " or ")
     python = re.sub(r"!(?!=)", " not ", python)
     return eval(python, {"Text": Text, **names})  # noqa: S307 - trusted workflow text
@@ -678,6 +678,83 @@ class PickerJobKindTests(unittest.TestCase):
                                           "github.event.action": "tauceti-bors-staging"})[0], "staging")
         self.assertEqual(self.classify(**{"github.event_name": "repository_dispatch",
                                           "github.event.action": "tauceti-main-integration"})[0], "main-integration")
+
+
+# Each runner setup step's id, and the name the classifier gives it when it fails.
+SETUP_STEPS = {
+    "install_elan": "elan install",
+    "install_bwrap": "bubblewrap install",
+    "lean_toolchain": "Lean toolchain install",
+    "watchdog_toolchain": "watchdog toolchain",
+    "mathlib_ltars": "Mathlib cache restore",
+    "mathlib_fetch": "Mathlib fetch",
+    "root_cache": "Lake cache fetch",
+}
+CLASSIFIER = "Name the runner setup step that failed, if any"
+
+
+class SetupFailureTests(unittest.TestCase):
+    """A failed runner setup step is reported as infrastructure, never as the candidate's failure."""
+
+    def setUp(self):
+        self.steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["sandboxed-build"]["steps"]
+        self.index = {step.get("id") or step["name"]: i for i, step in enumerate(self.steps)}
+
+    def test_the_classifier_runs_after_every_setup_step_and_before_the_build(self):
+        classifier = self.index[CLASSIFIER]
+        self.assertTrue(all(self.index[step] < classifier for step in SETUP_STEPS))
+        self.assertLess(classifier, self.index["sandbox_build"])
+        self.assertTrue(self.steps[classifier]["if"].startswith("${{ always() "))
+
+    def test_the_classifier_names_the_failed_step(self):
+        expression = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", self.steps[self.index[CLASSIFIER]]["env"]["FAILED_SETUP"])[1]
+        for failed, label in SETUP_STEPS.items():
+            with self.subTest(failed=failed):
+                # A failed step skips every later one.
+                order = list(SETUP_STEPS)
+                outcomes = {f"steps.{step}.outcome": "success" if order.index(step) < order.index(failed) else "skipped"
+                            for step in order}
+                outcomes[f"steps.{failed}.outcome"] = "failure"
+                self.assertEqual(evaluate(expression, outcomes), label)
+        self.assertEqual(evaluate(expression, {f"steps.{step}.outcome": "success" for step in SETUP_STEPS}), "")
+
+    def test_the_shim_probe_is_skipped_after_a_setup_failure(self):
+        # It runs `lake` under bwrap, so without them it exits 127 and reads as a probe failure.
+        self.assertIn("&& !env.SETUP_FAILED }}", self.steps[self.index["shim_expiry"]]["if"])
+
+    def verdict(self, identity_ok, **env):
+        report = shell_for("Report build and bump-guard statuses to the PR head commit")
+        chain = report[report.index("source_check=success\n") : report.index("# Say whether the build started")]
+        result = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", f"identity_ok={identity_ok}\n{chain}echo \"$state|$desc\""],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "SOURCE_FETCH_OUTCOME": "success", "IMPORT_HEADERS_OUTCOME": "", "DOT_NOTATION_OUTCOME": "",
+                 "SANDBOX_BUILD_OUTCOME": "", "BUILD_OUTCOME": "", "SHIM_COVERAGE_OUTCOME": "success",
+                 "SHIM_EXPIRY_OUTCOME": "", "IS_BATCH": "false", **env},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return tuple(result.stdout.strip().split("|", 1))
+
+    def test_a_pr_gets_the_failure_ci_recovery_retries_once(self):
+        from tauceti_tools.self_tested import INFRASTRUCTURE_DESCRIPTIONS, SETUP_DESCRIPTION
+        self.assertIn(SETUP_DESCRIPTION, INFRASTRUCTURE_DESCRIPTIONS)
+        # elan and bwrap install before the tested identity is recorded; the cache fetches after.
+        for identity_ok, failed in ((0, "elan install"), (1, "Mathlib fetch")):
+            with self.subTest(failed=failed):
+                self.assertEqual(self.verdict(identity_ok, SETUP_FAILED=failed), ("failure", SETUP_DESCRIPTION))
+
+    def test_a_batch_gets_a_terminal_failure_naming_the_step(self):
+        from tauceti_tools.self_tested import INFRASTRUCTURE_DESCRIPTIONS
+        state, desc = self.verdict(1, SETUP_FAILED="Mathlib fetch", IS_BATCH="true")
+        self.assertEqual((state, desc), ("failure", "build not run \u2014 runner setup failed (Mathlib fetch)"))
+        self.assertFalse(desc.startswith(INFRASTRUCTURE_DESCRIPTIONS))
+
+    def test_without_a_setup_failure_the_verdicts_are_unchanged(self):
+        from tauceti_tools.self_tested import CUT_OFF_DESCRIPTION
+        self.assertEqual(self.verdict(0), ("failure", CUT_OFF_DESCRIPTION))
+        self.assertEqual(self.verdict(1, SHIM_EXPIRY_OUTCOME="failure"),
+                         ("failure", "shim expiry probe failed \u2014 see failed checker step"))
 
 
 if __name__ == "__main__":
