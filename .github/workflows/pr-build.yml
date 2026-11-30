@@ -1755,11 +1755,12 @@ jobs:
         if: ${{ env.INFRA != '1' }}
         env:
           SANDBOX_PHASE: build
-          # The build phase's time limit on a GitHub-hosted runner, in minutes (30 to 330). Hosted
-          # builds took 12 min at the median and 82 min at most (p99) in a 24-hour sample of 28 Nov
-          # 2026, so 120 is generous. Without it a full rebuild ran up to GitHub's six-hour limit
-          # while every build queued behind it in its hosted group waited.
-          HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '120' }}
+          # The build phase's time limit on a GitHub-hosted runner, in minutes (30 to 330). Passing
+          # hosted build phases took 5 min at the median, 73 min at p99 and 104 min at most in a
+          # sample of 364 on 29 and 30 Nov 2026, and two builds stopped at 120 min were at 98% of
+          # their Lake jobs, so the limit is 180. Without it a full rebuild ran up to GitHub's
+          # six-hour limit while every build queued behind it in its hosted group waited.
+          HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '180' }}
           CI_RESOURCE_EXPERIMENT: ${{ vars.CI_RESOURCE_EXPERIMENT }}
           # The sandboxed build is always offline: never let Lake reach out to a remote
           # cache from inside the sandbox. When the artifact cache is enabled above, it
@@ -1823,8 +1824,8 @@ jobs:
           threads_marker="$RUNNER_TEMP/thread-exhaustion"
           if [ "$SANDBOX_PHASE" = build ]; then rm -f "$timeout_marker" "$threads_marker"; fi
           if [ "$SANDBOX_PHASE" = build ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] && [ "${IS_BATCH:-}" != true ]; then
-            limit_minutes="${HOSTED_BUILD_TIMEOUT_MINUTES:-120}"
-            [[ "$limit_minutes" =~ ^[0-9]{1,4}$ ]] || limit_minutes=120
+            limit_minutes="${HOSTED_BUILD_TIMEOUT_MINUTES:-180}"
+            [[ "$limit_minutes" =~ ^[0-9]{1,4}$ ]] || limit_minutes=180
             limit_minutes=$(( 10#$limit_minutes < 30 ? 30 : 10#$limit_minutes > 330 ? 330 : 10#$limit_minutes ))
             time_limit=(timeout --kill-after=2m "${limit_minutes}m")
           fi
@@ -1895,7 +1896,7 @@ jobs:
         env:
           SANDBOX_PHASE: audits
           # Read only by the build phase; every phase step shares one environment.
-          HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '120' }}
+          HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '180' }}
           CI_RESOURCE_EXPERIMENT: ${{ vars.CI_RESOURCE_EXPERIMENT }}
           LAKE_NO_CACHE: "true"
           CI_RESOURCE_WORKFLOW_SHA: ${{ github.workflow_sha }}
@@ -1912,7 +1913,7 @@ jobs:
         env:
           SANDBOX_PHASE: module-system
           # Read only by the build phase; every phase step shares one environment.
-          HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '120' }}
+          HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '180' }}
           CI_RESOURCE_EXPERIMENT: ${{ vars.CI_RESOURCE_EXPERIMENT }}
           LAKE_NO_CACHE: "true"
           CI_RESOURCE_WORKFLOW_SHA: ${{ github.workflow_sha }}
@@ -1929,7 +1930,7 @@ jobs:
         env:
           SANDBOX_PHASE: lint-env
           # Read only by the build phase; every phase step shares one environment.
-          HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '120' }}
+          HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '180' }}
           CI_RESOURCE_EXPERIMENT: ${{ vars.CI_RESOURCE_EXPERIMENT }}
           LAKE_NO_CACHE: "true"
           CI_RESOURCE_WORKFLOW_SHA: ${{ github.workflow_sha }}
@@ -1946,7 +1947,7 @@ jobs:
         env:
           SANDBOX_PHASE: lint-style
           # Read only by the build phase; every phase step shares one environment.
-          HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '120' }}
+          HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '180' }}
           CI_RESOURCE_EXPERIMENT: ${{ vars.CI_RESOURCE_EXPERIMENT }}
           LAKE_NO_CACHE: "true"
           CI_RESOURCE_WORKFLOW_SHA: ${{ github.workflow_sha }}
@@ -1963,7 +1964,7 @@ jobs:
         env:
           SANDBOX_PHASE: finish
           # Read only by the build phase; every phase step shares one environment.
-          HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '120' }}
+          HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '180' }}
           CI_RESOURCE_EXPERIMENT: ${{ vars.CI_RESOURCE_EXPERIMENT }}
           LAKE_NO_CACHE: "true"
           CI_RESOURCE_WORKFLOW_SHA: ${{ github.workflow_sha }}

@@ -102,7 +102,7 @@ the same text from a module it compiles. Candidate code that subverts the sandbo
 at most one extra build per head, so it is accepted (thread_exhaustion.py explains why).
 
 A build on a GitHub-hosted runner whose build phase ran past its time limit (`HOSTED_BUILD_TIMEOUT_MINUTES`,
-120 minutes by default) is handled the same way. PR CI stops the phase, and when `timeout` reports
+180 minutes by default) is handled the same way. PR CI stops the phase, and when `timeout` reports
 that it stopped the phase after the whole limit had elapsed, it posts the `build` description "infrastructure failure: the
 build ran past the hosted runner time limit; CI recovery retries once". The retry goes through the
 picker again, so it builds on Fleet when Fleet has room. Candidate code cannot claim the retry without
