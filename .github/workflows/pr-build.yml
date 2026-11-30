@@ -654,7 +654,9 @@ jobs:
         if: ${{ env.INFRA != '1' }}
         # Two repository transfers, each with three ten-minute attempts, plus
         # checkout-equivalent retry backoff and local connectivity validation.
-        timeout-minutes: 80
+        # A source candidate's transfers can each fall back from the source forge
+        # to GitHub (`SourceTransfers`): four such groups take at most 123 minutes.
+        timeout-minutes: 135
         env:
           CI_GIT_TOKEN: ${{ steps.ci-api.outputs.read-token || github.token }}
           SOURCE_REPOSITORY: ${{ github.repository }}

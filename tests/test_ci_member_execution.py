@@ -1,6 +1,8 @@
 """Manifested workflow execution uses real local Git without a native server."""
 
+import contextlib
 import hashlib
+import io
 import os
 import shutil
 import subprocess
@@ -77,7 +79,7 @@ class ManifestExecution(unittest.TestCase):
                 raise AssertionError("unexpected native read")
 
         self.client = Client()
-        original_transfer = cw.ci_checkout.SourceGit.transfer
+        original_transfer = self.real_transfer = cw.ci_checkout.SourceGit.transfer
 
         def local_transfer(instance, url, references):
             fixture.assertEqual(url, fixture.config.source.repository.clone_url)
@@ -139,6 +141,121 @@ class ManifestExecution(unittest.TestCase):
 
         with patch.object(cw.ci_git.Git, "run", missing_object), self.assertRaises(subprocess.CalledProcessError):
             cw.resolve(self.req, self.config, self.ctx, self.root / "missing.git", client=self.client)
+
+    def fetch_with_source_down(self, request=None, *, mirror=None):
+        """Fetch with every source-forge transfer failing as Forgejo did (HTTP 504), the GitHub
+        execution repository served by `mirror` (default: a copy of the source objects)."""
+        if mirror is None:
+            mirror = Path(tempfile.mkdtemp(dir=self.root)) / "mirror.git"
+            subprocess.run(
+                [self.executable, "clone", "--mirror", "--quiet", "--no-local", self.remote.as_uri(), str(mirror)],
+                env=self.env,
+                check=True,
+            )
+            # GitHub has the candidate's commits but not the source forge's retained ref names, and
+            # serves any commit it has by SHA.
+            for args in (
+                *(("update-ref", "-d", ref) for ref in (self.req.retained_ref, self.req.manifest_ref)),
+                ("config", "uploadpack.allowAnySHA1InWant", "true"),
+            ):
+                subprocess.run([self.executable, f"--git-dir={mirror}", *args], env=self.env, check=True)
+        original = self.real_transfer
+        source, github = self.config.source.repository.clone_url, self.config.execution.repository.clone_url
+        calls = []
+
+        def transfer(instance, url, references):
+            calls.append((url, tuple(references)))
+            if url == source:
+                raise subprocess.CalledProcessError(
+                    128, ["git", "fetch"], b"", b"error: RPC failed; HTTP 504 curl 22\nfatal: expected 'packfile'\n"
+                )
+            self.assertEqual(url, github)
+            return original(instance, mirror.as_uri(), references)
+
+        job = self.root / f"job-{len(list(self.root.glob('job-*')))}"
+        job.mkdir()
+        stderr = io.StringIO()
+        with (
+            patch.object(cw.ci_checkout.SourceGit, "transfer", transfer),
+            patch.object(cw.ci_checkout.time, "sleep"),
+            contextlib.redirect_stderr(stderr),
+        ):
+            try:
+                return cw.fetch(request or self.req, self.config, self.ctx, job, client=self.client), calls, job
+            finally:
+                self.warnings = stderr.getvalue()
+
+    def test_source_forge_outage_falls_back_to_github_by_commit_sha(self):
+        fetched, calls, job = self.fetch_with_source_down()
+        self.assertEqual(fetched["source_fallback"], "github")
+        github = self.config.execution.repository.clone_url
+        # Three source-forge tries, then GitHub by SHA; the manifest goes straight to GitHub.
+        self.assertEqual([url for url, _ in calls], [self.config.source.repository.clone_url] * 3 + [github, github])
+        self.assertEqual(
+            {source for _, refs in calls[3:] for source, _ in refs},
+            {self.req.head, self.req.base, self.req.member_manifest.commit},
+        )
+        self.assertIn("fetching the same commits from the GitHub", self.warnings)
+        self.assertTrue((Path(fetched["store"]) / "objects/info/commit-graph").is_file())
+        self.assertEqual(
+            cw.member_size_policy(self.req, self.config, self.ctx, job), {"SOURCE_SIZE_POLICY_COMPLETE": "1"}
+        )
+
+    def test_github_fallback_still_verifies_the_request(self):
+        other = self.git("mktree", data=f"100644 blob {self.git('hash-object', '-w', '--stdin', data=b'x')}\tx\n".encode())
+        with self.assertRaisesRegex(ValueError, "tree differs"):
+            self.fetch_with_source_down(replace(self.req, tree=other))
+        bad = self.git("commit-tree", self.manifest_tree, data=b"Missing accepted parents\n")
+        req = replace(self.req, member_manifest=replace(self.req.member_manifest, commit=bad))
+        self.git("update-ref", req.manifest_ref, bad)
+        with self.assertRaisesRegex(ValueError, "parents"):
+            self.fetch_with_source_down(req)
+
+    def test_github_without_the_commits_reraises_the_source_forge_failure(self):
+        empty = self.root / "empty.git"
+        subprocess.run([self.executable, "init", "--bare", "--quiet", str(empty)], env=self.env, check=True)
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            self.fetch_with_source_down(mirror=empty)
+        self.assertIn(b"HTTP 504", error.exception.stderr)
+        self.assertIn("the GitHub transfer failed too", self.warnings)
+
+    def test_a_timed_out_source_forge_falls_back_and_later_transfers_recover_through_it(self):
+        original, source = self.real_transfer, self.config.source.repository.clone_url
+        github, calls = self.config.execution.repository.clone_url, []
+
+        def transfer(instance, url, references):
+            calls.append(url)
+            if url == source and len(calls) <= 3:
+                raise subprocess.TimeoutExpired(["git", "fetch"], 600)
+            if url == github and len(calls) > 4:
+                raise subprocess.CalledProcessError(128, ["git", "fetch"], b"", b"HTTP 500")
+            return original(instance, self.remote.as_uri(), references)
+
+        job = self.root / "timeout"
+        job.mkdir()
+        with (
+            patch.object(cw.ci_checkout.SourceGit, "transfer", transfer),
+            patch.object(cw.ci_checkout.time, "sleep"),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            fetched = cw.fetch(self.req, self.config, self.ctx, job, client=self.client)
+        self.assertEqual(fetched["source_fallback"], "github")
+        # The manifest tries GitHub first, then recovers through the source forge.
+        self.assertEqual(calls, [source] * 3 + [github] * 4 + [source])
+
+    def test_inline_members_fall_back_to_github_by_their_heads(self):
+        req = replace(self.req, member_manifest=None)
+        for member in req.accepted_members:
+            self.git("update-ref", req.member_ref(member), member.head)
+        fetched, calls, _job = self.fetch_with_source_down(req)
+        self.assertEqual(fetched["source_fallback"], "github")
+        self.assertEqual(calls[-1][1], tuple((m.head, f"refs/ci/member-{m.ref_key}") for m in req.accepted_members))
+
+    def test_a_healthy_source_forge_is_never_bypassed(self):
+        job = self.root / "healthy"
+        job.mkdir()
+        fetched = cw.fetch(self.req, self.config, self.ctx, job, client=self.client)
+        self.assertNotIn("source_fallback", fetched)
 
     def test_cli_requires_verified_files_and_creates_manifest_output_exclusively(self):
         incoming = cc.CandidateRequest.parse(self.req.record(), policy=self.config)
