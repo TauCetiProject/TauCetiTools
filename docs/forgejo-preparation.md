@@ -589,7 +589,13 @@ need no extra source access. Hydrating members leaves the wire request, request
 digest and result identity unchanged.
 
 Both source transfers verify the manifest commit and exact parent list. The
-complete-history store receives a commit graph before per-member checks. Member
+complete-history store receives a commit graph before per-member checks. When a
+fetch's transfers from the source forge all fail (Forgejo answering HTTP 504,
+say), it fetches the same commits by SHA, anonymously, from the GitHub execution
+repository, which holds the queue's retained candidates. The head, base, tree,
+manifest and members are verified against the request whichever repository
+supplied them; after one fallback the job's remaining transfers try GitHub first.
+Resolve, which checks the source forge's retained refs, has no fallback. Member
 policy has a five-minute step limit; large batches select full-library lint
 without making a PR metadata request per member. Manifest output is created
 exclusively, and every later read checks its bytes again. A missing or corrupt

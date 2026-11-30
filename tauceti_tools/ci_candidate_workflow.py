@@ -9,6 +9,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -239,11 +240,7 @@ def resolve(request, policy, context, store, *, token=None, client=None):
             raise ValueError("candidate does not advance its exact source base")
         # The identity transfer deliberately omits trees. Read the tree OID
         # from the verified commit object without asking Git to walk its tree.
-        header = git.run("cat-file", "commit", request.head).stdout.split(b"\n", 1)[0]
-        if not header.startswith(b"tree "):
-            raise ValueError("candidate commit has no tree identity")
-        tree = ci_git.sha(header[5:].decode("ascii"))
-        if tree != request.tree:
+        if commit_tree(git, request.head) != request.tree:
             raise ValueError("candidate tree differs from the request")
     check_source_repository(policy, client)
     result = {
@@ -256,27 +253,91 @@ def resolve(request, policy, context, store, *, token=None, client=None):
     return result
 
 
+TRANSFER_ERRORS = (subprocess.CalledProcessError, subprocess.TimeoutExpired)
+
+
+class SourceTransfers:
+    """Fetch exact commits from the source forge, or by SHA from the GitHub execution repository.
+
+    The GitHub repository mirrors the source and receives the queue's retained candidate refs, so a
+    source forge outage (HTTP 504s from Forgejo) need not fail the build as infrastructure. Only
+    commits the request already names are taken from GitHub, by SHA; the caller verifies every ref
+    and object afterwards exactly as it does for the source forge. After one fallback the
+    remaining transfers try GitHub first, so a down forge costs its retries once per job.
+    """
+
+    def __init__(self):
+        self.degraded = False
+
+    def run(self, what, from_source, from_mirror):
+        (first_name, first), (second_name, second) = (("source forge", from_source), ("GitHub", from_mirror))[
+            :: -1 if self.degraded else 1
+        ]
+        try:
+            return first()
+        except TRANSFER_ERRORS as error:
+            if first_name == "source forge":
+                self.degraded = True
+            print(
+                f"::warning::{what}: the {first_name} transfer failed ({type(error).__name__}); "
+                f"fetching the same commits from the {second_name}",
+                file=sys.stderr,
+                flush=True,
+            )
+            first_error = error
+        try:
+            return second()
+        except TRANSFER_ERRORS:
+            print(f"::warning::{what}: the {second_name} transfer failed too", file=sys.stderr, flush=True)
+            raise first_error from None
+
+
+def commit_tree(git, commit):
+    """The tree OID recorded in a verified commit object, read without walking the tree."""
+    header = git.run("cat-file", "commit", commit).stdout.split(b"\n", 1)[0]
+    if not header.startswith(b"tree "):
+        raise ValueError("candidate commit has no tree identity")
+    return ci_git.sha(header[5:].decode("ascii"))
+
+
 def fetch(request, policy, context, workspace, *, token=None, client=None):
-    """Use the complete-history source helper; credentials never enter the checkout."""
+    """Use the complete-history source helper; credentials never enter the checkout.
+
+    Each transfer falls back to the GitHub execution repository by commit SHA (`SourceTransfers`).
+    The fetched head, base, tree, manifest and members are checked against the request whichever
+    repository supplied them, so the fallback cannot change what is built."""
     check_workflow_context(request, policy, context)
     client = client or Forgejo(policy.credential_origin, token=token)
     check_source_repository(policy, client)
-    value = ci_checkout.fetch_sources(
-        policy.source.repository,
-        policy.source.repository,
-        request.head,
-        request.base,
-        request.base,
-        workspace,
-        token=token,
-        credential_origin=policy.credential_origin,
+    transfers = SourceTransfers()
+
+    def sources(repository, **credential):
+        return ci_checkout.fetch_sources(
+            repository, repository, request.head, request.base, request.base, workspace, **credential
+        )
+
+    value = transfers.run(
+        "the candidate and its base",
+        lambda: sources(policy.source.repository, token=token, credential_origin=policy.credential_origin),
+        # GitHub reads are anonymous: the source credential never leaves its own origin.
+        lambda: sources(policy.execution.repository),
     )
     with tempfile.TemporaryDirectory(prefix="source-member-home-") as home:
         git = ci_checkout.SourceGit(
             Path(value["store"]), home, token=token, token_origin=policy.credential_origin, follow_redirects=False
         )
+        if commit_tree(git, request.head) != request.tree:
+            raise ValueError("fetched candidate tree differs from the request")
         if request.member_manifest is not None:
-            git.fetch_sources(policy.source.repository.clone_url, [(request.manifest_ref, "refs/ci/members")])
+            transfers.run(
+                "the member manifest",
+                lambda: git.fetch_sources(
+                    policy.source.repository.clone_url, [(request.manifest_ref, "refs/ci/members")]
+                ),
+                lambda: git.fetch_sources(
+                    policy.execution.repository.clone_url, [(request.member_manifest.commit, "refs/ci/members")]
+                ),
+            )
             if (
                 git.commit(git.run("rev-parse", "refs/ci/members").stdout.decode().strip())
                 != request.member_manifest.commit
@@ -289,14 +350,24 @@ def fetch(request, policy, context, workspace, *, token=None, client=None):
                 git.commit(head)
             git.run("commit-graph", "write", "--reachable")
         else:
-            git.fetch_sources(
-                policy.source.repository.clone_url,
-                [(request.member_ref(m), f"refs/ci/member-{m.ref_key}") for m in request.accepted_members],
+            members = request.accepted_members
+            transfers.run(
+                "the accepted members",
+                lambda: git.fetch_sources(
+                    policy.source.repository.clone_url,
+                    [(request.member_ref(m), f"refs/ci/member-{m.ref_key}") for m in members],
+                ),
+                lambda: git.fetch_sources(
+                    policy.execution.repository.clone_url,
+                    [(m.head, f"refs/ci/member-{m.ref_key}") for m in members],
+                ),
             )
             for member in request.accepted_members:
                 if git.run("rev-parse", f"refs/ci/member-{member.ref_key}").stdout.decode().strip() != member.head:
                     raise ValueError("fetched member differs from the accepted head")
     check_source_repository(policy, client)
+    if transfers.degraded:
+        value["source_fallback"] = "github"
     return value
 
 
