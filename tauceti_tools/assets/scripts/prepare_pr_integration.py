@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import tempfile
 
-from lake_config_policy import allows_tactic_linter
+from lake_config_policy import allows_option_tightening
 
 PINS = ("lake-manifest.json", "lean-toolchain")
 LAKEFILES = ("lakefile.toml", "lakefile.lean")
@@ -162,7 +162,7 @@ def prepare(candidate, base_checkout, head, base, mode, pins_changed=False, bump
                 tree = run("write-tree").stdout.decode().strip()
                 resolution = "validated-head-pins"
             # Lake configuration comes from B, except for the same data-only
-            # linter change allowed by raw-head and integrated attestation.
+            # Lean option tightening allowed by raw-head and integrated attestation.
             # No reset/overlay of candidate infrastructure: all other candidate
             # content remains in the tested tree, but the harness is workflow-pinned.
             for path in LAKEFILES + PINS:
@@ -176,9 +176,9 @@ def prepare(candidate, base_checkout, head, base, mode, pins_changed=False, bump
                     # disappear into a merge or discard any existing B setting.
                     if (path != "lakefile.toml" or not entry(base, path).startswith(b"100644 blob ")
                             or not entry(head, path).startswith(b"100644 blob ")
-                            or not allows_tactic_linter(run("show", f"{base}:{path}").stdout,
+                            or not allows_option_tightening(run("show", f"{base}:{path}").stdout,
                                                         run("show", f"{head}:{path}").stdout)
-                            or not allows_tactic_linter(run("show", f"{base}:{path}").stdout,
+                            or not allows_option_tightening(run("show", f"{base}:{path}").stdout,
                                                         run("show", f"{tree}:{path}").stdout)):
                         raise ValueError(f"integrated {path} differs from its authorized configuration")
             tested = run("commit-tree", tree, "-p", base, "-p", head,
