@@ -76,7 +76,8 @@ def scoreboard_order(comment):
     return (comment.get("updated_at") or comment.get("created_at") or "", _comment_id(comment))
 
 
-def scoreboard(comments):
+def _newest_board(comments):
+    """The newest completed scoreboard as (comment, parsed meta), or (None, None)."""
     marked = [
         c
         for _, c in sorted(
@@ -92,8 +93,20 @@ def scoreboard(comments):
         except ValueError:
             continue
         if isinstance(parsed, dict) and parsed.get("mode") != "init":
-            return parsed
-    return None
+            return c, parsed
+    return None, None
+
+
+def scoreboard(comments):
+    return _newest_board(comments)[1]
+
+
+def _author(comment):
+    """The login of the account that posted `comment`, or None. A board's own `submitted_by` is
+    whatever its author wrote; this is who the forge says posted it."""
+    user = comment.get("user") if isinstance(comment, dict) else None
+    login = user.get("login") if isinstance(user, dict) else None
+    return login if isinstance(login, str) and login else None
 
 
 def newest_contest(comments):
@@ -161,8 +174,12 @@ def deprecation_repair_finished(comments, head):
 
 
 def summarize(issue_comments, review_comments):
+    board, meta = _newest_board(issue_comments)
     return {
-        "meta": compact_meta(scoreboard(issue_comments)),
+        "meta": compact_meta(meta),
+        # Whose board `meta` is, so a reader that counts only some accounts' boards can tell
+        # without the comments. None with no board, or from an index built before the field.
+        "meta_author": _author(board),
         "contest": newest_contest(review_comments),
         "rebase_heads": rebase_heads(issue_comments),
     }
