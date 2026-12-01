@@ -182,6 +182,20 @@ class GateContract(unittest.TestCase):
         self.assertEqual(readiness.scoreboard_signers(gate, "Other/Repo"), {"for Other/Repo"})
         self.assertIsNone(readiness.scoreboard_signers(SimpleNamespace(), "Other/Repo"))
 
+    def test_a_rate_limited_signer_listing_leaves_one_pr_unknown_and_the_audit_running(self):
+        class Exhausted(Exception):
+            pass
+
+        def limited(spec):
+            raise Exhausted("rate limit reached")
+
+        gate = SimpleNamespace(scoreboard_signers=SimpleNamespace(
+            configured=lambda repo: repo, resolve=limited, api_budget=SimpleNamespace(Exhausted=Exhausted)))
+        with self.assertRaisesRegex(RuntimeError, "signers unavailable: rate limit reached"):
+            readiness.scoreboard_signers(gate, "Other/Repo")
+        with patch.object(readiness, "assess", side_effect=lambda number, repo: readiness.scoreboard_signers(gate, repo)):
+            self.assertIsNone(readiness._audit_one(7, "Other/Repo")["eligible"])
+
     def test_ci_failure_and_missing_build_are_never_ready(self):
         self.check("ci-failed", statuses=dict(STATUSES, build="failure"))
         self.check("awaiting-CI", statuses=dict(STATUSES, build="pending"))

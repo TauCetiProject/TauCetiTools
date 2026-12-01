@@ -141,14 +141,6 @@ def guard_app_jobs(text: str, *, runner: str = "ubuntu-latest") -> str:
     return before + "jobs:\n" + preflight + jobs
 
 
-def lists_signers_team(project: Project) -> bool:
-    """Whether the merge gate lists a team for this project, which takes organization Members: read.
-
-    Tau Ceti's default signers are a team; any other project's are every account."""
-    signers = project.raw.get("review", {}).get("signers", "")
-    return signers.startswith("@") or (not signers and project.legacy)
-
-
 def request_members_read(text: str) -> str:
     """Add Members: read to the App token of a workflow that runs the merge gate."""
     anchor = "          permission-contents: read\n"
@@ -471,7 +463,7 @@ def write_project(project: Project, checkout: Path, role: str = "content") -> li
             text = text.replace(
                 "owner: " + project.content.split("/")[0], "owner: " + project.repos["claims"].split("/")[0]
             )
-        if relative.name == "pr-status.yml" and lists_signers_team(project):
+        if relative.name == "pr-status.yml" and project.lists_signers_team:
             text = request_members_read(text)
         if relative.name == "nightly-verify.yml" and not project.legacy:
             import re

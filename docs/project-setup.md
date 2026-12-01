@@ -113,7 +113,10 @@ Every account's review scoreboard counts toward merging unless `[review]` names 
 signers: `signers = "@ExampleOrg/reviewers"` counts only the boards of that organization
 team's members, and `signers = "alice, bob"` only those logins'. A team is listed each time
 the merge gate runs, so the automation App then also needs **Organization permissions →
-Members: Read**, which the generated `pr-status.yml` requests once the setting names a team.
+Members: Read**. Once the setting names a team, the generated `pr-status.yml` requests it and
+the App manifest and setup instructions include it. The setting reaches every tool as
+`TAUCETI_SCOREBOARD_SIGNERS`; a project that leaves it out exports nothing, so a value a
+worker host sets for itself stands, and a project that sets it replaces that value.
 
 Commands select configuration in this order: explicit `--conf PATH_OR_HTTPS_URL`,
 `TAUCETI_CONF`, `./tauceti.toml`, then `tauceti.toml` at the current Git checkout's root.

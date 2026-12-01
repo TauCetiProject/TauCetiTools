@@ -186,9 +186,15 @@ def scoreboard_signers(gate, repo):
     """The accounts whose scoreboards count for `repo`, as the engine's signer set.
 
     None from an earlier pin, which counts every account's board. The engine lists a team once
-    per process and raises if it cannot."""
+    per process and raises if it cannot; its rate-limit stop is the sweep's signal to end a run,
+    and here is one more listing that failed."""
     module = getattr(gate, "scoreboard_signers", None)
-    return None if module is None else module.resolve(module.configured(repo))
+    if module is None:
+        return None
+    try:
+        return module.resolve(module.configured(repo))
+    except module.api_budget.Exhausted as exc:
+        raise RuntimeError(f"scoreboard signers unavailable: {exc}") from exc
 
 
 def preliminary(pr):

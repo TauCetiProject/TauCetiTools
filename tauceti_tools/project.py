@@ -188,6 +188,14 @@ class Project:
         return bool(self.raw.get("features", {}).get(name, False))
 
     @property
+    def lists_signers_team(self) -> bool:
+        """Whether the merge gate lists a team for this project, which takes organization Members: read.
+
+        Tau Ceti's default signers are a team; any other project's are every account."""
+        signers = self.raw.get("review", {}).get("signers", "")
+        return signers.startswith("@") or (not signers and self.legacy)
+
+    @property
     def state_root(self) -> Path:
         try:
             import pwd
@@ -201,10 +209,11 @@ class Project:
     def _local_environment(self) -> dict[str, str]:
         """Non-authoritative local settings shared by launchers and trusted CI."""
         cache = self.service("cache")
+        signers = self.raw.get("review", {}).get("signers")
         return {
             "TAUCETI_RUBRICS": json.dumps(self.raw.get("review", {}).get("rubrics", [])),
-            # Empty selects the review engine's default for the project.
-            "TAUCETI_SCOREBOARD_SIGNERS": self.raw.get("review", {}).get("signers", ""),
+            # Exported only when set: a project that leaves it out leaves a host's own value standing.
+            **({"TAUCETI_SCOREBOARD_SIGNERS": signers} if signers else {}),
             "TAUCETI_BASE_BRANCH": self.branch,
             "TAUCETI_LEAN_ROOT": self.roots[0],
             "TAUCETI_LEAN_ROOTS": json.dumps(self.roots),
