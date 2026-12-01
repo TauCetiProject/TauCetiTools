@@ -300,6 +300,141 @@ class RealOverlay(unittest.TestCase):
             self.assertTrue((upper / "build/lib/lean/TauCeti/Gone.olean").is_char_device())
 
 
+PIN = "leanprover/lean4:v4.37.0"
+NAME = "leanprover--lean4---v4.37.0"
+
+
+class FakeBinds:
+    """`sudo mount --bind -o ro` as a recorded bind whose target shows the source's files."""
+
+    def __init__(self, test, fail=False, stuck=False):
+        self.mounted, self.calls, self.fail, self.stuck = {}, [], fail, stuck
+
+    def run(self, args, timeout=60, **kwargs):
+        self.calls.append(args)
+        if args[0] == "mount":
+            self.mounted[args[-1]] = args[-2]
+            if self.fail:
+                raise subprocess.CalledProcessError(32, args)
+        elif args[0] == "umount" and not self.stuck:
+            self.mounted.pop(args[-1], None)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def __enter__(self):
+        real_is_file = Path.is_file
+        mounted = self.mounted
+
+        def is_file(path):
+            for target, source in mounted.items():
+                if str(path).startswith(target + "/"):
+                    return real_is_file(Path(source) / str(path)[len(target) + 1:])
+            return real_is_file(path)
+        self.patches = [patch.object(shared_tree, "run", side_effect=self.run),
+                        patch.object(shared_tree, "is_mount", side_effect=lambda p: str(p) in self.mounted),
+                        patch.object(shared_tree, "read_only", return_value=True),
+                        patch.object(Path, "is_file", is_file)]
+        for item in self.patches:
+            item.start()
+        return self
+
+    def __exit__(self, *exc):
+        for item in self.patches:
+            item.stop()
+
+
+class Toolchain(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.tree, self.project = build_entry(self.root)
+        (self.project / "lean-toolchain").write_text(PIN + "\n")
+        source = self.tree / "toolchain" / NAME
+        (source / "bin").mkdir(parents=True)
+        for executable in ("lean", "lake"):
+            (source / "bin" / executable).write_text("#!/bin/sh\n")
+            os.chmod(source / "bin" / executable, 0o755)
+        self.offer(dict(pin=PIN, name=NAME, digest="f" * 64))
+        self.toolchains = self.root / "home/.elan/toolchains"
+        self.env = self.root / "github-env"
+        self.output = self.root / "github-output"
+
+    def offer(self, record):
+        ready = json.loads((self.tree / "ready.json").read_text())
+        ready.pop("toolchain", None)
+        if record is not None:
+            ready["toolchain"] = record
+        (self.tree / "ready.json").write_text(json.dumps(ready))
+
+    def bind(self, binds, **kwargs):
+        kwargs.setdefault("tree", self.tree)
+        with binds:
+            status = shared_tree.toolchain(self.project, toolchains=self.toolchains, sudo=(),
+                                           github_env=self.env, github_output=self.output, **kwargs)
+        return status, self.env.read_text(), self.output.read_text()
+
+    def test_exact_pin_binds_the_entry_copy_read_only_where_elan_looks(self):
+        binds = FakeBinds(self)
+        status, env, output = self.bind(binds)
+        self.assertEqual(status, 0)
+        self.assertEqual(env, "SHARED_TREE_TOOLCHAIN=hit\n")
+        self.assertEqual(output, "hit=true\n")
+        self.assertEqual(binds.calls, [["mount", "--bind", "-o", "ro,nosuid,nodev",
+                                        str(self.tree / "toolchain" / NAME), str(self.toolchains / NAME)]])
+
+    def test_any_doubt_is_a_miss_that_leaves_no_toolchain_directory(self):
+        cases = {
+            "toolchain": lambda: self.offer(dict(pin="leanprover/lean4:v4.36.0", name="leanprover--lean4---v4.36.0")),
+            "no-toolchain": lambda: self.offer(None),
+            "unofficial-pin": lambda: (self.project / "lean-toolchain").write_text("leanprover/lean4:nightly\n"),
+            "no-toolchain-tree": lambda: shutil.rmtree(self.tree / "toolchain"),
+            "incomplete-toolchain": lambda: os.unlink(self.tree / "toolchain" / NAME / "bin/lake"),
+            "already-installed": lambda: (self.toolchains / NAME).mkdir(parents=True),
+        }
+        for reason, spoil in cases.items():
+            with self.subTest(reason=reason):
+                self.setUp()
+                spoil()
+                binds = FakeBinds(self)
+                status, env, output = self.bind(binds)
+                self.assertEqual(status, 0)
+                self.assertEqual(env, f"SHARED_TREE_TOOLCHAIN=miss:{reason}\n")
+                self.assertEqual(output, "hit=false\n")
+                self.assertEqual(binds.calls, [])
+                if reason != "already-installed":
+                    self.assertFalse((self.toolchains / NAME).exists())
+
+    def test_no_bind_or_a_writable_bind_is_a_miss(self):
+        status, env, _ = self.bind(FakeBinds(self), tree=self.root / "absent")
+        self.assertEqual(env, "SHARED_TREE_TOOLCHAIN=miss:unavailable\n")
+        self.env.unlink()
+        with patch.object(shared_tree, "read_only", return_value=False):
+            status = shared_tree.toolchain(self.project, tree=self.tree, toolchains=self.toolchains, sudo=(),
+                                           github_env=self.env)
+        self.assertEqual((status, self.env.read_text()), (0, "SHARED_TREE_TOOLCHAIN=miss:not-read-only\n"))
+
+    def test_a_failed_bind_is_undone_and_the_toolchain_installed(self):
+        binds = FakeBinds(self, fail=True)
+        status, env, _ = self.bind(binds)
+        self.assertEqual((status, env), (0, "SHARED_TREE_TOOLCHAIN=miss:mount-failed\n"))
+        self.assertEqual(binds.calls[-1][0], "umount")
+        self.assertFalse((self.toolchains / NAME).exists())
+
+    def test_a_bind_that_cannot_be_removed_fails_the_step(self):
+        with FakeBinds(self, fail=True, stuck=True):
+            status = shared_tree.toolchain(self.project, tree=self.tree, toolchains=self.toolchains, sudo=(),
+                                           github_env=self.env)
+        self.assertEqual(status, 1)
+        self.assertFalse(self.env.exists())
+
+    def test_the_mount_record_names_the_toolchain_verdict(self):
+        record = self.root / "telemetry/shared-tree.json"
+        with patch.dict(os.environ, {"SHARED_TREE_TOOLCHAIN": "hit"}):
+            shared_tree.mount(self.project, self.root / "watchdog", self.root / "overlay", record,
+                              tree=self.root / "absent", sudo=())
+        self.assertEqual(json.loads(record.read_text())["toolchain"], "hit")
+
+
 class Workflow(unittest.TestCase):
     def steps(self):
         workflow = yaml.safe_load(WORKFLOW.read_text())
@@ -337,6 +472,24 @@ class Workflow(unittest.TestCase):
         self.assertIn('--setenv SHARED_TREE_HIT "${SHARED_TREE_HIT:-}"', build["run"])
         mount = next(s for s in self.steps() if s.get("id") == "shared_tree")
         self.assertIn('--github-env "$GITHUB_ENV"', mount["run"])
+
+    def test_the_toolchain_comes_from_the_tree_only_for_ordinary_fleet_pr_builds(self):
+        step = next(s for s in self.steps() if s.get("name") == "Restore or install the exact official Lean toolchain")
+        condition = step["with"]["shared-tree"]
+        for term in ("env.IS_BATCH != 'true'", "env.BUMP != '1'", "startsWith(runner.name, 'fleet-')",
+                     "vars.TAUCETI_SHARED_TREE != 'off'"):
+            self.assertIn(term, condition)
+        action = yaml.safe_load((ROOT / ".github/actions/restore-lean-toolchain/action.yml").read_text())
+        steps = action["runs"]["steps"]
+        shared = next(s for s in steps if s.get("id") == "shared")
+        self.assertEqual(shared["if"], "inputs.shared-tree == 'true'")
+        self.assertIn("shared_tree.py\" toolchain", shared["run"])
+        self.assertIn("steps.shared.outputs.hit != 'true'", next(s for s in steps if s.get("id") == "restore")["if"])
+        # The install still runs on a miss, and lean --version checks the result either way.
+        install = steps[-1]["run"]
+        self.assertIn('if [ "$SHARED_HIT" = true ]', install)
+        self.assertIn("elan toolchain install", install)
+        self.assertTrue(install.rstrip().endswith("lean --version"))
 
     def test_the_record_step_never_fails_the_job(self):
         step = next(s for s in self.steps() if s.get("name", "").startswith("Record the shared build tree"))

@@ -10,6 +10,11 @@ inputs:
   cold:
     default: 'false'
     description: Skip cache restoration for cold-path verification.
+  shared-tree:
+    default: 'false'
+    description: >-
+      On a Fleet guest, first bind the shared build tree entry's read-only copy of this exact
+      toolchain (scripts/shared_tree.py toolchain); install as below on any miss.
 outputs:
   path:
     value: ${{ steps.path.outputs.path }}
@@ -34,8 +39,15 @@ runs:
         test -n "$PIN_HASH"
         echo "path=$(python3 "$TOOLING/scripts/toolchain_snapshot.py" path "$PROJECT/lean-toolchain")" >> "$GITHUB_OUTPUT"
         echo "key=official-lean-v1-$RUNNER_OS-$RUNNER_ARCH-$PIN_HASH" >> "$GITHUB_OUTPUT"
+    - id: shared
+      if: inputs.shared-tree == 'true'
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project-dir }}
+        TOOLING: ${{ inputs.tooling-dir }}
+      run: python3 "$TOOLING/scripts/shared_tree.py" toolchain --project "$PROJECT" --github-env "$GITHUB_ENV" --github-output "$GITHUB_OUTPUT"
     - id: restore
-      if: inputs.cold != 'true'
+      if: inputs.cold != 'true' && steps.shared.outputs.hit != 'true'
       continue-on-error: true
       uses: actions/cache/restore@v4
       with:
@@ -47,10 +59,13 @@ runs:
         PROJECT: ${{ inputs.project-dir }}
         TOOLING: ${{ inputs.tooling-dir }}
         SNAPSHOT: ${{ steps.path.outputs.path }}
+        SHARED_HIT: ${{ steps.shared.outputs.hit }}
       run: |
         set -euo pipefail
         export PATH="$HOME/.elan/bin:$PATH"
-        if ! python3 "$TOOLING/scripts/toolchain_snapshot.py" verify "$PROJECT/lean-toolchain" --root "$SNAPSHOT"; then
+        if [ "$SHARED_HIT" = true ]; then
+          echo "Using the shared build tree's read-only copy of $(cat "$PROJECT/lean-toolchain")"
+        elif ! python3 "$TOOLING/scripts/toolchain_snapshot.py" verify "$PROJECT/lean-toolchain" --root "$SNAPSHOT"; then
           echo '::notice::toolchain snapshot absent/invalid; installing from leanprover/lean4'
           rm -rf -- "$SNAPSHOT"
           # Retry the identical official release after transient download failures.
