@@ -38,6 +38,11 @@ STORE = ".ci-source.git"
 ROLES = {"head": "pr", "base": "base", "mergebase": "mergebase"}
 FETCH_TIMEOUT = 600
 FETCH_ATTEMPTS = 3
+# Checkout options shared by materialize and widen. Sparse checkouts use literal,
+# root-anchored non-cone patterns, so a listed path names exactly that file or
+# directory and nothing else.
+SPARSE_OPTIONS = ("-c", "core.bare=false", "-c", "submodule.recurse=false",
+                  "-c", "core.sparseCheckout=true", "-c", "core.sparseCheckoutCone=false")
 
 
 def workspace_path(value):
@@ -188,10 +193,36 @@ def fetch_sources(
         raise
 
 
-def materialize(workspace, role, commit):
+def sparse_patterns(paths):
+    """Root-anchored literal patterns for exact repository-relative paths.
+
+    Every wildmatch special character is escaped, so a pattern can only match
+    the path it was made from (and, for a directory, everything below it).
+    """
+    patterns = []
+    for path in paths:
+        parts = path.split("/") if isinstance(path, str) else []
+        if (
+            not parts
+            or any(part in ("", ".", "..") or part.lower() == ".git" for part in parts)
+            or any(ord(c) < 32 or ord(c) == 127 for c in path)
+        ):
+            raise ValueError(f"sparse checkout path must be a plain repository-relative path: {path!r}")
+        escaped = "".join("\\" + c if c in "\\*?[]!#" else c for c in path)
+        if escaped.endswith(" "):
+            escaped = escaped[:-1] + "\\ "
+        patterns.append("/" + escaped)
+    return patterns
+
+
+def materialize(workspace, role, commit, paths=None):
+    """Check out one fetched identity; with paths, only those files and directories."""
     workspace, commit = workspace_path(workspace), sha(commit)
     if role not in ROLES:
         raise ValueError("unknown checkout role")
+    patterns = None if paths is None else sparse_patterns(paths)
+    if patterns is not None and not patterns:
+        raise ValueError("a sparse checkout needs at least one path")
     store = workspace / STORE
     identity_file = store / "identity.json"
     if store.is_symlink() or not stat.S_ISREG(identity_file.lstat().st_mode) or identity_file.stat().st_size > 4096:
@@ -228,24 +259,87 @@ def materialize(workspace, role, commit):
         git = Git(stage / ".git", home)
         (stage / ".git/objects/info/alternates").write_text(str(objects) + "\n")
         git.commit(commit)
-        git.run(
-            "-c",
-            "core.bare=false",
-            "-c",
-            "submodule.recurse=false",
-            f"--work-tree={stage}",
-            "checkout",
-            "--quiet",
-            "--force",
-            "--detach",
-            commit,
-        )
+        options = ["-c", "core.bare=false", "-c", "submodule.recurse=false"]
+        if patterns is not None:
+            # Written before the first checkout, so files outside the listed
+            # paths are never created; the index still records the whole tree.
+            (stage / ".git/info").mkdir()
+            (stage / ".git/info/sparse-checkout").write_text("".join(p + "\n" for p in patterns))
+            options = list(SPARSE_OPTIONS)
+        git.run(*options, f"--work-tree={stage}", "checkout", "--quiet", "--force", "--detach", commit)
         git.run("config", "core.bare", "false")
+        if patterns is not None:
+            git.run("config", "core.sparseCheckout", "true")
+            git.run("config", "core.sparseCheckoutCone", "false")
         git.run("remote", "add", "origin", candidate if role == "head" else upstream)
         if git.run("rev-parse", "HEAD").stdout.decode().strip() != commit:
             raise ValueError("materialized head differs from its immutable identity")
         stage.rename(destination)
-    return dict(role=role, commit=commit, seconds=round(time.monotonic() - started, 3))
+    result = dict(role=role, commit=commit, seconds=round(time.monotonic() - started, 3))
+    if patterns is not None:
+        result["paths"] = list(paths)
+    return result
+
+
+def widen(workspace, role, paths, fallback=None):
+    """Add exact paths to a sparse checkout made by materialize.
+
+    The checkout's metadata repository is the clean one materialize wrote; the
+    added files come from the same immutable commit already checked out. With
+    a fallback, a path that is not plain (such as one with `.` or empty parts,
+    which readers may normalise) adds the whole fallback path instead, a
+    superset of anything such a path could name below it.
+    """
+    workspace = workspace_path(workspace)
+    if role not in ROLES:
+        raise ValueError("unknown checkout role")
+    if fallback is not None:
+        sparse_patterns([fallback])
+        plain = []
+        for path in paths:
+            try:
+                sparse_patterns([path])
+            except ValueError:
+                path = fallback
+            if path not in plain:
+                plain.append(path)
+        paths = plain
+    patterns = sparse_patterns(paths)
+    checkout = workspace / ROLES[role]
+    metadata = checkout / ".git"
+    sparse = metadata / "info/sparse-checkout"
+    if (
+        checkout.is_symlink() or not checkout.is_dir()
+        or metadata.is_symlink() or not metadata.is_dir()
+        or sparse.is_symlink() or not sparse.is_file()
+    ):
+        raise ValueError("widen needs a sparse checkout made by materialize")
+    if not patterns:
+        return dict(role=role, added=[])
+    started = time.monotonic()
+    git = shutil.which("git")
+    if git is None:
+        raise OSError("Git is unavailable")
+    with tempfile.TemporaryDirectory(prefix="ci-checkout-home-") as home:
+        env = {
+            "PATH": os.defpath, "HOME": home, "LC_ALL": "C",
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1",
+        }
+        command = [git, "--no-replace-objects", f"--git-dir={metadata}", f"--work-tree={checkout}",
+                   "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null", *SPARSE_OPTIONS]
+        before = subprocess.run(command + ["rev-parse", "HEAD"], env=env, check=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120).stdout
+        with sparse.open("a") as stream:
+            stream.write("".join(p + "\n" for p in patterns))
+        # Classic sparse update: apply the extended patterns to the index's tree.
+        subprocess.run(command + ["read-tree", "-mu", "HEAD"], env=env, check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+        after = subprocess.run(command + ["rev-parse", "HEAD"], env=env, check=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120).stdout
+        if before != after:
+            raise ValueError("widened checkout moved off its immutable identity")
+    return dict(role=role, added=list(paths), seconds=round(time.monotonic() - started, 3))
 
 
 def main():
@@ -273,6 +367,14 @@ def main():
     checkout.add_argument("--workspace", default=".")
     checkout.add_argument("--role", choices=ROLES, required=True)
     checkout.add_argument("--commit", required=True)
+    checkout.add_argument("--path", dest="paths", action="append", default=None,
+                          help="check out only this repository-relative file or directory (repeatable)")
+    more = actions.add_parser("widen")
+    more.add_argument("--workspace", default=".")
+    more.add_argument("--role", choices=ROLES, required=True)
+    more.add_argument("--path", dest="paths", action="append", default=[],
+                      help="add this repository-relative file or directory (repeatable)")
+    more.add_argument("--fallback", help="add this path instead of any --path that is not plain")
     args = vars(parser.parse_args())
     action = args.pop("action")
     try:
@@ -291,6 +393,8 @@ def main():
                 # reaches this process rather than a command-substitution shell.
                 with environment.open("a") as stream:
                     stream.write("CI_SOURCE_OBJECTS=" + result["store"] + "/objects\n")
+        elif action == "widen":
+            result = widen(**args)
         else:
             result = materialize(**args)
         print(json.dumps(result, sort_keys=True))

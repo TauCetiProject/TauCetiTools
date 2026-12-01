@@ -102,6 +102,70 @@ class Checkouts(unittest.TestCase):
         self.assertNotIn(token, (store / "config").read_text() + (store / "identity.json").read_text())
         self.assertFalse(list(self.workspace.glob(".ci-checkout-*")))
 
+    def test_sparse_trusted_checkouts_hold_only_listed_paths_and_still_integrate(self):
+        self.git(self.repo, "checkout", "-q", "main")
+        (self.repo / "Fixture").mkdir()
+        (self.repo / "Fixture/mathlib-shims.json").write_text("[]\n")
+        (self.repo / "Fixture/Shim.lean").write_text("-- listed\n")
+        (self.repo / "Fixture/we*ird [x].lean").write_text("-- glob characters\n")
+        (self.repo / "Fixture/wexird x.lean").write_text("-- must not match the escaped glob\n")
+        (self.repo / "Fixture/Other.lean").write_text("-- not listed\n")
+        tip = self.commit(self.repo, "sources under the library")
+        self.fetch(base=tip)
+        config = ["lakefile.toml", "lakefile.lean", "lake-manifest.json", "lean-toolchain"]
+        self.materialize("head", self.head)
+        result = checkout.materialize(self.workspace, "base", tip, paths=config + ["Fixture/mathlib-shims.json"])
+        self.assertEqual(result["paths"], config + ["Fixture/mathlib-shims.json"])
+        checkout.materialize(self.workspace, "mergebase", self.base, paths=config)
+
+        def files(role):
+            root = self.workspace / checkout.ROLES[role]
+            return sorted(str(p.relative_to(root)) for p in root.rglob("*")
+                          if p.is_file() and ".git" not in p.relative_to(root).parts)
+
+        # Listed files the commit has are present, byte for byte; lakefile.lean is absent,
+        # as in a complete checkout of a commit without one.
+        self.assertEqual(files("base"), ["Fixture/mathlib-shims.json", "lake-manifest.json", "lakefile.toml",
+                                         "lean-toolchain"])
+        self.assertEqual(files("mergebase"), ["lake-manifest.json", "lakefile.toml", "lean-toolchain"])
+        for name in ("lakefile.toml", "lake-manifest.json", "lean-toolchain"):
+            self.assertEqual((self.workspace / "base" / name).read_bytes(), (self.repo / name).read_bytes())
+        base = self.workspace / "base"
+        self.assertEqual(self.git(base, "rev-parse", "HEAD"), tip)
+        self.assertEqual(self.git(base, "status", "--porcelain"), "")
+        self.assertEqual(self.git(base, "show", "HEAD:Fixture/Other.lean"), "-- not listed")
+
+        checkout.widen(self.workspace, "base", ["Fixture/Shim.lean", "Fixture/we*ird [x].lean", "Fixture/Gone.lean"])
+        self.assertEqual(files("base"), ["Fixture/Shim.lean", "Fixture/mathlib-shims.json", "Fixture/we*ird [x].lean",
+                                         "lake-manifest.json", "lakefile.toml", "lean-toolchain"])
+        self.assertEqual(self.git(base, "rev-parse", "HEAD"), tip)
+        # A path that is not plain adds the whole fallback directory instead.
+        checkout.widen(self.workspace, "base", ["Fixture/./Other.lean"], fallback="Fixture")
+        self.assertIn("Fixture/Other.lean", files("base"))
+        self.assertIn("Fixture/wexird x.lean", files("base"))
+        with self.assertRaisesRegex(ValueError, "plain"):
+            checkout.widen(self.workspace, "base", ["../escape"])
+        with self.assertRaisesRegex(ValueError, "sparse checkout made by materialize"):
+            checkout.widen(self.workspace, "head", ["lakefile.toml"])
+
+        # The integration reads only B's metadata, so a sparse B yields the same tested tree.
+        identity = prepare(self.workspace / "pr", base, self.head, tip, "pr-integration")
+        pr = self.workspace / "pr"
+        self.assertEqual(self.git(pr, "rev-parse", "HEAD^{tree}"), identity["tested_tree"])
+        self.assertEqual((pr / "Fixture/Other.lean").read_text(), "-- not listed\n")
+        self.assertEqual((pr / "base-only").read_text(), "base advanced\n")
+
+    def test_sparse_paths_are_literal_and_plain(self):
+        self.assertEqual(checkout.sparse_patterns(["a/b.lean", "x*y?[z]!#\\w", "t "]),
+                         ["/a/b.lean", "/x\\*y\\?\\[z\\]\\!\\#\\\\w", "/t\\ "])
+        for bad in ("", "/abs", "a//b", "a/./b", "../x", "a/..", ".git/config", "A/.GIT", "new\nline", "a/"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "plain"):
+                checkout.sparse_patterns([bad])
+        self.fetch()
+        with self.assertRaisesRegex(ValueError, "at least one path"):
+            checkout.materialize(self.workspace, "base", self.tip, paths=[])
+        self.assertFalse((self.workspace / "base").exists())
+
     def test_fork_only_head_and_captured_base(self):
         fork = self.root / "fork"
         self.git(self.root, "clone", "-q", self.repo, fork)
