@@ -120,6 +120,16 @@ def is_mount(path):
     return os.path.ismount(path)
 
 
+def bound(path):
+    """Whether path is a mount point, from the mount table: unlike os.path.ismount, this also
+    sees a bind mount whose source is on the same filesystem as its target."""
+    try:
+        return subprocess.run(["findmnt", "-n", "--mountpoint", str(path)], capture_output=True,
+                              timeout=60).returncode == 0
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
 def mount_type(path):
     try:
         return run(["findmnt", "-n", "-o", "FSTYPE", "--mountpoint", str(path)]).stdout.strip()
@@ -216,7 +226,7 @@ def toolchain(project, *, tree=TREE, toolchains=None, sudo=("sudo", "-n"), githu
             run([*sudo, "mount", "--bind", "-o", "ro,nosuid,nodev", str(source), str(target)])
         except (subprocess.SubprocessError, OSError):
             raise Miss("mount-failed") from None
-        if not is_mount(target) or not read_only(target) or not (target / "bin/lean").is_file():
+        if not bound(target) or not read_only(target) or not (target / "bin/lean").is_file():
             raise RuntimeError("the toolchain bind is not a read-only copy of the entry's")
         verdict = "hit"
         print(f"Shared CI tree toolchain: hit; {name} from entry {ready['id']}, read-only")
@@ -227,13 +237,13 @@ def toolchain(project, *, tree=TREE, toolchains=None, sudo=("sudo", "-n"), githu
         print(f"::warning::shared CI tree toolchain failed ({type(error).__name__}: {error}); installing it")
     if verdict != "hit" and made:
         # Back to no toolchain at all, so the restore installs it; a stuck bind stops the job.
-        if mounted and is_mount(target):
+        if mounted and bound(target):
             try:
                 run([*sudo, "umount", str(target)])
             except (subprocess.SubprocessError, OSError):
                 pass
         try:
-            if is_mount(target):
+            if bound(target):
                 raise OSError("still mounted")
             target.rmdir()
         except OSError:

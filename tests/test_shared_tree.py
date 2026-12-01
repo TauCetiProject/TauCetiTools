@@ -330,7 +330,7 @@ class FakeBinds:
                     return real_is_file(Path(source) / str(path)[len(target) + 1:])
             return real_is_file(path)
         self.patches = [patch.object(shared_tree, "run", side_effect=self.run),
-                        patch.object(shared_tree, "is_mount", side_effect=lambda p: str(p) in self.mounted),
+                        patch.object(shared_tree, "bound", side_effect=lambda p: str(p) in self.mounted),
                         patch.object(shared_tree, "read_only", return_value=True),
                         patch.object(Path, "is_file", is_file)]
         for item in self.patches:
@@ -487,7 +487,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("steps.shared.outputs.hit != 'true'", next(s for s in steps if s.get("id") == "restore")["if"])
         # The install still runs on a miss, and lean --version checks the result either way.
         install = steps[-1]["run"]
-        self.assertIn('if [ "$SHARED_HIT" = true ]', install)
+        self.assertIn('if [ "${SHARED_HIT:-}" = true ]', install)
         self.assertIn("elan toolchain install", install)
         self.assertTrue(install.rstrip().endswith("lean --version"))
 

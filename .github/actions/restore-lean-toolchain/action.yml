@@ -63,7 +63,7 @@ runs:
       run: |
         set -euo pipefail
         export PATH="$HOME/.elan/bin:$PATH"
-        if [ "$SHARED_HIT" = true ]; then
+        if [ "${SHARED_HIT:-}" = true ]; then
           echo "Using the shared build tree's read-only copy of $(cat "$PROJECT/lean-toolchain")"
         elif ! python3 "$TOOLING/scripts/toolchain_snapshot.py" verify "$PROJECT/lean-toolchain" --root "$SNAPSHOT"; then
           echo '::notice::toolchain snapshot absent/invalid; installing from leanprover/lean4'
