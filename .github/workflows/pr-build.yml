@@ -723,8 +723,10 @@ jobs:
             echo "::warning::cannot determine the complete immutable scope — routing to human"
           fi
           # File names are candidate text: none of them can be read as a workflow command.
-          echo "changed files:"; bash gate/scripts/without-workflow-commands.sh printf '%s\n' "$files"
+          # The list goes to a file first: a large diff (a Mathlib bump touches thousands of files)
+          # exceeds the kernel's per-argument limit, so it cannot be an argument to the wrapper.
           printf '%s\n' "$files" > "$RUNNER_TEMP/scope-files"
+          echo "changed files:"; bash gate/scripts/without-workflow-commands.sh cat "$RUNNER_TEMP/scope-files"
           # The root $LEAN_ROOT.lean is allowed alongside $LEAN_ROOT/: it is the (intentionally
           # empty) library root, normally untouched, but a PR may edit it. Everything else
           # outside $LEAN_ROOT/ (scripts/, .github/, arbitrary Lake config) routes to a human.
