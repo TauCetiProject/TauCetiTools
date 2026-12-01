@@ -106,6 +106,25 @@ class SetupTemplateTests(SetupFixture):
                 self.assertIn("scripts/pr_status/batch.py", workflow)
                 self.assertFalse((checkout / ".github/workflows/zulip-healthcheck.yml").exists())
 
+    def test_pr_status_requests_members_read_only_to_list_a_signers_team(self):
+        from tauceti_tools.project import parse
+        from tauceti_tools.scaffold import initial_configuration
+
+        cases = [("one/Project", None, False), ("one/Project", "*", False), ("one/Project", "alice, bob", False),
+                 ("one/Project", "@one/reviewers", True), ("TauCetiProject/TauCeti", None, True),
+                 ("TauCetiProject/TauCeti", "*", False)]
+        pins = self.config.read_text().partition("\n[tools.tools]")
+        for index, (repository, signers, expected) in enumerate(cases):
+            with self.subTest(repository=repository, signers=signers):
+                text = initial_configuration(repository, "human") + "".join(pins[1:])
+                if signers:
+                    text += f'[review]\nsigners = "{signers}"\n'
+                checkout = self.root / f"signers-{index}"
+                checkout.mkdir()
+                write_project(parse(text.encode()), checkout)
+                workflow = (checkout / ".github/workflows/pr-status.yml").read_text()
+                self.assertEqual(workflow.count("permission-members: read"), int(expected))
+
     def test_app_permission_prerequisite_precedes_registration(self):
         _, steps = app_setup(self.project, "automation", organization=True)
         self.assertIn("organization owner or an authorized GitHub App manager", steps[0])

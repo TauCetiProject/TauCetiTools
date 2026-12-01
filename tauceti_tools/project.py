@@ -32,6 +32,11 @@ CANONICAL = "TauCetiProject/TauCeti"
 DOCS = "https://github.com/TauCetiProject/TauCetiTools/blob/main/docs/project-setup.md"
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 REF_RE = re.compile(r"[0-9a-f]{40}\Z")
+_LOGIN = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[bot\])?"
+# The review engine's grammar for scoreboard signers: a team, every account, or named logins.
+SIGNERS_RE = re.compile(
+    rf"@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+|\*|{_LOGIN}(?:\s*,\s*{_LOGIN})*"
+)
 QUALIFIED_ONLY = "qualified-only:unavailable"
 QUALIFIED_CONTEXT_VARIABLES = (
     "TAUCETI_QUALIFIED_ONLY", "TAUCETI_SOURCE_CANDIDATE", "CLAIM_REPO", "CLAIM_GIT_URL",
@@ -198,6 +203,8 @@ class Project:
         cache = self.service("cache")
         return {
             "TAUCETI_RUBRICS": json.dumps(self.raw.get("review", {}).get("rubrics", [])),
+            # Empty selects the review engine's default for the project.
+            "TAUCETI_SCOREBOARD_SIGNERS": self.raw.get("review", {}).get("signers", ""),
             "TAUCETI_BASE_BRANCH": self.branch,
             "TAUCETI_LEAN_ROOT": self.roots[0],
             "TAUCETI_LEAN_ROOTS": json.dumps(self.roots),
@@ -445,6 +452,8 @@ def _validate(raw: dict, source: str) -> Project:
         raise ConfigError("review.rubrics must be a nonempty list of rubric names")
     if "rubrics_ref" in review and not REF_RE.fullmatch(str(review["rubrics_ref"])):
         raise ConfigError("review.rubrics_ref must be an immutable full commit SHA")
+    if "signers" in review and not (isinstance(review["signers"], str) and SIGNERS_RE.fullmatch(review["signers"])):
+        raise ConfigError('review.signers must be "@org/team", a comma-separated list of logins, or "*"')
     for name, value in _table(raw, "features").items():
         if not isinstance(value, bool):
             raise ConfigError(f"features.{name} must be true or false")

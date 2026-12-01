@@ -109,6 +109,12 @@ Its main fields are `repositories.content`, `repositories.roadmap`, `project.bra
 Use actual repository names and immutable full commit SHAs. Do not place passwords,
 tokens, PEM keys or database URLs in the public configuration.
 
+Every account's review scoreboard counts toward merging unless `[review]` names the
+signers: `signers = "@ExampleOrg/reviewers"` counts only the boards of that organization
+team's members, and `signers = "alice, bob"` only those logins'. A team is listed each time
+the merge gate runs, so the automation App then also needs **Organization permissions →
+Members: Read**, which the generated `pr-status.yml` requests once the setting names a team.
+
 Commands select configuration in this order: explicit `--conf PATH_OR_HTTPS_URL`,
 `TAUCETI_CONF`, `./tauceti.toml`, then `tauceti.toml` at the current Git checkout's root.
 For example, `tauceti doctor` works from the content checkout or any of its subdirectories.

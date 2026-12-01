@@ -157,6 +157,18 @@ class ProjectTests(unittest.TestCase):
         project = parse((text + '\n[tools.tools]\nrepo="one/Tools"\nref="main"\n').encode())
         self.assertEqual(project.tool("tools")["ref"], "main")
 
+    def test_scoreboard_signers_reach_the_review_engine_as_written(self):
+        text = initial_configuration("one/Project", "human")
+        self.assertEqual(parse(text.encode()).environment()["TAUCETI_SCOREBOARD_SIGNERS"], "")
+        for value in ("@one/reviewers", "*", "alice, bob_2, review-app[bot]"):
+            with self.subTest(value=value):
+                project = parse((text + f'\n[review]\nsigners = "{value}"\n').encode())
+                self.assertEqual(project.environment()["TAUCETI_SCOREBOARD_SIGNERS"], value)
+                self.assertEqual(project._local_environment()["TAUCETI_SCOREBOARD_SIGNERS"], value)
+        for bad in ('""', '"@reviewers"', '"@one/team/extra"', '"alice; bob"', '"alice,,bob"', '["alice"]'):
+            with self.subTest(bad=bad), self.assertRaises(ConfigError):
+                parse((text + f"\n[review]\nsigners = {bad}\n").encode())
+
     def test_inaccessible_repository_has_no_false_absence_or_implicit_creation(self):
         class Unavailable:
             def read(self, path):

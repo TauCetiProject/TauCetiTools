@@ -11,6 +11,10 @@ that the PR's head, base, lifecycle and hold state have not changed before
 reporting readiness. The gate selects the newest completed current-head review,
 requires every configured rubric, handles legacy scoreboard tables,
 and enforces build, scope, allowed paths and pin-validation rules.
+It counts only scoreboards posted by the project's signers (`signers` under `[review]`
+in `tauceti.toml`). Where those are a team, the token needs organization Members: read
+to list it; a job that keeps another token for its reads passes one with that
+permission as `TAUCETI_SIGNERS_TOKEN`, as the Pages readiness audit does.
 Drafts, held PRs and stacked bases are reported separately.
 
 | Label | Meaning |

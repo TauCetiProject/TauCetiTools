@@ -5,6 +5,7 @@ from contextlib import nullcontext
 import time
 import importlib
 import json
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -19,15 +20,23 @@ PR = {"number": 1, "state": "open", "head": {"sha": HEAD}, "base": {"ref": "main
 STATUSES = {"build": "success", "scope": "success", "bump-guard": "success"}
 MERGE_BASE = "mergebase"
 PATHS = ["TauCeti/X.lean"]
+SIGNER = "reviewer"
 
 
-def board(states=None, head=HEAD, mode="commit", updated="2026-09-16T01:00:00Z", extra=None):
+def setUpModule():
+    # Named signers, so no test lists a team. An engine that predates signers ignores the setting.
+    named = patch.dict(os.environ, {"TAUCETI_SCOREBOARD_SIGNERS": SIGNER})
+    named.start()
+    unittest.addModuleCleanup(named.stop)
+
+
+def board(states=None, head=HEAD, mode="commit", updated="2026-09-16T01:00:00Z", extra=None, login=SIGNER):
     if states is None:
         states = {r: "green" for r in readiness.engine().DEFAULT_RUBRICS}
     meta = {"head_sha": head, "mode": mode, "states": states, "merge_base_sha": MERGE_BASE}
     meta.update(extra or {})
     return {"body": "<!--tauceti-scoreboard--><!--tauceti-meta:v1 " + json.dumps(meta) + "-->",
-            "updated_at": updated}
+            "updated_at": updated, "user": {"login": login}}
 
 
 def marker(head=HEAD, expires=NOW + 60):
@@ -158,6 +167,21 @@ class GateContract(unittest.TestCase):
             states = {r: "green" for r in gate.rubrics_for(readiness.core.REPO, 101)}
             self.check("ready-to-merge", pr=later, comments=[board(states=states)])
 
+    def test_only_a_signers_board_counts(self):
+        if not hasattr(readiness.engine(), "scoreboard_signers"):
+            self.skipTest("the pinned review engine counts every account's board")
+        outsider = board(login="author")
+        self.check("awaiting-review", comments=[outsider])
+        self.check("ready-to-merge", comments=[outsider, board()])
+        named = readiness.classify(PR, [outsider], STATUSES, PATHS, MERGE_BASE, NOW, signers=frozenset({"author"}))
+        self.assertEqual(named["category"], "ready-to-merge")
+
+    def test_signers_are_the_repositorys_and_an_earlier_pin_has_none(self):
+        signers = SimpleNamespace(configured=lambda repo: "for " + repo, resolve=lambda spec: {spec})
+        gate = SimpleNamespace(scoreboard_signers=signers)
+        self.assertEqual(readiness.scoreboard_signers(gate, "Other/Repo"), {"for Other/Repo"})
+        self.assertIsNone(readiness.scoreboard_signers(SimpleNamespace(), "Other/Repo"))
+
     def test_ci_failure_and_missing_build_are_never_ready(self):
         self.check("ci-failed", statuses=dict(STATUSES, build="failure"))
         self.check("awaiting-CI", statuses=dict(STATUSES, build="pending"))
@@ -210,6 +234,21 @@ class ReadEvidence(unittest.TestCase):
         self.assertEqual(expired['category'], 'awaiting-CI')
         self.assertEqual(eligibility.call_count, 2)
         self.assertEqual(diff.return_value.git_diff.call_count, 1)
+
+    def test_a_membership_change_is_never_answered_from_the_cache(self):
+        from transport import ReconciliationAPI
+        api = ReconciliationAPI()
+        api.shared_evidence, api.git_cache, api.policy = MagicMock(), 'verified-git-cache', 'policy-pin'
+        decided = dict(head=HEAD, number=1, eligible=True, category='ready-to-merge', reason='', gate=None)
+        with patch.object(readiness.core, 'transport', api), \
+             patch.object(readiness, 'evidence', side_effect=lambda *a, **kw: (copy.deepcopy(PR), [board()], STATUSES)), \
+             patch('tauceti_tools.git_inputs.merge_base', return_value=MERGE_BASE), \
+             patch.object(readiness, 'scoreboard_signers', side_effect=[{'a'}, {'a'}, {'a', 'b'}]), \
+             patch.object(readiness, 'classify', side_effect=lambda *a, **kw: dict(decided)) as classify:
+            for _ in range(3):
+                readiness.assess(1, repo='owner/repo')
+        self.assertEqual((api.cache_hits, classify.call_count), (1, 2))
+        self.assertEqual(classify.call_args.kwargs['signers'], {'a', 'b'})
 
     def test_a_labelled_failing_head_is_never_answered_from_the_cache(self):
         from transport import ReconciliationAPI

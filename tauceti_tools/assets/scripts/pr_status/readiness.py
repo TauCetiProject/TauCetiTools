@@ -182,6 +182,15 @@ def required_rubrics(gate, repo, number):
     return list(rubrics_for(repo, number) if rubrics_for else gate.DEFAULT_RUBRICS)
 
 
+def scoreboard_signers(gate, repo):
+    """The accounts whose scoreboards count for `repo`, as the engine's signer set.
+
+    None from an earlier pin, which counts every account's board. The engine lists a team once
+    per process and raises if it cannot."""
+    module = getattr(gate, "scoreboard_signers", None)
+    return None if module is None else module.resolve(module.configured(repo))
+
+
 def preliminary(pr):
     """Reporting states that require no review history, merge base or diff."""
     result = dict(head=pr['head']['sha'], number=pr['number'], eligible=False,
@@ -219,15 +228,20 @@ def queue_recovery_requested(comments, head):
     return False
 
 
-def classify(pr, comments, statuses, paths, merge_base_sha, now=None, self_tested=False, repo=None):
+def classify(pr, comments, statuses, paths, merge_base_sha, now=None, self_tested=False, repo=None,
+             signers=None):
     """Pure evaluation of a fetched PR. Reservations and queue capacity are separate.
 
     `paths` are the PR's changed paths and `merge_base_sha` the merge base its diff is taken
-    from; the gate accepts a scoreboard only for the merge base it reviewed."""
+    from; the gate accepts a scoreboard only for the merge base it reviewed. `signers` is the
+    engine's signer set, by default the one configured for the repository."""
     cheap = preliminary(pr)
     if cheap is not None:
         return cheap
     gate = engine()
+    if signers is None:
+        signers = scoreboard_signers(gate, repo or core.REPO)
+    counted = {} if signers is None else {"signers": signers}
     rubrics = required_rubrics(gate, repo or core.REPO, pr["number"])
     head = pr["head"]["sha"]
     result = {"head": head, "number": pr["number"], "eligible": False,
@@ -236,7 +250,7 @@ def classify(pr, comments, statuses, paths, merge_base_sha, now=None, self_teste
         comments, head, set(rubrics), paths,
         statuses.get("build", ""), statuses.get("bump-guard", ""),
         scope=statuses.get("scope", ""), now=now, merge_base_sha=merge_base_sha,
-        **({"self_tested": True} if self_tested else {}))
+        **({"self_tested": True} if self_tested else {}), **counted)
     result["gate"] = verdict
     result["reason"] = verdict["reason"]
     if verdict["merge"] and queue_recovery_requested(comments, head):
@@ -250,7 +264,7 @@ def classify(pr, comments, statuses, paths, merge_base_sha, now=None, self_teste
         result["category"] = ("ci-failed" if statuses.get("build", "").lower()
                               in {"failure", "error"} else "awaiting-CI")
     else:
-        latest = gate.latest_current_scoreboard(comments, head)
+        latest = gate.latest_current_scoreboard(comments, head, **counted)
         if latest is None or latest[1].get("mode") == "init":
             result["category"] = "awaiting-review"
         elif not verdict["review_safe"] and meta_merge_base(latest) != merge_base_sha:
@@ -398,11 +412,14 @@ def assess(pr, repo=None, now=None):
     # real failure would keep its cached answer. A labelled failing head is always reassessed.
     contested = (cheap is None and declarations.LABEL in declarations.label_names(current.get("labels"))
                  and declarations.red_build(statuses.get("build", "")))
+    signers = scoreboard_signers(engine(), repo) if cheap is None else None
     cached, key = None, None
     if core.transport is not None and core.transport.shared_evidence is not None and not contested:
         from shared import decision_key
         from labels import STATUS_LABELS
-        key = decision_key(current, comments, statuses, merge_base, core.transport.policy, STATUS_LABELS, repo=repo)
+        # A decision holds for its signer set: a membership change re-decides at once.
+        key = decision_key(current, comments, statuses, merge_base,
+                           [core.transport.policy, sorted(signers or ())], STATUS_LABELS, repo=repo)
         with core.transport.decision_lock:
             candidate = core.transport.decisions.get(str(number))
             if candidate and candidate.get('key') == key and candidate.get('valid_until', 0) > time.time():
@@ -430,10 +447,12 @@ def assess(pr, repo=None, now=None):
                      if core.transport is not None else reconcile_local_route(number, repo, pr=current, paths=paths))
             if local and set(paths) & {"lake-manifest.json", "lean-toolchain"}:
                 statuses["bump-guard"] = "success"  # Real inline guard, never a published receipt.
-        result = classify(current, comments, statuses, paths or [], merge_base, now=now, self_tested=local)
+        result = classify(current, comments, statuses, paths or [], merge_base, now=now, self_tested=local,
+                          repo=repo, signers=signers)
         if paths is None and result["category"] in {"needs-human-review", "merge-check-failed"}:
             paths = changed_paths()
-            result = classify(current, comments, statuses, paths, merge_base, now=now, self_tested=local)
+            result = classify(current, comments, statuses, paths, merge_base, now=now, self_tested=local,
+                              repo=repo, signers=signers)
         if drop:
             result["drop_self_tested"] = True
         elif labelled:
