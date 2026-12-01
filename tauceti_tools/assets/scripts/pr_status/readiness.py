@@ -412,12 +412,13 @@ def assess(pr, repo=None, now=None):
     # real failure would keep its cached answer. A labelled failing head is always reassessed.
     contested = (cheap is None and declarations.LABEL in declarations.label_names(current.get("labels"))
                  and declarations.red_build(statuses.get("build", "")))
-    signers = scoreboard_signers(engine(), repo) if cheap is None else None
-    cached, key = None, None
+    cached, key, signers = None, None, None
     if core.transport is not None and core.transport.shared_evidence is not None and not contested:
         from shared import decision_key
         from labels import STATUS_LABELS
         # A decision holds for its signer set: a membership change re-decides at once.
+        if cheap is None:
+            signers = scoreboard_signers(engine(), repo)
         key = decision_key(current, comments, statuses, merge_base,
                            [core.transport.policy, sorted(signers or ())], STATUS_LABELS, repo=repo)
         with core.transport.decision_lock:
