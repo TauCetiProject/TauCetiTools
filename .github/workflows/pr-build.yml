@@ -1293,16 +1293,16 @@ jobs:
           if [ -f "base/$LEAN_ROOT/mathlib-shims.json" ]; then
             cp "base/$LEAN_ROOT/mathlib-shims.json" "$base_shims"
             # The sparse B checkout holds the registry but not its sources. The ratchet reads
-            # B's copy of sources the registry lists (only those, all under TauCeti/), so add
+            # B's copy of sources the registry lists (only those, all under the library), so add
             # exactly those paths from B's commit; any path that is not plain adds all of
-            # TauCeti/ instead. A listed path B lacks stays absent, as in a full checkout.
+            # $LEAN_ROOT/ instead. A listed path B lacks stays absent, as in a full checkout.
             mapfile -d '' -t shim_sources < <(jq -j 'if type == "array" then .[] | objects
               | .sources | arrays | .[] | strings | . + "\u0000" else empty end' "$base_shims")
             if [ "${#shim_sources[@]}" -gt 0 ]; then
               widen=()
               for source in "${shim_sources[@]}"; do widen+=("--path=$source"); done
               python3 gate/scripts/ci_checkout.py widen --workspace "$GITHUB_WORKSPACE" --role base \
-                --fallback TauCeti "${widen[@]}"
+                --fallback "$LEAN_ROOT" "${widen[@]}"
             fi
             echo "BASE_SHIM_REGISTRY=$base_shims" >> "$GITHUB_ENV"
             echo "BASE_SHIM_ROOT=$(realpath base)" >> "$GITHUB_ENV"
