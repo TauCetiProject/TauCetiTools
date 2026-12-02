@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -113,6 +114,61 @@ class CiGitTests(unittest.TestCase):
                         "commit", "--quiet", "--allow-empty", "-m", "fork-only head"], check=True)
         fork_head = subprocess.check_output(["git", "-C", str(fork), "rev-parse", "HEAD"]).decode().strip()
         self.assertEqual(self.resolve(head_repository="Fork/Repo", head=fork_head)["mergebase"], self.base)
+
+    def test_stalled_identity_fetch_is_retried_with_the_same_refs(self):
+        real = ci_git.run_process_group
+        commands = []
+
+        def stall_once(command, env, timeout):
+            commands.append(command)
+            if len(commands) == 1:
+                raise subprocess.TimeoutExpired(command, timeout)
+            return real(command, env, timeout)
+
+        with patch.object(ci_git, "run_process_group", side_effect=stall_once), \
+                patch.object(ci_git.time, "sleep") as sleep, patch("sys.stderr") as stderr:
+            result = self.resolve()
+        self.assertEqual(result, dict(base_sha=self.tip, mergebase=self.base, staging_sha=""))
+        self.assertEqual(len(commands), 2)
+        self.assertEqual(commands[0], commands[1])
+        self.assertEqual(commands[0][-2:], ["+refs/heads/main:refs/ci/base", f"+{self.head}:refs/ci/head"])
+        self.assertEqual(sleep.call_count, 1)
+        self.assertTrue(10 <= sleep.call_args.args[0] <= 20)
+        written = "".join(call.args[0] for call in stderr.write.call_args_list)
+        self.assertIn("fetch attempt 1/3 exceeded its 120-second deadline; retrying", written)
+
+    def test_identity_fetch_fails_closed_after_three_attempts(self):
+        def stall(command, env, timeout):
+            raise subprocess.TimeoutExpired(command, timeout)
+
+        with patch.object(ci_git, "run_process_group", side_effect=stall) as transfer, \
+                patch.object(ci_git.time, "sleep") as sleep, patch("sys.stderr"), \
+                self.assertRaises(subprocess.TimeoutExpired):
+            self.resolve()
+        self.assertEqual(transfer.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_fetch_deadline_stops_the_whole_process_group(self):
+        marker = self.root / "child.pid"
+        script = ("import subprocess, sys\n"
+                  "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                  f"open({str(marker)!r}, 'w').write(str(child.pid))\n"
+                  "child.wait()\n")
+        with self.assertRaises(subprocess.TimeoutExpired):
+            ci_git.run_process_group([sys.executable, "-c", script], dict(os.environ), 2)
+        child = int(marker.read_text())
+        for _ in range(50):
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            # A killed child stays a zombie until init reaps it; that is not running.
+            status = Path(f"/proc/{child}/stat")
+            if status.exists() and status.read_text().split(")")[-1].split()[0] == "Z":
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("the transfer's child outlived its deadline")
 
     def test_bad_repositories_refs_and_ids_fail_closed(self):
         for repository in ("/tmp/evil", "../Repo", "Owner/Repo\n--upload-pack=evil", "https://evil.invalid/repo"):
