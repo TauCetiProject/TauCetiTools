@@ -844,6 +844,16 @@ class ThreadExhaustionTests(unittest.TestCase):
         self.assertEqual(self.recover(api, apply=True), [])  # the retry is spent
         self.assertEqual(dispatches(api), ["1"])
 
+    def test_a_runner_setup_failure_is_retried_once_like_a_thread_failure(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/pr-build.yml").read_text()
+        self.assertIn(f'state=failure; desc="{recovery.SETUP_DESCRIPTION}"', workflow)
+        api = self.api(description=recovery.SETUP_DESCRIPTION)
+        selected = self.recover(api, apply=True)
+        self.assertEqual([s["retry_of_interrupted"] for s in selected], [30])
+        self.assertEqual(dispatches(api), ["1"])
+        self.assertEqual(self.recover(api, apply=True), [])  # the retry is spent
+        self.assertEqual(dispatches(api), ["1"])
+
     def test_an_ordinary_failure_is_not_retried(self):
         api = self.api(description="sandboxed build, audit, or simp-NF lint failed")
         self.assertEqual(self.recover(api, apply=True), [])
