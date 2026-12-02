@@ -65,9 +65,9 @@ on:
       unaudited:
         description: >-
           Publish under the unaudited cache scope (`<repository>-unaudited`) instead of the
-          repository's own: the outputs of a bors staging build whose audits or lints failed. Only the
+          repository's own: the outputs of a failed staging build (bors or verified source CI). Only the
           queue's repair worker and later staging runs read that scope, and they audit what they build
-          from it. Never with trusted or a source candidate.
+          from it. Never with trusted.
         required: false
         default: false
         type: boolean
@@ -118,8 +118,8 @@ jobs:
         env:
           UNAUDITED_TRUSTED: ${{ inputs.trusted }}
         run: |
-          if [ "$UNAUDITED_TRUSTED" = true ] || [ "$SOURCE_CANDIDATE" = true ]; then
-            echo '::error::unaudited outputs are never published to the trusted channel or for a source candidate'
+          if [ "$UNAUDITED_TRUSTED" = true ]; then
+            echo '::error::unaudited outputs are never published to the trusted channel'
             exit 1
           fi
           case "$CACHE_SCOPE" in
