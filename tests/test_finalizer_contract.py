@@ -34,32 +34,60 @@ class PublicationGate(unittest.TestCase):
         # A queue batch publishes whenever it staged its outputs, even when status reporting failed:
         # only `build` lets a candidate land. Staging itself requires every sandboxed phase to pass
         # (test_failed_checks_stage_nothing).
-        gate = yaml.safe_load((ROOT / ".github/workflows/pr-build.yml").read_text())["jobs"]["publish-merge-group-cache"]["if"]
-        for cancelled, staged, required, expected in (
-            (False, "true", "true", True),
-            (False, "false", "true", False),
-            (False, "", "true", False),
-            (False, "true", "false", False),
-            (True, "true", "true", False),
+        jobs = yaml.safe_load((ROOT / ".github/workflows/pr-build.yml").read_text())["jobs"]
+        public = jobs["publish-merge-group-cache"]["if"]
+        unaudited = jobs["publish-unaudited-candidate-cache"]["if"]
+        for cancelled, staged, audited, required, expected_public, expected_unaudited in (
+            (False, "true", "true", "true", True, False),
+            (False, "true", "false", "true", False, True),
+            (False, "false", "true", "true", False, False),
+            (False, "", "", "true", False, False),
+            (False, "true", "true", "false", False, False),
+            (False, "true", "false", "false", False, False),
+            (False, "true", "", "true", False, False),
+            (True, "true", "true", "true", False, False),
+            (True, "true", "false", "true", False, False),
         ):
-            with self.subTest(cancelled=cancelled, staged=staged, required=required):
-                expression = gate.removeprefix("${{").removesuffix("}}")
-                for key, value in {
-                    "cancelled()": cancelled,
-                    "needs.sandboxed-build.outputs.cache-staged": staged,
-                    "needs.sandboxed-build.outputs.publication-required": required,
-                }.items():
-                    expression = expression.replace(key, repr(value))
-                expression = expression.replace("always()", "True").replace("&&", " and ").replace("!", " not ")
-                self.assertEqual(eval(expression.strip(), {"__builtins__": {}}), expected)
+            for gate, expected in ((public, expected_public), (unaudited, expected_unaudited)):
+                with self.subTest(gate=gate, cancelled=cancelled, staged=staged, audited=audited, required=required):
+                    expression = gate.removeprefix("${{").removesuffix("}}")
+                    for key, value in {
+                        "cancelled()": cancelled,
+                        "needs.sandboxed-build.outputs.cache-staged": staged,
+                        "needs.sandboxed-build.outputs.cache-audited": audited,
+                        "needs.sandboxed-build.outputs.publication-required": required,
+                    }.items():
+                        expression = expression.replace(key, repr(value))
+                    expression = expression.replace("always()", "True").replace("&&", " and ").replace("!", " not ")
+                    self.assertEqual(eval(expression.strip(), {"__builtins__": {}}), expected)
 
-    def test_failed_checks_stage_nothing(self):
+    def test_unaudited_publication_is_scoped_and_never_required(self):
+        jobs = yaml.safe_load((ROOT / ".github/workflows/pr-build.yml").read_text())["jobs"]
+        job = jobs["publish-unaudited-candidate-cache"]
+        self.assertIs(job["with"]["unaudited"], True)
+        self.assertIs(job["with"]["publication-required"], False)
+        self.assertNotIn("trusted", job["with"])
+        self.assertNotIn("source_candidate_enabled", job["with"])
+        self.assertNotIn("unaudited", jobs["publish-merge-group-cache"]["with"])
+        publisher = yaml.safe_load((ROOT / ".github/workflows/publish-lake-cache.yml").read_text())
+        env = publisher["jobs"]["publish"]["env"]
+        self.assertEqual(env["CACHE_SCOPE"],
+                         "${{ inputs.unaudited && format('{0}-unaudited', github.repository) || github.repository }}")
+        text = (ROOT / ".github/workflows/publish-lake-cache.yml").read_text()
+        self.assertNotIn('--repo "$GITHUB_REPOSITORY"', text)
+        self.assertEqual(text.count('--repo "$CACHE_SCOPE"'), 3)
+
+    def test_failed_checks_stage_only_for_the_unaudited_scope(self):
         # Batch 506 attempt 339 published two corrupt archives after its audit driver crashed on them:
-        # a failed audit or lint can mean a bad tree, so only a run whose every phase passed stages.
+        # a failed audit or lint can mean a bad tree, so only a run whose every phase passed stages
+        # as audited (the public cache). A bors staging run whose build phase passed (with its
+        # output check) stages for the unaudited scope, so the repair and the next attempt reuse it.
         steps = yaml.safe_load((ROOT / ".github/workflows/pr-build.yml").read_text())["jobs"]["sandboxed-build"]["steps"]
         stage = next(step for step in steps if step.get("id") == "cache_stage")
-        self.assertIn("steps.build.outcome == 'success'", stage["if"])
-        self.assertNotIn("steps.sandbox_build.outcome", stage["if"])
+        self.assertIn("steps.build.outcome == 'success' ||", stage["if"])
+        self.assertIn("env.ATTESTED != 'true' && env.SOURCE_CANDIDATE != 'true' && steps.sandbox_build.outcome == 'success' && steps.sandbox_finish.outcome == 'success'", stage["if"])
+        self.assertEqual(stage["env"]["AUDITED"], "${{ steps.build.outcome == 'success' && 'true' || 'false' }}")
+        self.assertIn('audited=%s', stage["run"])
         build = next(step for step in steps if step.get("id") == "build")
         for phase in ("sandbox_build", "sandbox_audits", "sandbox_module_system", "sandbox_lint_env",
                       "sandbox_lint_style", "sandbox_finish"):
