@@ -372,14 +372,27 @@ class Checkouts(unittest.TestCase):
         return directory, state
 
     def assert_dead(self, pid):
+        # A killed process closes its pipes before it becomes a zombie, so the transfer can
+        # return while the descendant is still exiting; on a loaded host that takes a while.
         path = Path(f"/proc/{pid}/stat")
-        self.assertTrue(not path.exists() or path.read_text().split()[2] == "Z", f"orphan transfer {pid}")
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                dead = path.read_text().split()[2] == "Z"
+            except FileNotFoundError:
+                dead = True
+            if dead or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        self.assertTrue(dead, f"orphan transfer {pid}")
 
     @unittest.skipUnless(sys.platform == "linux", "Linux process-group fixture")
     def test_timeout_kills_transfer_descendants_before_returning(self):
         directory, state = self.fake_git()
         with patch.dict(os.environ, PATH=str(directory) + os.pathsep + os.environ["PATH"]):
-            git = checkout.SourceGit(self.workspace / "store", self.root, fetch_timeout=0.3)
+            # Long enough for the fake git (two Python start-ups) to record its child on a
+            # loaded runner; a 0.3 s deadline sometimes fired before the record existed.
+            git = checkout.SourceGit(self.workspace / "store", self.root, fetch_timeout=5)
             with self.assertRaises(subprocess.TimeoutExpired):
                 git.transfer("https://github.com/Owner/Repo.git", [(self.head, "refs/ci/head")])
         value = json.loads(state.read_text())

@@ -132,8 +132,11 @@ class CiGitTests(unittest.TestCase):
         self.assertEqual(len(commands), 2)
         self.assertEqual(commands[0], commands[1])
         self.assertEqual(commands[0][-2:], ["+refs/heads/main:refs/ci/base", f"+{self.head}:refs/ci/head"])
-        self.assertEqual(sleep.call_count, 1)
-        self.assertTrue(10 <= sleep.call_args.args[0] <= 20)
+        # Patching ci_git.time.sleep patches the shared time module, so subprocess's own wait
+        # loop for the real second fetch also lands here; count only the retry backoff.
+        backoffs = [c.args[0] for c in sleep.call_args_list if c.args and c.args[0] >= 1]
+        self.assertEqual(len(backoffs), 1)
+        self.assertTrue(10 <= backoffs[0] <= 20)
         written = "".join(call.args[0] for call in stderr.write.call_args_list)
         self.assertIn("fetch attempt 1/3 exceeded its 120-second deadline; retrying", written)
 
@@ -146,7 +149,7 @@ class CiGitTests(unittest.TestCase):
                 self.assertRaises(subprocess.TimeoutExpired):
             self.resolve()
         self.assertEqual(transfer.call_count, 3)
-        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(len([c for c in sleep.call_args_list if c.args and c.args[0] >= 1]), 2)
 
     def test_failed_identity_fetch_is_retried_and_then_fails_closed(self):
         real = ci_git.run_process_group
@@ -167,7 +170,7 @@ class CiGitTests(unittest.TestCase):
         with patch.object(ci_git.time, "sleep") as sleep, patch("sys.stderr"), \
                 self.assertRaises(subprocess.CalledProcessError):
             self.resolve(head="0" * 39 + "1", store=self.root / "missing.git")
-        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(len([c for c in sleep.call_args_list if c.args and c.args[0] >= 1]), 2)
 
     def test_fetch_deadline_stops_the_whole_process_group(self):
         marker = self.root / "child.pid"
