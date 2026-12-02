@@ -117,7 +117,11 @@ projection or marks the PR dirty again after it. Earlier versions stored the
 read's value, which could predate a newer comment. Once per repository (meta key
 `survey_recheck_version`), maintenance therefore marks every open PR's stored
 projection dirty: one left stale that way is served from current fragments at
-once and rebuilt with the other dirty projections, 20 per pass.
+once and rebuilt with the other dirty projections, 20 per pass. A PR entering
+the open inventory also marks its stored projection dirty, so one closed during
+that pass is rechecked when it reopens. A deferred cache write, and each
+maintenance rebuild, first checks the dirty mark again under the writer and does
+nothing if another write already rebuilt the projection.
 
 Cloudflare bills Durable Object SQLite per row read and written, counting each
 index entry an update touches even when the stored values do not change. On

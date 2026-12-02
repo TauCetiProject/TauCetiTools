@@ -761,6 +761,9 @@ export class RepositoryState extends DurableObject<Env> {
       const args=JSON.parse(key.slice(key.indexOf(':')+1));
       if(args.number) await this.dirtySurvey(String(args.number));
     }
+    // A reopened PR's stored projection was not served or rechecked while it
+    // was closed, so derive it again from current fragments before serving it.
+    if(included && key===queryKey({operation:'open_prs'}))await this.store.exec('INSERT OR IGNORE INTO survey_dirty SELECT number FROM survey_state WHERE number=?',id);
   }
   async projectSurvey(kind:string,id:string,parent:string,data:any,deleted=false): Promise<void> {
     if(!this.store.transactional)return this.atomic(state=>RepositoryState.prototype.projectSurvey.call(state,kind,id,parent,data,deleted));
@@ -774,12 +777,14 @@ export class RepositoryState extends DurableObject<Env> {
     const read=async (kind:string)=>(await this.scanRows('SELECT f.data FROM survey_fragments f JOIN members m ON m.id=f.id AND m.collection=? WHERE f.kind=? AND f.parent=? ORDER BY CAST(f.id AS INTEGER),f.id',queryKey({operation:kind,args:{number:decimalArgument(number)}}),kind,number)).map(row=>JSON.parse(row.data));
     return JSON.stringify(summarizeFragments(await read('issue_comments'),await read('review_comments')));
   }
-  async rebuildSurvey(number:string): Promise<void> {
-    if(!this.store.transactional)return this.atomic(state=>RepositoryState.prototype.rebuildSurvey.call(state,number));
+  async rebuildSurvey(number:string,ifDirty=false): Promise<void> {
+    if(!this.store.transactional)return this.atomic(state=>RepositoryState.prototype.rebuildSurvey.call(state,number,ifDirty));
     // Derive the stored value in the transaction that clears the dirty mark.
     // Writers are serialized, so it includes every committed invalidation and a
     // later one marks the PR dirty again. A value derived before this
     // transaction could predate a new comment and would be stored as clean.
+    // With ifDirty, a projection another writer rebuilt meanwhile is current.
+    if(ifDirty && !(await this.store.exec('SELECT number FROM survey_dirty WHERE number=?',number)).toArray().length)return;
     await this.store.batch([
       {sql:'INSERT INTO survey_state VALUES(?,?,?) ON CONFLICT(number) DO UPDATE SET data=excluded.data,revision=excluded.revision',bindings:[number,await this.projectedSurvey(number),await this.revision()]},
       {sql:'DELETE FROM survey_dirty WHERE number=?',bindings:[number]}
@@ -870,7 +875,7 @@ export class RepositoryState extends DurableObject<Env> {
         // cache cannot be written, and persist it only when storage allows.
         // The optional write derives its own value: this one may be stale by then.
         try {projected=(await this.projectedSurvey(number));}catch {hydrated=false;await this.optionalRead('survey_invalidate',async ()=>(await this.invalidateSurvey(number)));}
-        if(hydrated)await this.optionalRead('survey_projection',async ()=>(await this.rebuildSurvey(number)));
+        if(hydrated)await this.optionalRead('survey_projection',async ()=>(await this.rebuildSurvey(number,true)));
       }
       // Existing v1 clients require this array. The survey projection ignores
       // coordination comments, including claims in older cached projections.
@@ -2503,7 +2508,7 @@ export class RepositoryState extends DurableObject<Env> {
           await state.setMeta('survey_recheck_version',1);
         });
         for(const row of (await this.store.exec<any>('SELECT number FROM survey_dirty LIMIT 20')).toArray()) {
-          try {await this.rebuildSurvey(row.number);}catch {await this.invalidateSurvey(row.number);await this.store.exec('DELETE FROM survey_dirty WHERE number=?',row.number);}
+          try {await this.rebuildSurvey(row.number,true);}catch {await this.invalidateSurvey(row.number);await this.store.exec('DELETE FROM survey_dirty WHERE number=?',row.number);}
         }
       } catch(error) {this.noteFailure('survey_hydration',error);}
     }

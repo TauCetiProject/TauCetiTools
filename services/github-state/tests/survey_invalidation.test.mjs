@@ -81,3 +81,29 @@ test('maintenance rechecks stored open-PR projections once, so already-stale one
   assert.equal(await dirty(f),0);assert.equal(await stored(f),oldHead);
  }finally{await f.close();}
 });
+
+test('a PR closed during the one-time recheck has its stored projection rechecked when it reopens',async()=>{
+ const f=await fixture();try{
+  await seed(f);const settle=background(f),stale=await f.state.projectedSurvey(n);await newer(f);
+  await f.store.exec('UPDATE survey_state SET data=? WHERE number=?',stale,n);await f.store.exec('DELETE FROM survey_dirty WHERE number=?',n);
+  const status=async state=>{await f.state.put('pr',n,{number:50419,state,isDraft:false,headRefOid:newHead,labels:[]});await f.state.membership('open_prs:{}',n,state==='OPEN');};
+  await status('CLOSED');
+  await f.state.maintenance();
+  assert.equal(await f.state.meta('survey_recheck_version'),1);
+  assert.equal(await dirty(f),0,'the recheck skipped the closed PR');
+  await status('OPEN');
+  assert.equal(await dirty(f),1,'reopening must recheck the stored projection');
+  assert.equal(await survey(f,settle),newHead);
+  await f.state.maintenance();
+  assert.equal(await stored(f),newHead);assert.equal(await dirty(f),0);
+ }finally{await f.close();}
+});
+
+test('a deferred survey cache write skips a projection another writer already rebuilt',async()=>{
+ const f=await fixture();try{
+  await seed(f);await f.state.rebuildSurvey(n);
+  let derived=0;const derive=f.state.projectedSurvey;f.state.projectedSurvey=async function(number){derived++;return derive.call(this,number);};
+  await f.state.rebuildSurvey(n,true);
+  assert.equal(derived,0);assert.equal(await stored(f),oldHead);
+ }finally{await f.close();}
+});
