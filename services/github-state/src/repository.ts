@@ -763,7 +763,9 @@ export class RepositoryState extends DurableObject<Env> {
     }
     // A reopened PR's stored projection was not served or rechecked while it
     // was closed, so derive it again from current fragments before serving it.
-    if(included && key===queryKey({operation:'open_prs'}))await this.store.exec('INSERT OR IGNORE INTO survey_dirty SELECT number FROM survey_state WHERE number=?',id);
+    // A point insert stays in PostgreSQL's buffered publication batch; a mark
+    // on a PR without a stored projection is ignored until hydration.
+    if(included && key===queryKey({operation:'open_prs'}))await this.store.exec('INSERT OR IGNORE INTO survey_dirty VALUES(?)',id);
   }
   async projectSurvey(kind:string,id:string,parent:string,data:any,deleted=false): Promise<void> {
     if(!this.store.transactional)return this.atomic(state=>RepositoryState.prototype.projectSurvey.call(state,kind,id,parent,data,deleted));
