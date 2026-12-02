@@ -2045,6 +2045,29 @@ jobs:
           CI_RESOURCE_DEPENDENCY_BUMP: ${{ env.PINS_KNOWN == '1' && (env.BUMP == '1' && '1' || '0') || 'unknown' }}
         run: *sandboxed-phase
 
+      # A bors staging build that failed wrote no output map, but every module it finished is built and
+      # packed. The `partial` phase maps those, checks them against their traces and stages them, so the
+      # failed attempt's work reaches the unaudited scope (publish-unaudited-candidate-cache) for the
+      # repair worker and the next attempt. It runs no candidate code and never changes the verdict: a
+      # failure here only means nothing is published.
+      - name: Stage what the failed build made under bwrap
+        id: sandbox_partial
+        if: ${{ !cancelled() && env.INFRA != '1' && env.IS_BATCH == 'true' && env.STAGE_LAKE_CACHE == '1' && env.ATTESTED != 'true' && env.SOURCE_CANDIDATE != 'true' && steps.sandbox_build.outcome == 'failure' }}
+        continue-on-error: true
+        env:
+          SANDBOX_PHASE: partial
+          # Read only by the build phase; every phase step shares one environment.
+          HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '180' }}
+          CI_RESOURCE_EXPERIMENT: ${{ vars.CI_RESOURCE_EXPERIMENT }}
+          LAKE_NO_CACHE: "true"
+          CI_RESOURCE_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          CI_RESOURCE_TESTED_HEAD: ${{ steps.pr.outputs.status_sha }}
+          CI_RESOURCE_TESTED_BASE: ${{ steps.pr.outputs.base_sha }}
+          CI_RESOURCE_TESTED_COMMIT: ${{ steps.integration.outputs.tested_sha }}
+          CI_RESOURCE_TESTED_TREE: ${{ steps.integration.outputs.tested_tree }}
+          CI_RESOURCE_DEPENDENCY_BUMP: ${{ env.PINS_KNOWN == '1' && (env.BUMP == '1' && '1' || '0') || 'unknown' }}
+        run: *sandboxed-phase
+
       # The sandboxed build's single outcome, as when one step ran every phase: success when every
       # phase passed and failure when one failed (outside queue batches, the later phases are then
       # skipped), even if the
@@ -2081,12 +2104,14 @@ jobs:
       # by the queue's repair worker and by later staging runs, whose own audits and lints decide their
       # verdict (repair-cache-get.sh). Without it, a run that built the whole library and failed a lint
       # left the repair and the next attempt to rebuild everything (batch 1492 attempt 517, 2 Dec 2026).
-      # Attested landings and source candidates never stage unaudited outputs.
+      # A failed build stages what it finished the same way (the `partial` step above). Attested
+      # landings and source candidates never stage unaudited outputs.
       - name: Prepare merge-group cache artifact metadata
         id: cache_stage
         if: >-
           ${{ !cancelled() && env.IS_BATCH == 'true' && env.STAGE_LAKE_CACHE == '1' && (steps.build.outcome == 'success' ||
-          (env.ATTESTED != 'true' && env.SOURCE_CANDIDATE != 'true' && steps.sandbox_build.outcome == 'success' && steps.sandbox_finish.outcome == 'success')) }}
+          (env.ATTESTED != 'true' && env.SOURCE_CANDIDATE != 'true' && steps.sandbox_build.outcome == 'success' && steps.sandbox_finish.outcome == 'success') ||
+          (env.ATTESTED != 'true' && env.SOURCE_CANDIDATE != 'true' && steps.sandbox_partial.outcome == 'success')) }}
         env:
           AUDITED: ${{ steps.build.outcome == 'success' && 'true' || 'false' }}
         run: |
