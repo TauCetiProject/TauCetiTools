@@ -33,6 +33,33 @@ class SourceOptionsTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(forbidden_lines(source + '\n'), [1])
 
+    def test_allows_only_the_whole_line_verso_docstring_option(self):
+        self.assertEqual(forbidden_lines(
+            'module\n\nimport Mathlib.Tactic\n\nset_option doc.verso true\n\n'
+            '/-- A {lean}`Nat`. -/\ndef x : Nat := 1\n'), [])
+        self.assertEqual(forbidden_lines('set_option doc.verso true  \r\ndef x := 1\n'), [])
+        self.assertEqual(forbidden_lines('set_option doc.verso true'), [])
+        for source in [
+            'set_option doc.verso true in\ndef x := 1\n',
+            'set_option doc.verso true\n  in def x := 1\n',
+            'set_option doc.verso true\n/- c -/ in def x := 1\n',
+            '  set_option doc.verso true\n',
+            'set_option doc.verso false\n',
+            'set_option doc.verso true -- why\n',
+            'set_option doc.verso true; set_option hygiene false\n',
+            'set_option  doc.verso true\n',
+            'set_option doc.verso.foo true\n',
+            'set_option maxHeartbeats 0\n',
+            'def s := "\nset_option doc.verso true\n"\n',
+            'def s := "x" set_option doc.verso true\n',
+        ]:
+            with self.subTest(source=source):
+                self.assertNotEqual(forbidden_lines(source), [])
+        self.assertEqual(forbidden_lines(
+            'set_option doc.verso true\nset_option hygiene false\n'), [2])
+        self.assertEqual(forbidden_lines(
+            'set_option doc.verso true\ninstance : Inhabited Nat := ⟨0⟩\n'), [])
+
     def test_local_macros_allow_arguments_and_multiline_modifiers(self):
         self.assertEqual(forbidden_lines(
             'local macro "finish" : tactic => `(tactic| (simp; ring))\n'
