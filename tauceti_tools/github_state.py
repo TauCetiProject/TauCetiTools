@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import random
 import threading
 import time
 import urllib.error
@@ -18,6 +19,24 @@ import uuid
 
 DEFAULT_URL = 'https://github-state.taucetiproject.org'
 MAX_BYTES = 32 << 20
+# The service sheds reads with 503 when its per-repository read queue is full
+# (reported as storage_unavailable/database_unavailable) and answers 429, 502 or
+# 504 under similar short overloads. These clear in seconds, so one request
+# retries them a few times before the shared 30-second hold is set.
+RETRY_STATUSES = frozenset({429, 502, 503, 504})
+RETRY_DELAYS = (0.5, 1.5, 4.0)
+MAX_RETRY_AFTER = 10.0
+TRANSPORT_HOLD = 30.0
+MAX_TRANSPORT_HOLD = 300.0
+
+
+def _retry_after(error):
+    """The server's Retry-After seconds, or None when absent or not a finite number."""
+    try:
+        value = float((error.headers or {}).get('Retry-After'))
+    except (TypeError, ValueError):
+        return None
+    return value if 0 <= value < float('inf') else None
 
 
 class Unavailable(RuntimeError):
@@ -62,18 +81,38 @@ class State:
             operation = params.get('operation', endpoint)
             operations = self.stats.setdefault('operations', {})
             operations[operation] = operations.get(operation, 0) + 1
-        try:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                body = response.read(MAX_BYTES + 1)
-                checked_header = getattr(response, 'headers', {}).get('X-TauCeti-Checked-Revision')
-            if len(body) > MAX_BYTES:
-                raise Unavailable('response_too_large')
-            value = json.loads(body)
-        except (OSError, ValueError) as error:
-            # Transport diagnostics may contain URLs or credentials; retain only the class.
-            with self.lock:
-                self.transport_hold = max(self.transport_hold, time.monotonic() + 30)
-            raise Unavailable('transport_' + type(error).__name__) from None
+        for attempt in range(len(RETRY_DELAYS) + 1):
+            try:
+                with urllib.request.urlopen(request, timeout=60) as response:
+                    body = response.read(MAX_BYTES + 1)
+                    checked_header = getattr(response, 'headers', {}).get('X-TauCeti-Checked-Revision')
+                if len(body) > MAX_BYTES:
+                    raise Unavailable('response_too_large')
+                value = json.loads(body)
+                break
+            except urllib.error.HTTPError as error:
+                # Only the status and Retry-After are kept; the body and URL are not logged.
+                retry_after = _retry_after(error)
+                error.close()
+                if (error.code in RETRY_STATUSES and attempt < len(RETRY_DELAYS)
+                        and (retry_after is None or retry_after <= MAX_RETRY_AFTER)):
+                    with self.lock:
+                        self.stats['retries'] = self.stats.get('retries', 0) + 1
+                        held = self.transport_hold > time.monotonic()
+                    if held:
+                        raise Unavailable('transport_hold') from None
+                    delay = RETRY_DELAYS[attempt] if retry_after is None else max(retry_after, RETRY_DELAYS[attempt])
+                    time.sleep(delay * random.uniform(0.8, 1.2))
+                    continue
+                hold = min(max(TRANSPORT_HOLD, retry_after or 0), MAX_TRANSPORT_HOLD)
+                with self.lock:
+                    self.transport_hold = max(self.transport_hold, time.monotonic() + hold)
+                raise Unavailable(f'transport_HTTP{error.code}') from None
+            except (OSError, ValueError) as error:
+                # Transport diagnostics may contain URLs or credentials; retain only the class.
+                with self.lock:
+                    self.transport_hold = max(self.transport_hold, time.monotonic() + TRANSPORT_HOLD)
+                raise Unavailable('transport_' + type(error).__name__) from None
         if not isinstance(value, dict):
             raise Unavailable('invalid_response')
         if checked_header is not None:
