@@ -434,7 +434,9 @@ def main(argv=None):
                                                   + sorted(map(int, state['retry']))))
             active['started_at'] = discovered
             state['active'] = active
-            dropped = discovery.stale(core.transport.shared_evidence.state, state, retained, observed)
+            # A number with new activity in this boundary stays: the inventory may predate it.
+            dropped = discovery.stale(core.transport.shared_evidence.state, state,
+                                      retained - set(direct) - set(args.pr), observed)
             if dropped:
                 log(f"dropped {len(dropped)} retained numbers that are not open PRs: {dropped}")
                 active['pending'] = [n for n in active['pending'] if n not in set(dropped)]

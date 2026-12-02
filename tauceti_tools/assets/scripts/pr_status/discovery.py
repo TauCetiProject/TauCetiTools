@@ -38,8 +38,8 @@ def stale(state, checkpoint, retained, observed):
     Comment changes name issues as well as PRs, and a closed PR's own activity
     names it too. Those numbers enter the queue, but the service never covers an
     issue as a PR, so they would be retried by every batch. A number qualifies
-    only when it was retained by an earlier batch (``retained``), is absent from
-    the open heads, and is absent from a complete open-PR inventory at least as
+    only when it was retained by an earlier batch with no new activity since
+    (the caller's ``retained``), is absent from the open heads, and is absent from a complete open-PR inventory at least as
     new as ``observed``, the boundary through which it was discovered. A missing
     or older inventory drops nothing. Open PRs found this way rejoin the heads,
     so the rotating repair covers them; a wrongly dropped PR returns with its
