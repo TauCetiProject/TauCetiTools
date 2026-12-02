@@ -23,8 +23,29 @@ async function seed(f){
  await f.state.put('pr',n,{number:50419,state:'OPEN',isDraft:false,headRefOid:newHead,labels:[]});
  await f.state.membership('open_prs:{}',n,true);
  await f.store.exec('INSERT INTO collections VALUES(?,?,?,?,?,?,?)','open_prs:{}','open_prs','{}',1,Date.now(),await f.state.revision(),null);
+ for(const operation of ['issue_comments','review_comments'])await f.store.exec('INSERT INTO collections VALUES(?,?,?,?,?,?,?)',operation+':{"number":50419}',operation,'{"number":50419}',1,Date.now(),await f.state.revision(),null);
  await f.state.hydrateSurvey(n);await older(f);
  assert.equal(await dirty(f),1);
+}
+// The state the lost invalidation left behind: the newer review is in the
+// fragments, but the stored projection still names the older one and is clean.
+async function strand(f){
+ await seed(f);const stale=await f.state.projectedSurvey(n);await newer(f);
+ await f.store.exec('UPDATE survey_state SET data=? WHERE number=?',stale,n);await f.store.exec('DELETE FROM survey_dirty WHERE number=?',n);
+ assert.equal(JSON.parse(await f.state.projectedSurvey(n)).meta.head_sha,newHead);
+ return stale;
+}
+// Through the repository's HTTP route and its response cache, authenticated or public.
+async function http(f,readOnly=false){
+ const response=await f.state.fetch(new Request('https://internal/query',{method:'POST',headers:readOnly?{'x-query-readonly':'1'}:{},body:JSON.stringify({repository:'org/repo',operation:'survey',args:{numbers:n}})}));
+ const result=await response.json();assert.equal(result.status,'ok');assert.equal(result.data.length,1);
+ const review=result.data[0].review;assert.ok(review.issue_complete && review.review_complete);return review.meta?.head_sha;
+}
+// Past the ten-second aggregate grace, so only an unchanged revision allows reuse.
+const age=f=>{for(const cache of [f.state.completedQueries,f.state.publicCompletedQueries])for(const entry of cache.values())entry.built=Date.now()-60000;};
+async function prEvent(f,action,state,at,received){
+ const id=crypto.randomUUID(),body={action,pull_request:{number:50419,title:'title',state,updated_at:at,head:{sha:newHead},base:{sha:'d'.repeat(40)},labels:[]}};
+ f.objects.set(id,JSON.stringify(body));await f.state.ingest({repository:'org/repo',key:id,delivery:id,event:'pull_request',received});
 }
 
 // Adapted from the reproduction in TauCetiTools issue 431: a survey read
@@ -105,5 +126,68 @@ test('a deferred survey cache write skips a projection another writer already re
   let derived=0;const derive=f.state.projectedSurvey;f.state.projectedSurvey=async function(number){derived++;return derive.call(this,number);};
   await f.state.rebuildSurvey(n,true);
   assert.equal(derived,0);assert.equal(await stored(f),oldHead);
+ }finally{await f.close();}
+});
+
+// Review of PR 444, finding 1, through the real webhook path with published
+// history handling: the one-time recheck marks only open PRs.
+test('a reopened webhook rechecks the stale projection of a PR closed during the recheck',async()=>{
+ const f=await fixture();try{
+  f.state.env={...f.state.env,PUBLIC_READ_REPOSITORIES:'["org/repo"]'};
+  await strand(f);const settle=background(f),received=Date.now();
+  await prEvent(f,'closed','closed','2026-12-01T17:00:00Z',received+1);
+  assert.equal((await f.store.exec("SELECT id FROM members WHERE collection='open_prs:{}' AND id=?",n)).toArray().length,0);
+  await f.state.maintenance();assert.equal(await f.state.meta('survey_recheck_version'),1);assert.equal(await dirty(f),0);
+  await prEvent(f,'reopened','open','2026-12-01T18:00:00Z',received+2);await settle();
+  assert.equal((await f.store.exec("SELECT id FROM members WHERE collection='open_prs:{}' AND id=?",n)).toArray().length,1);
+  assert.equal(await survey(f,settle),newHead);
+  await f.state.maintenance();assert.equal(await stored(f),newHead);assert.equal(await dirty(f),0);
+ }finally{await f.close();}
+});
+
+// Review of PR 444, finding 2: recovery changes no revision, so cached
+// responses must be retired with the PR-query epoch once it commits.
+test('maintenance recovery retires cached authenticated and public survey responses',async()=>{
+ const f=await fixture();try{
+  await strand(f);const revision=await f.state.revision();
+  for(const readOnly of [false,true])assert.equal(await http(f,readOnly),oldHead);
+  age(f);for(const readOnly of [false,true])assert.equal(await http(f,readOnly),oldHead,'an unchanged revision reuses the response');
+  await f.state.maintenance();assert.equal(await stored(f),newHead);
+  assert.equal(await f.state.revision(),revision);
+  for(const readOnly of [false,true])assert.equal(await http(f,readOnly),newHead);
+ }finally{await f.close();}
+});
+
+// The PR record, metadata and comment histories are all current already.
+async function unchanged(f){
+ const record=JSON.parse((await f.store.exec("SELECT data FROM resources WHERE kind='pr' AND id=?",n)).one().data);delete record.__tauceti_received_at;
+ f.state.env={...f.state.env,INSTALLATIONS:{idFromName:id=>id,get:()=>({fetch:async()=>Response.json({data:record,api:'core'})})}};
+ return async()=>{
+  const revision=await f.state.revision(),refreshed=await f.state.refreshPR({repository:'org/repo',number:50419,expected_head:newHead});
+  assert.equal(refreshed.outcome,'refreshed');assert.equal(await stored(f),newHead);assert.equal(await f.state.revision(),revision);
+ };
+}
+
+test('a refresh that leaves the PR record unchanged retires the cached survey response',async()=>{
+ const f=await fixture();try{
+  await strand(f);const refresh=await unchanged(f);
+  assert.equal(await http(f),oldHead);age(f);assert.equal(await http(f),oldHead);
+  await refresh();
+  assert.equal(await http(f),newHead);
+ }finally{await f.close();}
+});
+
+test('a survey read in flight across the recovery cannot repopulate a reusable response',async()=>{
+ const f=await fixture();try{
+  await strand(f);const refresh=await unchanged(f);
+  // The older read derives its rows from the stale projection before the
+  // refresh commits and stores its response after.
+  let release,derived;const held=new Promise(r=>release=r),started=new Promise(r=>derived=r),rows=f.state.surveyRows;
+  f.state.surveyRows=async function(q){const result=await rows.call(this,q);delete f.state.surveyRows;derived();await held;return result;};
+  const older=http(f);await started;
+  await refresh();
+  const current=http(f);release();
+  assert.equal(await older,oldHead);assert.equal(await current,newHead);
+  age(f);assert.equal(await http(f),newHead);
  }finally{await f.close();}
 });

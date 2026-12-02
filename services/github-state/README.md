@@ -123,6 +123,14 @@ that pass is rechecked when it reopens. A deferred cache write, and each
 maintenance rebuild, first checks the dirty mark again under the writer and does
 nothing if another write already rebuilt the projection.
 
+Neither the one-time recheck nor replacing a clean PR's stored projection with a
+different value (a refresh, or hydration) advances the revision. Both therefore
+advance the PR-query epoch after they commit, so cached authenticated and public
+survey responses are not reused. A survey read still in flight across that
+commit stores its response under the previous epoch, which later requests do
+not use. Rebuilding a dirty projection needs no new epoch: while the PR was
+dirty, reads already derived it from the same fragments.
+
 Cloudflare bills Durable Object SQLite per row read and written, counting each
 index entry an update touches even when the stored values do not change. On
 SQLite, re-enqueueing an existing job, repeating a webhook's repair request,

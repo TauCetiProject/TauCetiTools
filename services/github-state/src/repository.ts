@@ -786,9 +786,15 @@ export class RepositoryState extends DurableObject<Env> {
     // later one marks the PR dirty again. A value derived before this
     // transaction could predate a new comment and would be stored as clean.
     // With ifDirty, a projection another writer rebuilt meanwhile is current.
-    if(ifDirty && !(await this.store.exec('SELECT number FROM survey_dirty WHERE number=?',number)).toArray().length)return;
+    const [prior,dirty]=await this.store.batch([{sql:'SELECT data FROM survey_state WHERE number=?',bindings:[number]},{sql:'SELECT number FROM survey_dirty WHERE number=?',bindings:[number]}]);
+    const clean=!dirty.toArray().length;
+    if(ifDirty && clean)return;
+    const data=await this.projectedSurvey(number);
+    // Reads serve a clean PR's stored projection. Replacing it changes no
+    // revision, so retire cached survey responses once this commits.
+    if(clean && prior.toArray()[0]?.data!==data)this.prQueriesChanged.add(number);
     await this.store.batch([
-      {sql:'INSERT INTO survey_state VALUES(?,?,?) ON CONFLICT(number) DO UPDATE SET data=excluded.data,revision=excluded.revision',bindings:[number,await this.projectedSurvey(number),await this.revision()]},
+      {sql:'INSERT INTO survey_state VALUES(?,?,?) ON CONFLICT(number) DO UPDATE SET data=excluded.data,revision=excluded.revision',bindings:[number,data,await this.revision()]},
       {sql:'DELETE FROM survey_dirty WHERE number=?',bindings:[number]}
     ]);
   }
@@ -2506,7 +2512,11 @@ export class RepositoryState extends DurableObject<Env> {
         // fragments at once; the loop below then rebuilds 20 per pass.
         if(await this.meta('survey_recheck_version')!==1)await this.atomic(async state=>{
           if(await state.meta('survey_recheck_version')===1)return;
-          await state.store.exec(`INSERT OR IGNORE INTO survey_dirty SELECT m.id FROM members m ${collectionJoin(state.store)} survey_state s ON s.number=m.id WHERE m.collection=?`,queryKey({operation:'open_prs'}));
+          const open=`FROM members m ${collectionJoin(state.store)} survey_state s ON s.number=m.id WHERE m.collection=?`,key=queryKey({operation:'open_prs'});
+          // These PRs stop serving their stored projection, without a new
+          // revision: retire cached survey responses once this commits.
+          for(const row of (await state.store.exec<any>('SELECT m.id '+open,key)).toArray())state.prQueriesChanged.add(String(row.id));
+          await state.store.exec('INSERT OR IGNORE INTO survey_dirty SELECT m.id '+open,key);
           await state.setMeta('survey_recheck_version',1);
         });
         for(const row of (await this.store.exec<any>('SELECT number FROM survey_dirty LIMIT 20')).toArray()) {
