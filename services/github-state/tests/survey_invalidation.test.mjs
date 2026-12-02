@@ -8,6 +8,7 @@ const board=(id,at,head)=>({id,updated_at:at,created_at:at,user:{login:'reviewer
 const review=async(f,id,at,head,number=n)=>{await f.state.put('issue_comments',id,board(Number(id),at,head),Date.now(),false,number);await f.state.membership('issue_comments:{"number":'+number+'}',id,true);};
 const older=f=>review(f,'1','2026-12-01T11:00:00Z',oldHead),newer=f=>review(f,'2','2026-12-01T16:00:00Z',newHead);
 const stored=async(f,number=n)=>JSON.parse((await f.store.exec('SELECT data FROM survey_state WHERE number=?',number)).one().data).meta?.head_sha;
+const surveyChanges=async(f,number,after)=>Number((await f.store.exec("SELECT COUNT(*) c FROM changes WHERE kind='survey' AND id=? AND revision>?",number,after)).one().c);
 const dirty=async(f,number=n)=>(await f.store.exec('SELECT number FROM survey_dirty WHERE number=?',number)).toArray().length;
 // The PostgreSQL read scope persists projections in the background.
 function background(f){
@@ -91,8 +92,11 @@ test('maintenance rechecks stored open-PR projections once, so already-stale one
   // The state the lost invalidation left behind: an obsolete projection marked clean.
   for(const number of [n,closed]){await f.store.exec('UPDATE survey_state SET data=? WHERE number=?',stale,number);await f.store.exec('DELETE FROM survey_dirty WHERE number=?',number);}
   assert.equal(await survey(f,settle),oldHead);
+  const before=await f.state.revision();
   await f.state.maintenance();
   assert.equal(await f.state.meta('survey_recheck_version'),1);
+  assert.equal(await surveyChanges(f,n,before),1,'the survey ETag must change with the served projection');
+  assert.equal(await surveyChanges(f,closed,before),0);
   assert.equal(await stored(f),newHead);assert.equal(await dirty(f),0);
   assert.equal(await survey(f,settle),newHead);
   assert.equal(await stored(f,closed),oldHead);assert.equal(await dirty(f,closed),0);
@@ -117,6 +121,17 @@ test('a PR closed during the one-time recheck has its stored projection rechecke
   assert.equal(await survey(f,settle),newHead);
   await f.state.maintenance();
   assert.equal(await stored(f),newHead);assert.equal(await dirty(f),0);
+ }finally{await f.close();}
+});
+
+test('replacing a clean stored projection advances the revision; an identical rebuild does not',async()=>{
+ const f=await fixture();try{
+  await seed(f);await f.state.rebuildSurvey(n);const stale=await f.state.projectedSurvey(n);await newer(f);await f.state.rebuildSurvey(n);
+  await f.store.exec('UPDATE survey_state SET data=? WHERE number=?',stale,n);
+  let before=await f.state.revision();await f.state.rebuildSurvey(n);
+  assert.equal(await stored(f),newHead);assert.equal(await surveyChanges(f,n,before),1);
+  before=await f.state.revision();await f.state.rebuildSurvey(n);
+  assert.equal(await surveyChanges(f,n,before),0);
  }finally{await f.close();}
 });
 
@@ -145,15 +160,20 @@ test('a reopened webhook rechecks the stale projection of a PR closed during the
  }finally{await f.close();}
 });
 
-// Review of PR 444, finding 2: recovery changes no revision, so cached
-// responses must be retired with the PR-query epoch once it commits.
+// Review of PR 444, finding 2: recovery changes what surveys serve, so it
+// advances the revision (the survey ETag) and retires cached responses with
+// the PR-query epoch once it commits.
 test('maintenance recovery retires cached authenticated and public survey responses',async()=>{
  const f=await fixture();try{
   await strand(f);const revision=await f.state.revision();
   for(const readOnly of [false,true])assert.equal(await http(f,readOnly),oldHead);
   age(f);for(const readOnly of [false,true])assert.equal(await http(f,readOnly),oldHead,'an unchanged revision reuses the response');
+  // The Worker answers 304 when the response ETag matches the client's.
+  const etag=async()=>(await f.state.fetch(new Request('https://internal/query',{method:'POST',body:JSON.stringify({repository:'org/repo',operation:'survey',args:{numbers:n}})}))).headers.get('etag');
+  const served=await etag();assert.ok(served);
   await f.state.maintenance();assert.equal(await stored(f),newHead);
-  assert.equal(await f.state.revision(),revision);
+  assert.ok(await f.state.revision()>revision);
+  assert.notEqual(await etag(),served,'a conditional request must not keep the obsolete survey');
   for(const readOnly of [false,true])assert.equal(await http(f,readOnly),newHead);
  }finally{await f.close();}
 });
@@ -164,7 +184,7 @@ async function unchanged(f){
  f.state.env={...f.state.env,INSTALLATIONS:{idFromName:id=>id,get:()=>({fetch:async()=>Response.json({data:record,api:'core'})})}};
  return async()=>{
   const revision=await f.state.revision(),refreshed=await f.state.refreshPR({repository:'org/repo',number:50419,expected_head:newHead});
-  assert.equal(refreshed.outcome,'refreshed');assert.equal(await stored(f),newHead);assert.equal(await f.state.revision(),revision);
+  assert.equal(refreshed.outcome,'refreshed');assert.equal(await stored(f),newHead);assert.ok(await f.state.revision()>revision);
  };
 }
 

@@ -790,9 +790,10 @@ export class RepositoryState extends DurableObject<Env> {
     const clean=!dirty.toArray().length;
     if(ifDirty && clean)return;
     const data=await this.projectedSurvey(number);
-    // Reads serve a clean PR's stored projection. Replacing it changes no
-    // revision, so retire cached survey responses once this commits.
-    if(clean && prior.toArray()[0]?.data!==data)this.prQueriesChanged.add(number);
+    // Reads serve a clean PR's stored projection. Replacing it changes what
+    // surveys serve: advance the revision (the survey ETag) and retire cached
+    // survey responses once this commits.
+    if(clean && prior.toArray()[0]?.data!==data){this.prQueriesChanged.add(number);await this.nextRevision('survey',number);}
     await this.store.batch([
       {sql:'INSERT INTO survey_state VALUES(?,?,?) ON CONFLICT(number) DO UPDATE SET data=excluded.data,revision=excluded.revision',bindings:[number,data,await this.revision()]},
       {sql:'DELETE FROM survey_dirty WHERE number=?',bindings:[number]}
@@ -2515,7 +2516,8 @@ export class RepositoryState extends DurableObject<Env> {
           const open=`FROM members m ${collectionJoin(state.store)} survey_state s ON s.number=m.id WHERE m.collection=?`,key=queryKey({operation:'open_prs'});
           // These PRs stop serving their stored projection, without a new
           // revision: retire cached survey responses once this commits.
-          for(const row of (await state.store.exec<any>('SELECT m.id '+open,key)).toArray())state.prQueriesChanged.add(String(row.id));
+          // Advance the revision too, so conditional requests get the new body.
+          for(const row of (await state.store.exec<any>('SELECT m.id '+open,key)).toArray()){state.prQueriesChanged.add(String(row.id));await state.nextRevision('survey',String(row.id));}
           await state.store.exec('INSERT OR IGNORE INTO survey_dirty SELECT m.id '+open,key);
           await state.setMeta('survey_recheck_version',1);
         });
