@@ -1379,6 +1379,14 @@ jobs:
           # workspace, which differs on fleet. Use the existing official-install
           # fallback there; keep verified snapshot restoration on cloud runners.
           cold: ${{ startsWith(runner.name, 'fleet-') && 'true' || 'false' }}
+          # Ordinary Fleet PR builds first take the toolchain from the leased shared-tree entry,
+          # when it ships exactly this pin: Fleet's builder installed it the same way and
+          # verified the entry with it, and the entry's lake/ is already trusted below. It is
+          # bound read-only where elan and the sandbox's read-only ~/.elan expect it. A miss
+          # installs as before. The tree's own mount step and record follow.
+          shared-tree: >-
+            ${{ env.IS_BATCH != 'true' && env.BUMP != '1' && startsWith(runner.name, 'fleet-')
+            && vars.TAUCETI_SHARED_TREE != 'off' && 'true' || 'false' }}
 
       # Workflow-pinned driver, candidate data only: run before package/cache setup and
       # compilation. The complete exact source inventory is essential even on a one-file PR:
