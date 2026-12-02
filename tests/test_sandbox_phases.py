@@ -274,7 +274,7 @@ class WorkflowPhaseSteps(unittest.TestCase):
                          {k: v for k, v in first['env'].items() if k != 'SANDBOX_PHASE'})
         self.assertIs(step['continue-on-error'], True)
         self.assertEqual(step['if'], "${{ !cancelled() && env.INFRA != '1' && env.IS_BATCH == 'true' && "
-                         "env.STAGE_LAKE_CACHE == '1' && env.ATTESTED != 'true' && env.SOURCE_CANDIDATE != 'true' && "
+                         "env.STAGE_LAKE_CACHE == '1' && env.ATTESTED != 'true' && "
                          "steps.sandbox_build.outcome == 'failure' }}")
         self.assertNotIn('secrets.', json.dumps(step))
         # After every verdict phase and before the combined outcome, which does not read it.

@@ -67,7 +67,12 @@ class PublicationGate(unittest.TestCase):
         self.assertIs(job["with"]["unaudited"], True)
         self.assertIs(job["with"]["publication-required"], False)
         self.assertNotIn("trusted", job["with"])
-        self.assertNotIn("source_candidate_enabled", job["with"])
+        # A source-candidate staging run publishes through the same verified source path as its audited
+        # outputs would (same inputs and secrets), only under the unaudited scope.
+        merge_group = jobs["publish-merge-group-cache"]
+        for key in ("source_candidate_enabled", "source_candidate_control_runner", "project_ref"):
+            self.assertEqual(job["with"][key], merge_group["with"][key])
+        self.assertEqual(job["secrets"], merge_group["secrets"])
         self.assertNotIn("unaudited", jobs["publish-merge-group-cache"]["with"])
         publisher = yaml.safe_load((ROOT / ".github/workflows/publish-lake-cache.yml").read_text())
         env = publisher["jobs"]["publish"]["env"]
@@ -77,6 +82,13 @@ class PublicationGate(unittest.TestCase):
         self.assertNotIn('--repo "$GITHUB_REPOSITORY"', text)
         self.assertEqual(text.count('--repo "$CACHE_SCOPE"'), 3)
 
+    def test_only_staging_candidates_read_the_unaudited_scope(self):
+        steps = yaml.safe_load((ROOT / ".github/workflows/pr-build.yml").read_text())["jobs"]["sandboxed-build"]["steps"]
+        bors = next(step for step in steps if step.get("id") == "repair_cache")
+        self.assertEqual(bors["env"]["REPAIR_UNAUDITED_OUTPUTS"], "${{ env.ATTESTED != 'true' && '1' || '0' }}")
+        source = next(step for step in steps if step.get("name") == "Restore source candidate repair outputs")
+        self.assertEqual(source["env"]["REPAIR_UNAUDITED_OUTPUTS"], "${{ env.STAGE_LAKE_CACHE == '1' && '1' || '0' }}")
+
     def test_failed_checks_stage_only_for_the_unaudited_scope(self):
         # Batch 506 attempt 339 published two corrupt archives after its audit driver crashed on them:
         # a failed audit or lint can mean a bad tree, so only a run whose every phase passed stages
@@ -85,9 +97,11 @@ class PublicationGate(unittest.TestCase):
         steps = yaml.safe_load((ROOT / ".github/workflows/pr-build.yml").read_text())["jobs"]["sandboxed-build"]["steps"]
         stage = next(step for step in steps if step.get("id") == "cache_stage")
         self.assertIn("steps.build.outcome == 'success' ||", stage["if"])
-        self.assertIn("env.ATTESTED != 'true' && env.SOURCE_CANDIDATE != 'true' && steps.sandbox_build.outcome == 'success' && steps.sandbox_finish.outcome == 'success'", stage["if"])
+        self.assertIn("env.ATTESTED != 'true' && steps.sandbox_build.outcome == 'success' && steps.sandbox_finish.outcome == 'success'", stage["if"])
         # A failed build stages what it finished, through the `partial` phase, for the same scope.
-        self.assertIn("env.ATTESTED != 'true' && env.SOURCE_CANDIDATE != 'true' && steps.sandbox_partial.outcome == 'success'", stage["if"])
+        self.assertIn("env.ATTESTED != 'true' && steps.sandbox_partial.outcome == 'success'", stage["if"])
+        # Only a run that stages its cache at all (STAGE_LAKE_CACHE: never a per-PR source request).
+        self.assertIn("env.IS_BATCH == 'true' && env.STAGE_LAKE_CACHE == '1'", stage["if"])
         self.assertEqual(stage["env"]["AUDITED"], "${{ steps.build.outcome == 'success' && 'true' || 'false' }}")
         self.assertIn('audited=%s', stage["run"])
         build = next(step for step in steps if step.get("id") == "build")

@@ -1759,6 +1759,9 @@ jobs:
           REPAIR_BASE: ${{ steps.pr.outputs.base_sha }}
           PUBLIC_ARTIFACT_ENDPOINT: ${{ vars.LAKE_CACHE_ARTIFACT_ENDPOINT_PUBLIC }}
           PUBLIC_REVISION_ENDPOINT: ${{ vars.LAKE_CACHE_REVISION_ENDPOINT_PUBLIC }}
+          # A staging candidate (it stages its own outputs) also reads what a failed attempt published to
+          # the unaudited scope; a per-PR source request, which does not, never does.
+          REPAIR_UNAUDITED_OUTPUTS: ${{ env.STAGE_LAKE_CACHE == '1' && '1' || '0' }}
         run: bash gate/scripts/repair-cache-get.sh pr "$REPAIR_HEAD" "$REPAIR_BASE"
 
       # The environment lint and governance audit drivers, built on the host from workflow-pinned
@@ -2052,7 +2055,7 @@ jobs:
       # failure here only means nothing is published.
       - name: Stage what the failed build made under bwrap
         id: sandbox_partial
-        if: ${{ !cancelled() && env.INFRA != '1' && env.IS_BATCH == 'true' && env.STAGE_LAKE_CACHE == '1' && env.ATTESTED != 'true' && env.SOURCE_CANDIDATE != 'true' && steps.sandbox_build.outcome == 'failure' }}
+        if: ${{ !cancelled() && env.INFRA != '1' && env.IS_BATCH == 'true' && env.STAGE_LAKE_CACHE == '1' && env.ATTESTED != 'true' && steps.sandbox_build.outcome == 'failure' }}
         continue-on-error: true
         env:
           SANDBOX_PHASE: partial
@@ -2104,14 +2107,16 @@ jobs:
       # by the queue's repair worker and by later staging runs, whose own audits and lints decide their
       # verdict (repair-cache-get.sh). Without it, a run that built the whole library and failed a lint
       # left the repair and the next attempt to rebuild everything (batch 1492 attempt 517, 2 Dec 2026).
-      # A failed build stages what it finished the same way (the `partial` step above). Attested
-      # landings and source candidates never stage unaudited outputs.
+      # A failed build stages what it finished the same way (the `partial` step above). Staging
+      # through verified source CI (a source candidate whose trusted bootstrap stages the cache,
+      # STAGE_LAKE_CACHE) does the same; a per-PR source request stages nothing at all, and an
+      # attested landing never stages unaudited outputs.
       - name: Prepare merge-group cache artifact metadata
         id: cache_stage
         if: >-
           ${{ !cancelled() && env.IS_BATCH == 'true' && env.STAGE_LAKE_CACHE == '1' && (steps.build.outcome == 'success' ||
-          (env.ATTESTED != 'true' && env.SOURCE_CANDIDATE != 'true' && steps.sandbox_build.outcome == 'success' && steps.sandbox_finish.outcome == 'success') ||
-          (env.ATTESTED != 'true' && env.SOURCE_CANDIDATE != 'true' && steps.sandbox_partial.outcome == 'success')) }}
+          (env.ATTESTED != 'true' && steps.sandbox_build.outcome == 'success' && steps.sandbox_finish.outcome == 'success') ||
+          (env.ATTESTED != 'true' && steps.sandbox_partial.outcome == 'success')) }}
         env:
           AUDITED: ${{ steps.build.outcome == 'success' && 'true' || 'false' }}
         run: |
@@ -2732,10 +2737,11 @@ jobs:
       LAKE_CACHE_KEY: ${{ secrets.LAKE_CACHE_KEY }}
       CI_SOURCE_READ_TOKEN: ${{ secrets.CI_SOURCE_READ_TOKEN }}
 
-  # A bors staging run whose build passed but whose audits or lints failed publishes the outputs it
-  # built to the unaudited scope (`cache_stage` above), so the repair worker and the batch's next
-  # attempt rebuild only what the fix changes. The verdict is already failure and the finalizer does
-  # not wait for this job; a failed publication changes nothing but the next build's warmth.
+  # A staging run (bors or verified source CI) whose build failed, or passed with failing audits or
+  # lints, publishes the outputs it built to the unaudited scope (`cache_stage` above), so the repair
+  # worker and the batch's next attempt rebuild only what the fix changes. The verdict is already
+  # failure and neither finalizer waits for this job (the source finalizer reads only
+  # publish-merge-group-cache); a failed publication changes nothing but the next build's warmth.
   publish-unaudited-candidate-cache:
     needs: sandboxed-build
     if: ${{ !cancelled() && needs.sandboxed-build.outputs.cache-staged == 'true' && needs.sandboxed-build.outputs.cache-audited == 'false' && needs.sandboxed-build.outputs.publication-required == 'true' }}
@@ -2751,10 +2757,13 @@ jobs:
       publication-required: false
       unaudited: true
       project_ref: ${{ inputs.project_ref }}
+      source_candidate_enabled: ${{ github.event_name == 'repository_dispatch' && github.event.action == 'tauceti-source-candidate-v2' && inputs.source_candidate_enabled }}
+      source_candidate_control_runner: ${{ inputs.source_candidate_control_runner }}
       fleet_routing: ${{ inputs.fleet_routing }}
       control_runner: ${{ inputs.control_runner }}
     secrets:
       LAKE_CACHE_KEY: ${{ secrets.LAKE_CACHE_KEY }}
+      CI_SOURCE_READ_TOKEN: ${{ secrets.CI_SOURCE_READ_TOKEN }}
 
   # The merge queue's required `build` status is posted only here. In a configured installation,
   # green therefore means both that the combined commit passed every sandboxed audit and that a
