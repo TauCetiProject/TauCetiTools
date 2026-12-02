@@ -3,13 +3,17 @@
 The queue worker runs `--docscan-only` in its first, parallel stage of checks, so a docString
 finding is reported with the other first-stage findings, and the whole-library run that follows
 reads the saved scan instead of spending its minutes again. The saved output is validated again,
-so one from other sealed inputs, or one the candidate rewrote, fails as a driver failure.
+so one from other sealed inputs fails, and the digest line the scan prints lets the caller refuse
+one that candidate code rewrote after the save.
 """
+import hashlib
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -37,6 +41,19 @@ LAKE = textwrap.dedent('''\
         print(f'DOCSCAN {name} /- definition missing documentation string -/')
     print(f'DOCSCAN-SUMMARY scanned={len(documented) + len(undocumented)} documented={len(documented)} '
           f'undocumented={len(undocumented)} nolints=0 {marker}')
+    if os.environ.get('REWRITE_SAVED') and os.fork() == 0:
+        # Candidate code that outlives the scan: once the output is saved, rewrite it keeping every
+        # tally, as a downgrade of the selected linter set would.
+        import time
+        os.setsid()
+        saved = pathlib.Path(os.environ['REWRITE_SAVED'])
+        for _ in range(1000):
+            if saved.exists() and 'DOCSCAN-SUMMARY' in saved.read_text():
+                saved.write_text(saved.read_text().replace('TauCeti.b documented', 'TauCeti.z documented'))
+                pathlib.Path(os.environ['REWRITTEN']).write_text('')
+                break
+            time.sleep(0.005)
+        os._exit(0)
     ''')
 
 # The compiled `#lint` driver: a clean report.
@@ -104,11 +121,16 @@ class DocscanSplit(unittest.TestCase):
         self.saved.chmod(0o444)
         self.saved.parent.chmod(0o555)
 
+    def digests(self, stdout):
+        return re.findall(r'^LINT-ENV-DOCSCAN-SHA256 ([0-9a-f]{64})$', stdout, re.M)
+
     def test_the_full_run_reuses_a_saved_scan(self):
         result = self.save()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('LINT-ENV: DOCSCAN PASS', result.stdout)
         self.assertIn('DOCSCAN-SUMMARY', self.saved.read_text())
+        # One digest line, of the saved bytes, for the caller to check them against.
+        self.assertEqual(self.digests(result.stdout), [hashlib.sha256(self.saved.read_bytes()).hexdigest()])
         self.seal()
         result = self.lint(LINT_ENV_INPUTS=str(self.inputs), LINT_DOCSCAN_RESULT=str(self.saved))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -125,6 +147,7 @@ class DocscanSplit(unittest.TestCase):
         self.assertIn('LINT-ENV-LOCATIONS ', result.stdout)
         self.assertIn('LINT-ENV: FAIL — 1 new violation(s)', result.stdout)
         self.assertFalse(self.saved.exists())
+        self.assertEqual(self.digests(result.stdout), [])
 
     def test_docscan_only_accepts_baselined_docstring_violations(self):
         (self.trusted / 'lint-baseline.txt').write_text('docString TauCeti.c\nsimpNF TauCeti.z\n')
@@ -146,6 +169,7 @@ class DocscanSplit(unittest.TestCase):
         result = self.lint(LINT_ENV_INPUTS=str(self.inputs), LINT_DOCSCAN_RESULT=str(self.saved))
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn('must be read-only', result.stdout)
+        self.assertIn('driver failure: the saved docstring scan was rejected', result.stdout)
         self.seal()
         link = self.root / 'host/link.txt'
         link.symlink_to(self.saved)
@@ -179,7 +203,27 @@ class DocscanSplit(unittest.TestCase):
         self.seal()
         result = self.lint(LINT_ENV_INPUTS=str(self.inputs), LINT_DOCSCAN_RESULT=str(self.saved))
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn('driver failure', result.stdout)
+        self.assertIn('driver failure: the saved docstring scan was rejected', result.stdout)
+
+    def test_a_rewrite_after_the_save_never_matches_the_digest(self):
+        # An edit that keeps every tally passes the full run's validation; the digest is what catches it.
+        rewritten = self.root / 'rewritten'
+        result = self.save(REWRITE_SAVED=str(self.saved), REWRITTEN=str(rewritten))
+        for _ in range(1000):
+            if rewritten.exists():
+                break
+            time.sleep(0.005)
+        self.assertTrue(rewritten.exists())
+        self.assertIn('TauCeti.z documented', self.saved.read_text())
+        if result.returncode == 0:
+            [digest] = self.digests(result.stdout)
+            self.assertNotEqual(digest, hashlib.sha256(self.saved.read_bytes()).hexdigest())
+        else:
+            self.assertIn('changed while it was validated', result.stdout)
+            self.assertEqual(self.digests(result.stdout), [])
+        self.seal()
+        result = self.lint(LINT_ENV_INPUTS=str(self.inputs), LINT_DOCSCAN_RESULT=str(self.saved))
+        self.assertEqual(result.returncode, 0, 'the tallies alone accept the rewrite: ' + result.stdout)
 
 
 if __name__ == '__main__':
