@@ -139,6 +139,28 @@ class ResumeTests(unittest.TestCase):
         service.changes.assert_called_once_with(100)
 
 
+    def test_shared_direct_activity_overtakes_retained_main_invalidation(self):
+        service = SimpleNamespace(repository=batch.REPO, stats={}, _get=Mock(return_value={'revision': 100}),
+                                  query=Mock(return_value={'data': [dict(number=n, headRefOid=str(n)*40)
+                                                                   for n in (1, 2, 3, 4)]}),
+                                  changes=Mock(return_value=(101, [dict(kind='refs', id='refs/heads/main')])))
+        inventory = service.query.return_value
+        service.query.side_effect = lambda operation, **args: (inventory if operation == 'open_prs' else
+            dict(revision=100, data=[dict(ref='refs/heads/main', object={'sha': 'b'*40})]))
+        with patch.dict(os.environ, TAUCETI_PR_STATUS_SHARED_EVIDENCE='true'), \
+             patch('shared.State', return_value=service):
+            # The seeding batch runs out of time after one PR, retaining 2, 3 and 4.
+            self.labels.side_effect = lambda n: (_ for _ in ()).throw(core.RateLimited('quota')) if n == '2' else None
+            self.assertEqual(batch.main(self.args), 75)
+            self.assertEqual(self.read()['active']['pending'], [2, 3, 4])
+            # Main moves again (broad) and PR 4's scoreboard changes (direct).
+            service.changes.return_value = (102, [dict(kind='refs', id='refs/heads/main'),
+                                                  dict(kind='issue_comments', id='42', parent='4')])
+            self.labels.side_effect = None
+            self.labels.reset_mock()
+            self.assertEqual(batch.main(self.args), 0)
+        self.assertEqual([c.args[0] for c in self.labels.call_args_list], ['4', '2', '3', '1'])
+
     def test_four_inflight_refusals_stop_dispatch_and_restore_bucket_until_reset(self):
         barrier = threading.Barrier(4)
         self.updated.return_value = list(range(1, 101))

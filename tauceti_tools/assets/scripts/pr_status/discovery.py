@@ -25,7 +25,15 @@ def seed(state):
 
 
 def discover(service, checkpoint, policy, *, full=False, repair_limit=50):
-    """Publish a boundary only alongside all work discovered through that boundary."""
+    """Publish a boundary only alongside all work discovered through that boundary.
+
+    Returns ``(direct, broad)``, each sorted. ``direct`` holds PRs whose own resources
+    changed (header, comments, reviews, files, statuses). ``broad`` holds the remaining
+    PRs dirtied only by blanket invalidation: a main move, a policy change or reseed,
+    an expired decision, or the rotating repair. A main move or hourly expiry dirties
+    every open PR, so callers assess ``direct`` first; otherwise a reviewed PR waits
+    behind the whole open inventory.
+    """
     previous = checkpoint.get('shared_discovery')
     all_dirty = not previous or previous.get('policy') != policy or full
     if all_dirty:
@@ -45,19 +53,20 @@ def discover(service, checkpoint, policy, *, full=False, repair_limit=50):
     for number, head in heads.items():
         by_head.setdefault(head, []).append(int(number))
     dirty = set(map(int, heads)) if all_dirty else set()
+    direct = set()
     for row in changed:
         kind, identity, parent = row.get('kind'), row.get('id', ''), row.get('parent')
         if kind == 'pr' and identity.isdigit():
-            dirty.add(int(identity))
+            direct.add(int(identity))
         elif kind in {'issue_comments', 'review_comments', 'review_threads', 'reviews', 'files'}:
             if not isinstance(parent, str) or not parent.isdigit():
                 # A retired row without its parent cannot be silently omitted.
                 boundary, heads = seed(service)
                 dirty.update(map(int, heads))
                 break
-            dirty.add(int(parent))
+            direct.add(int(parent))
         elif kind == 'status_context':
-            dirty.update(by_head.get(identity.split(':', 1)[0], []))
+            direct.update(by_head.get(identity.split(':', 1)[0], []))
         elif kind in {'collection', 'statuses'}:
             operation, _, encoded = identity.partition(':')
             try:
@@ -66,9 +75,9 @@ def discover(service, checkpoint, policy, *, full=False, repair_limit=50):
                 raise Unavailable('invalid_change_collection') from None
             if operation in {'pr', 'issue_comments', 'review_comments', 'review_threads', 'reviews', 'files'}:
                 if str(args.get('number', '')).isdigit():
-                    dirty.add(int(args['number']))
+                    direct.add(int(args['number']))
             elif operation == 'statuses':
-                dirty.update(by_head.get(args.get('sha'), []))
+                direct.update(by_head.get(args.get('sha'), []))
         elif kind == 'refs' and identity == 'refs/heads/main':
             dirty.update(map(int, heads))
     decisions = checkpoint.get('decisions', {})
@@ -83,4 +92,4 @@ def discover(service, checkpoint, policy, *, full=False, repair_limit=50):
     dirty.update(rotating)
     checkpoint['shared_discovery'] = dict(revision=boundary, heads=heads, policy=policy,
                                         repair_after=rotating[-1] if rotating else 0)
-    return sorted(dirty)
+    return sorted(direct), sorted(dirty - direct)

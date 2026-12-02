@@ -420,10 +420,15 @@ def main(argv=None):
             return deferred('batch time budget reached before discovery')
         if core.transport.shared_evidence is not None:
             discovered = iso(dt.datetime.now(dt.timezone.utc))
-            dirty = discovery.discover(core.transport.shared_evidence.state, state, core.transport.policy,
-                                       full=args.all_open and state['active'] is None)
+            direct, broad = discovery.discover(core.transport.shared_evidence.state, state,
+                                               core.transport.policy,
+                                               full=args.all_open and state['active'] is None)
+            log(f"discovered: {len(direct)} PRs with their own activity; {len(broad)} by broad invalidation")
             active = state['active'] or dict(started_at=discovered, pending=[], completed={})
-            active['pending'] = list(dict.fromkeys(args.pr + active['pending'] + dirty
+            # PRs with their own new activity (a review, a build result, a push, a comment)
+            # move ahead of retained work: after a main move the retained queue holds every
+            # open PR, and draining it takes several batches.
+            active['pending'] = list(dict.fromkeys(args.pr + direct + active['pending'] + broad
                                                   + sorted(map(int, state['retry']))))
             active['started_at'] = discovered
             state['active'] = active
