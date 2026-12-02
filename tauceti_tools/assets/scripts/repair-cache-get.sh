@@ -81,7 +81,9 @@ done
 [ "${#REVS[@]}" -gt 0 ] || { echo "::error::no candidate revision given; $USAGE"; exit 1; }
 REV_LIST="${REVS[*]}"
 CACHE_REPO="TauCetiProject/TauCeti"
-UNAUDITED_REPO="$CACHE_REPO-unaudited"
+# The unaudited publisher scopes by the repository CI runs in (pr-build.yml, `<repository>-unaudited`),
+# which a source candidate names in TAUCETI_CACHE_REPOSITORY (its execution repository).
+UNAUDITED_REPO="${TAUCETI_CACHE_REPOSITORY:-$CACHE_REPO}-unaudited"
 
 # shellcheck source=lake-cache-services.sh
 . "$(dirname -- "${BASH_SOURCE[0]}")/lake-cache-services.sh"

@@ -146,6 +146,7 @@ class FetchHarness(unittest.TestCase):
                         FAKE_REPAIR=str(self.root / "published"))
         self.env.pop("LAKE_ARTIFACT_CACHE", None)
         self.env.pop("REPAIR_OUTPUTS_REVS", None)
+        self.env.pop("TAUCETI_CACHE_REPOSITORY", None)
         (self.root / "published").mkdir()
 
     def tearDown(self):
@@ -268,6 +269,12 @@ class RepairCacheCandidates(FetchHarness):
         self.assertEqual(self.requested("tauceti-public"), [HEAD])
         self.assertEqual(self.requested("tauceti-public", "one/Project-unaudited"), [HEAD])
         self.assertEqual(self.records()["1111111111111111.json"], "failed-attempt-1\n")
+
+    def test_a_source_candidate_reads_the_unaudited_scope_of_its_execution_repository(self):
+        out, env = self.fetch("revs", revs=(HEAD,), REPAIR_UNAUDITED_OUTPUTS="1", TAUCETI_CACHE_REPOSITORY="team/Execution")
+        self.assertEqual(self.requested("tauceti-public", "team/Execution-unaudited"), [HEAD])
+        self.assertEqual(self.requested("tauceti-public", "one/Project-unaudited"), [])
+        self.assertEqual(self.requested(), [HEAD], "the repair cache keeps the content repository's scope")
 
     def test_audited_outputs_are_preferred_over_the_unaudited_scope(self):
         self.publish(HEAD, ("1111111111111111", "aaaa", "repair-1"))
