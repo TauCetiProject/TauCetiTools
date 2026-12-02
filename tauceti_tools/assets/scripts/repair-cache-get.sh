@@ -35,6 +35,13 @@
 # those the base cache restored. Artifacts Lake verified and installed meanwhile are
 # content-addressed and unreferenced by the restored records, so they are harmless.
 #
+# With REPAIR_UNAUDITED_OUTPUTS=1, a revision that neither cache has is also looked up in the
+# unaudited scope (`--repo TauCetiProject/TauCeti-unaudited` on the public service), where a bors
+# staging run whose build passed but whose audits or lints failed publishes the outputs it built
+# (pr-build.yml, publish-unaudited-candidate-cache). That scope has the repair cache's trust: the
+# outputs of a sandboxed build of candidate code, restored only into a build whose own audits and
+# lints decide its verdict. The caller leaves it off for an attested landing, which runs none.
+#
 # When lake-cache-get.sh discarded the base cache (LAKE_ARTIFACT_CACHE=false), the fetch starts
 # from an empty cache and, if any revision contributes, appends LAKE_ARTIFACT_CACHE=true,
 # LAKE_RESTORE_ARTIFACTS=true and LAKE_CACHE_DIR to $GITHUB_ENV so the build reads them.
@@ -73,6 +80,8 @@ for rev in ${REPAIR_OUTPUTS_REVS:-}; do
 done
 [ "${#REVS[@]}" -gt 0 ] || { echo "::error::no candidate revision given; $USAGE"; exit 1; }
 REV_LIST="${REVS[*]}"
+CACHE_REPO="TauCetiProject/TauCeti"
+UNAUDITED_REPO="$CACHE_REPO-unaudited"
 
 # shellcheck source=lake-cache-services.sh
 . "$(dirname -- "${BASH_SOURCE[0]}")/lake-cache-services.sh"
@@ -209,21 +218,28 @@ for i in "${!REVS[@]}"; do
   mkdir -p "$ATTEMPT"
   if [ -d "$OUTPUTS" ]; then cp -a "$OUTPUTS/." "$ATTEMPT/"; fi
   # A staging run whose build, audits and lints all passed publishes its outputs to the public cache
-  # under the candidate's revision, so a candidate revision the repair cache lacks is looked up there.
-  for SERVICE in "$REPAIR_CACHE_SERVICE" tauceti-public; do
+  # under the candidate's revision, so a candidate revision the repair cache lacks is looked up there;
+  # one whose build passed but whose checks failed publishes them to the unaudited scope.
+  SOURCES=("$REPAIR_CACHE_SERVICE $CACHE_REPO" "tauceti-public $CACHE_REPO")
+  if [ "${REPAIR_UNAUDITED_OUTPUTS:-0}" = 1 ]; then SOURCES+=("tauceti-public $UNAUDITED_REPO"); fi
+  for SOURCE in "${SOURCES[@]}"; do
+    SERVICE="${SOURCE%% *}"
+    SCOPE="${SOURCE#* }"
+    LABEL="$SERVICE"
+    [ "$SCOPE" = "$CACHE_REPO" ] || LABEL="$SERVICE-unaudited"
     outcome=failed
     for attempt in $(seq 1 $ATTEMPTS); do
-      LOG="${RUNNER_TEMP:-/tmp}/repair-cache-get-$i-$SERVICE-$attempt.log"
+      LOG="${RUNNER_TEMP:-/tmp}/repair-cache-get-$i-$LABEL-$attempt.log"
       rc=0
       started=$SECONDS
       ( cd "$PROJECT_DIR" && LAKE_CONFIG="$CFG" LAKE_CACHE_DIR="$CACHE" \
-          lake cache get --service "$SERVICE" --repo TauCetiProject/TauCeti --rev="$REV" ) \
+          lake cache get --service "$SERVICE" --repo "$SCOPE" --rev="$REV" ) \
           > "$LOG" 2>&1 || rc=$?
       if ! python3 "$(dirname -- "${BASH_SOURCE[0]}")/ci_log_filter.py" cache "$LOG"; then
         echo '::warning::repair cache log summary failed; showing the original output'
         cat "$LOG" || true
       fi
-      echo "Repair cache $REV ($SERVICE) attempt $attempt: exit=$rc, elapsed=$((SECONDS-started))s"
+      echo "Repair cache $REV ($LABEL) attempt $attempt: exit=$rc, elapsed=$((SECONDS-started))s"
       if [ "$rc" = 0 ]; then outcome=used; break; fi
       if grep -qE "$MISS_RE" "$LOG"; then outcome=absent; break; fi
       if [ "$attempt" != "$ATTEMPTS" ]; then
