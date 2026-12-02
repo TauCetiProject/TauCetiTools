@@ -11,9 +11,13 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
+# Linux jobs run on the fleet's TauCetiInfra runners (native-disk slots on our own
+# machines) when the repository variable FLEET_INFRA_CI is 'true', and on GitHub-hosted
+# ubuntu-24.04 otherwise: unset or change that variable to fall back. Fork pull requests
+# always run hosted.
 jobs:
   bubblewrap:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.FLEET_INFRA_CI == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('{"group":"TauCetiInfra","labels":["self-hosted","linux","x64","tauceti-fleet-infra"]}') || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -30,9 +34,8 @@ jobs:
     with:
       caller_repository: ${{ github.repository }}
       caller_revision: ${{ github.workflow_sha }}
-  # Package and audit checks use GitHub-hosted capacity.
   package:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.FLEET_INFRA_CI == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('{"group":"TauCetiInfra","labels":["self-hosted","linux","x64","tauceti-fleet-infra"]}') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -43,7 +46,7 @@ jobs:
       - run: PYTHONPATH=tauceti_tools/assets/scripts python tauceti_tools/assets/scripts/test_lint_dot_notation.py
       - run: PYTHONPATH=tauceti_tools/assets/scripts python tauceti_tools/assets/scripts/test_claims_access.py
   axiom-audit:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.FLEET_INFRA_CI == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('{"group":"TauCetiInfra","labels":["self-hosted","linux","x64","tauceti-fleet-infra"]}') || 'ubuntu-24.04' }}
     timeout-minutes: 15
     env:
       ELAN_TOOLCHAIN: leanprover/lean4:v4.36.0-rc2
@@ -81,13 +84,40 @@ jobs:
           export LOCAL_AXIOMS_EXE="$fixture_root/native/local-axioms"
           python tauceti_tools/assets/scripts/test_duplicate_declarations.py
           python -m unittest discover -s tests -p test_local_axioms.py
+          python -m unittest discover -s tests -p test_numproj.py
       - name: Verify bulk restoration and native publication with stock Lake
-        run: python tauceti_tools/assets/scripts/test_bulk_unpack_cache.py --integration
+        # TauCeti's own toolchain, which the bulk unpack must read. Under the job's older pin this
+        # passed while every TauCeti build on v4.37.0-rc1 (ilean version 6) fell back to stock Lake.
+        env:
+          ELAN_TOOLCHAIN: leanprover/lean4:v4.37.0-rc1
+        run: |
+          elan toolchain install "$ELAN_TOOLCHAIN"
+          python tauceti_tools/assets/scripts/test_bulk_unpack_cache.py --integration
+      - name: Verify that the stack raise lets leantar unpack TauCeti's deepest archive
+        # The bulk restoration step above installed this toolchain.
+        # TauCeti.Algebra.Lie.F4.ModularLattice's real archive, through Lake's own invocation at the
+        # default 8 MiB stack: it must fail without the raise every workflow uses, and work with it.
+        env:
+          ELAN_TOOLCHAIN: leanprover/lean4:v4.37.0-rc1
+          LEANTAR_STACK_INTEGRATION: "1"
+        run: |
+          # Only the archive check: this job has no PyYAML for the workflow scan, which runs in `test`.
+          python -m unittest tests.test_leantar_stack.RealArchive -v
+      - name: Verify that base headers are read from a stock Lake cache
+        env:
+          ELAN_TOOLCHAIN: leanprover/lean4:v4.37.0-rc1
+          BASE_HEADERS_INTEGRATION: "1"
+        # The fixture projects pin this toolchain; the bulk restoration step above installed it.
+        run: python -m unittest discover -s tests -p test_base_headers.py
+      - name: Verify that damaged built outputs are found and rebuilt with stock Lake
+        env:
+          ELAN_TOOLCHAIN: leanprover/lean4:v4.37.0-rc1
+        run: python tauceti_tools/assets/scripts/test_lake_output_check.py --integration
   # Script unit tests, and Lean, Lake and header fixtures that need a real Mathlib project. TauCeti
   # `main` supplies the project; every script under test is this revision's, materialized over its
   # `scripts/` by setup. tests/project/tauceti/ checks workflows that stay in TauCeti.
   project-fixtures:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.FLEET_INFRA_CI == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('{"group":"TauCetiInfra","labels":["self-hosted","linux","x64","tauceti-fleet-infra"]}') || 'ubuntu-24.04' }}
     timeout-minutes: 45
     env:
       BWRAP_VER: 0.9.0-1build1
@@ -150,6 +180,8 @@ jobs:
           elan toolchain install "$(cat project/lean-toolchain)"
       - name: Import, checkout and Lake publication fixtures
         working-directory: project
+        env:
+          TAUCETI_PUBLISHER_WORKFLOW: ${{ github.workspace }}/tools/.github/workflows/publish-lake-cache.yml
         run: |
           export ELAN_TOOLCHAIN="$(cat lean-toolchain)"
           LEAN="$(elan which lean)"
@@ -184,7 +216,7 @@ jobs:
           python3 scripts/test_downstream_unused_arguments.py . "$out/lint-env-driver"
 
   github-state:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.FLEET_INFRA_CI == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('{"group":"TauCetiInfra","labels":["self-hosted","linux","x64","tauceti-fleet-infra"]}') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -192,31 +224,3 @@ jobs:
           node-version: '24'
       - run: npm ci && npm test && npm run test:publication-memory
         working-directory: services/github-state
-
-  github-state-postgres:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-24.04
-    # Real database round trips are materially slower from GitHub-hosted runners
-    # than the previous Namespace placement. Keep a finite full-suite budget.
-    timeout-minutes: 60
-    env:
-      # Isolated test-branch credentials only; no Neon API key or production URL.
-      TEST_POSTGRES_URL: ${{ secrets.STATE_TEST_POSTGRES_URL }}
-      TEST_POSTGRES_MIGRATION_URL: ${{ secrets.STATE_TEST_POSTGRES_MIGRATION_URL }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-      - run: npm ci && npm run test:postgres
-        env:
-          POSTGRES_TEST_REPORT: ${{ runner.temp }}/postgres-test-results.xml
-        working-directory: services/github-state
-      - name: Upload PostgreSQL test timings
-        if: ${{ always() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: postgres-test-results-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/postgres-test-results.xml
-          if-no-files-found: warn
-          retention-days: 7

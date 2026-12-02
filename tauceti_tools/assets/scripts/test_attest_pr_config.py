@@ -100,6 +100,39 @@ class ConfigAttestation(unittest.TestCase):
         (self.candidate / "lakefile.toml").write_text(self.linter_config(True))
         self.assertEqual(self.run_attestation().returncode, 0)
 
+    def test_disabling_auto_implicit_passes(self):
+        (self.mergebase / "lakefile.toml").write_text(self.linter_config(True))
+        for extra in [', autoImplicit = false', ', relaxedAutoImplicit = false',
+                      ', autoImplicit = false, relaxedAutoImplicit = false']:
+            with self.subTest(extra=extra):
+                (self.candidate / "lakefile.toml").write_text(self.linter_config(True, extra))
+                self.assertEqual(self.run_attestation().returncode, 0)
+
+    def test_disabling_auto_implicit_with_tactic_linter_passes(self):
+        (self.mergebase / "lakefile.toml").write_text(self.linter_config())
+        (self.candidate / "lakefile.toml").write_text(
+            self.linter_config(True, ', autoImplicit = false, relaxedAutoImplicit = false'))
+        self.assertEqual(self.run_attestation().returncode, 0)
+
+    def test_disabling_auto_implicit_from_true_passes(self):
+        (self.mergebase / "lakefile.toml").write_text(self.linter_config(True, ', autoImplicit = true'))
+        (self.candidate / "lakefile.toml").write_text(self.linter_config(True, ', autoImplicit = false'))
+        self.assertEqual(self.run_attestation().returncode, 0)
+
+    def test_enabling_or_mistyping_auto_implicit_fails(self):
+        (self.mergebase / "lakefile.toml").write_text(self.linter_config(True, ', autoImplicit = false'))
+        for candidate in [self.linter_config(True, ', autoImplicit = true'),
+                          self.linter_config(True)]:
+            with self.subTest(candidate=candidate):
+                (self.candidate / "lakefile.toml").write_text(candidate)
+                self.assertNotEqual(self.run_attestation().returncode, 0)
+        (self.mergebase / "lakefile.toml").write_text(self.linter_config(True))
+        for extra in [', autoImplicit = 0', ', autoImplicit = "false"', ', weak.autoImplicit = false',
+                      ', autoImplicit = false, warningAsError = false']:
+            with self.subTest(extra=extra):
+                (self.candidate / "lakefile.toml").write_text(self.linter_config(True, extra))
+                self.assertNotEqual(self.run_attestation().returncode, 0)
+
     def test_introduced_lakefile_lean_fails(self) -> None:
         (self.candidate / "lakefile.lean").write_text("import Lake\n")
         self.assertNotEqual(self.run_attestation().returncode, 0)

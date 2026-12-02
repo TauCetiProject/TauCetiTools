@@ -1,10 +1,16 @@
 name: publish-lake-cache
 
-# Secret-isolated Lake cache publisher shared by main CI and merge-group CI. The caller may
+# Secret-isolated Lake cache publisher shared by main CI, merge-group CI and the nightly clean
+# build. The shared channel (the LAKE_CACHE_* endpoints) takes main and merge-group outputs. With
+# `trusted`, the job writes the trusted channel (the LAKE_CACHE_TRUSTED_* endpoints) instead, which
+# only nightly-verify.yml's cache-free build of main or of a toolchain tag may feed; consumers
+# outside TauCeti's own CI read that channel only. An unset trusted endpoint never falls back to the shared one. The caller may
 # execute arbitrary Lean code while producing the staging artifact, so this workflow treats the
 # entire artifact and every reported value as hostile. Only the toolchain pin comes from the
 # immutable revision being published. All planning and confirmation helpers are workflow-pinned
-# and execute without keys. Only inline workflow shell and curl run in the upload step.
+# and execute without keys. Only inline workflow shell and curl run in the two key-bearing steps.
+# Artifacts the bucket already holds with identical bytes (MD5 ETag) are not uploaded again;
+# any other answer uploads the artifact, and the full revision map always uploads last.
 
 on:
   workflow_call:
@@ -20,6 +26,11 @@ on:
         type: string
         default: '"ubuntu-24.04"'
         description: 'Trusted caller-selected JSON runner labels; never read from candidate data.'
+      fleet_routing: {type: boolean, default: false}
+      control_runner:
+        type: string
+        default: '"ubuntu-24.04"'
+        description: 'With fleet_routing, JSON runs-on for bors staging publication.'
       revision:
         description: Immutable TauCeti revision whose output map is being published
         required: true
@@ -28,6 +39,13 @@ on:
         description: Name of the staging artifact produced by the caller
         required: true
         type: string
+      artifact-parts:
+        description: >-
+          0 when the caller uploaded one artifact named artifact-name; otherwise the caller split
+          it into artifacts named artifact-name-part-0 and so on, downloaded together and merged
+        required: false
+        default: 0
+        type: number
       reported-toolchain:
         description: Toolchain used by the staging build (cross-checked against the revision)
         required: true
@@ -37,6 +55,20 @@ on:
         required: false
         default: false
         type: boolean
+      trusted:
+        description: >-
+          Publish to the trusted channel instead of the shared one. Only a build that restored no
+          cached TauCeti outputs may set this (nightly-verify.yml).
+        required: false
+        default: false
+        type: boolean
+      tag:
+        description: >-
+          With trusted, the toolchain tag whose commit `revision` is; empty when `revision` is the
+          head of main the run was created for.
+        required: false
+        default: ''
+        type: string
     outputs:
       published:
         description: Whether the revision map was uploaded and observed on the public endpoint
@@ -53,14 +85,62 @@ jobs:
   publish:
     # A NEW ephemeral runner for this job, separate from the candidate sandbox.
     # Direct labels request no privileged container, cache volume, git mirror or tool cache.
-    runs-on: ${{ fromJSON(inputs.source_candidate_enabled && inputs.source_candidate_control_runner || '"ubuntu-24.04"') }}
-    timeout-minutes: 15
+    # Staging uses the caller's reserved disposable control capacity when fleet_routing is on;
+    # other publishers retain their cloud route.
+    runs-on: ${{ inputs.source_candidate_enabled && fromJSON(inputs.source_candidate_control_runner) || inputs.fleet_routing && (github.event_name == 'repository_dispatch' && (github.event.action == 'tauceti-bors-staging' || github.event.action == 'tauceti-bors-attested')) && fromJSON(inputs.control_runner) || 'ubuntu-24.04' }}
+    timeout-minutes: 40
     outputs:
       published: ${{ steps.result.outputs.published }}
     env:
       TAUCETI_REPO: ${{ github.repository }}
       SOURCE_CANDIDATE: ${{ inputs.source_candidate_enabled }}
+      TRUSTED_CHANNEL: ${{ inputs.trusted }}
+      # The channel's endpoints. `&&` binds tighter than `||`, so an empty trusted variable yields
+      # '' (publication skips) rather than the shared endpoint.
+      CACHE_ARTIFACT_ENDPOINT: ${{ inputs.trusted && vars.LAKE_CACHE_TRUSTED_ARTIFACT_ENDPOINT || !inputs.trusted && vars.LAKE_CACHE_ARTIFACT_ENDPOINT || '' }}
+      CACHE_REVISION_ENDPOINT: ${{ inputs.trusted && vars.LAKE_CACHE_TRUSTED_REVISION_ENDPOINT || !inputs.trusted && vars.LAKE_CACHE_REVISION_ENDPOINT || '' }}
+      CACHE_ARTIFACT_ENDPOINT_PUBLIC: ${{ inputs.trusted && vars.LAKE_CACHE_TRUSTED_ARTIFACT_ENDPOINT_PUBLIC || !inputs.trusted && vars.LAKE_CACHE_ARTIFACT_ENDPOINT_PUBLIC || '' }}
+      CACHE_REVISION_ENDPOINT_PUBLIC: ${{ inputs.trusted && vars.LAKE_CACHE_TRUSTED_REVISION_ENDPOINT_PUBLIC || !inputs.trusted && vars.LAKE_CACHE_REVISION_ENDPOINT_PUBLIC || '' }}
     steps:
+      # Only a scheduled or manual run on main reaches the trusted channel, and never with a
+      # source candidate. It publishes either that run's own head of main, or the commit of a
+      # toolchain tag, read here from the repository itself rather than taken from the caller.
+      # Toolchain tags are admin-created and immutable (docs/toolchain-tags.md in TauCeti).
+      # Shell `=` is case-sensitive, unlike expression `==`.
+      - name: Admit trusted-channel publication
+        if: ${{ inputs.trusted }}
+        env:
+          EVENT: ${{ github.event_name }}
+          REVISION: ${{ inputs.revision }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$SOURCE_CANDIDATE" = true ]; then
+            echo '::error::a source candidate may not publish to the trusted channel'; exit 1
+          fi
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::trusted publication runs only on main, not $GITHUB_REF"; exit 1
+          fi
+          case "$EVENT" in
+            schedule|workflow_dispatch) ;;
+            *) echo "::error::trusted publication is not admitted for $EVENT events"; exit 1 ;;
+          esac
+          if [ -z "$TAG" ]; then
+            if [ "$REVISION" != "$GITHUB_SHA" ]; then
+              echo "::error::trusted publication of main covers only $GITHUB_SHA, not $REVISION"; exit 1
+            fi
+            exit 0
+          fi
+          if ! printf '%s\n' "$TAG" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?(\+[A-Za-z0-9.]+)?'; then
+            echo "::error::$TAG is not a toolchain tag"; exit 1
+          fi
+          listing="$(git ls-remote "https://github.com/$TAUCETI_REPO" "refs/tags/$TAG" "refs/tags/$TAG^{}")"
+          # An annotated tag names its commit through the peeled ref.
+          target="$(awk -v ref="refs/tags/$TAG^{}" '$2 == ref {print $1}' <<<"$listing")"
+          [ -n "$target" ] || target="$(awk -v ref="refs/tags/$TAG" '$2 == ref {print $1}' <<<"$listing")"
+          if [ -z "$target" ] || [ "$target" != "$REVISION" ]; then
+            echo "::error::$TAG names ${target:-nothing}, not $REVISION"; exit 1
+          fi
       - name: Check publisher isolation before receiving staged data
         env:
           WORKFLOW_SHA: ${{ github.workflow_sha }}
@@ -146,9 +226,21 @@ jobs:
           test "$PUBLIC_REVISION_ENDPOINT" = "$TAUCETI_CACHE_REVISION_URL"
 
       - name: Download the staged oleans
+        if: ${{ inputs.artifact-parts == 0 }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: ${{ inputs.artifact-name }}
+          path: ${{ runner.temp }}/lake-cache-staging
+      # The parts download five at a time into one flat directory (same-named files: last writer
+      # wins). Like the single artifact, the merged directory is hostile data: the next step accepts
+      # it only if it holds exactly the files its map names. The part count is not enforced here;
+      # only the build job's trusted steps can upload artifacts to the run.
+      - name: Download the staged oleans (parts)
+        if: ${{ inputs.artifact-parts != 0 }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: ${{ inputs.artifact-name }}-part-*
+          merge-multiple: true
           path: ${{ runner.temp }}/lake-cache-staging
 
       - name: Install elan (pinned + checksum) and the pinned toolchain
@@ -178,31 +270,85 @@ jobs:
           ./elan-init -y --default-toolchain none
           rm -f elan.tar.gz elan-init
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"
+          # Retry the identical official release after transient download failures.
+          # Exhaustion stays fatal; later validation/publication must not run.
+          for toolchain_attempt in 1 2 3; do
+            if "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"; then
+              break
+            else
+              toolchain_status=$?
+            fi
+            if [ "$toolchain_attempt" -eq 3 ]; then
+              exit "$toolchain_status"
+            fi
+            echo "::warning::official toolchain install failed; retry $toolchain_attempt/3"
+            sleep "$((toolchain_attempt * 5))"
+          done
           printf 'name=%s\n' "$TOOLCHAIN" >> "$GITHUB_OUTPUT"
 
       - name: Copy native staging data into the credential boundary
-        if: ${{ vars.LAKE_CACHE_ARTIFACT_ENDPOINT != '' && vars.LAKE_CACHE_REVISION_ENDPOINT != '' && vars.LAKE_CACHE_ARTIFACT_ENDPOINT_PUBLIC != '' }}
+        if: ${{ env.CACHE_ARTIFACT_ENDPOINT != '' && env.CACHE_REVISION_ENDPOINT != '' && env.CACHE_ARTIFACT_ENDPOINT_PUBLIC != '' }}
         env:
           STAGING: ${{ runner.temp }}/lake-cache-staging
-          S3_ARTIFACT_ENDPOINT: ${{ vars.LAKE_CACHE_ARTIFACT_ENDPOINT }}
-          S3_REVISION_ENDPOINT: ${{ vars.LAKE_CACHE_REVISION_ENDPOINT }}
-          PUBLIC_ARTIFACT_ENDPOINT: ${{ vars.LAKE_CACHE_ARTIFACT_ENDPOINT_PUBLIC }}
+          S3_ARTIFACT_ENDPOINT: ${{ env.CACHE_ARTIFACT_ENDPOINT }}
+          S3_REVISION_ENDPOINT: ${{ env.CACHE_REVISION_ENDPOINT }}
+          PUBLIC_ARTIFACT_ENDPOINT: ${{ env.CACHE_ARTIFACT_ENDPOINT_PUBLIC }}
           REVISION: ${{ inputs.revision }}
           TOOLCHAIN: ${{ steps.toolchain.outputs.name }}
         run: |
           python3 publisher-tools/tauceti_tools/assets/scripts/lake_cache_publish.py prepare \
             "$STAGING" "$RUNNER_TEMP/lake-publication-plan"
+          python3 publisher-tools/tauceti_tools/assets/scripts/lake_cache_publish.py check \
+            "$RUNNER_TEMP/lake-publication-plan" "$RUNNER_TEMP/lake-publication-upload" \
+            --repo "$GITHUB_REPOSITORY"
+
+      # Signed HEADs against the bucket itself, not the CDN, so a deleted or overwritten object is
+      # seen as it is now. Any failure here only means more artifacts are uploaded.
+      - name: Check which artifacts the bucket already holds
+        if: ${{ env.CACHE_ARTIFACT_ENDPOINT != '' && env.CACHE_REVISION_ENDPOINT != '' && env.CACHE_ARTIFACT_ENDPOINT_PUBLIC != '' }}
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          LAKE_CACHE_KEY_RAW: ${{ secrets.LAKE_CACHE_KEY }}
+        run: |
+          set -euo pipefail
+          UPLOAD="$RUNNER_TEMP/lake-publication-upload"
+          KEY="$LAKE_CACHE_KEY_RAW"
+          KEY="${KEY%"${KEY##*[![:space:]]}"}"
+          if [ -z "$KEY" ] || [ ! -s "$UPLOAD/heads.curl" ]; then
+            echo '::notice::no existence check; every artifact will be uploaded'
+            exit 0
+          fi
+          echo "::add-mask::$KEY"
+          started=$SECONDS
+          status=0
+          curl --parallel --parallel-max 64 --head --silent --show-error \
+            --connect-timeout 15 --max-time 30 --retry 2 \
+            --aws-sigv4 aws:amz:auto:s3 --user "$KEY" \
+            --write-out '%{http_code}\t%header{etag}\t%{url}\n' \
+            --config "$UPLOAD/heads.curl" > "$UPLOAD/heads.out" || status=$?
+          echo "Lake publication existence check seconds: $((SECONDS - started)) (curl exit $status)"
+          [ "$status" = 0 ] || echo '::warning::the existence check did not complete; unanswered artifacts will be uploaded'
+
+      - name: Select the artifacts the bucket lacks
+        if: ${{ env.CACHE_ARTIFACT_ENDPOINT != '' && env.CACHE_REVISION_ENDPOINT != '' && env.CACHE_ARTIFACT_ENDPOINT_PUBLIC != '' }}
+        env:
+          S3_REVISION_ENDPOINT: ${{ env.CACHE_REVISION_ENDPOINT }}
+          REVISION: ${{ inputs.revision }}
+          TOOLCHAIN: ${{ steps.toolchain.outputs.name }}
+        run: |
+          python3 publisher-tools/tauceti_tools/assets/scripts/lake_cache_publish.py select \
+            "$RUNNER_TEMP/lake-publication-plan" "$RUNNER_TEMP/lake-publication-upload" \
+            --repo "$GITHUB_REPOSITORY" --toolchain "$TOOLCHAIN" --revision "$REVISION"
 
       - name: Publish the staged Lake cache
         id: upload
         env:
-          S3_ARTIFACT_ENDPOINT: ${{ vars.LAKE_CACHE_ARTIFACT_ENDPOINT }}
-          S3_REVISION_ENDPOINT: ${{ vars.LAKE_CACHE_REVISION_ENDPOINT }}
-          PUBLIC_REVISION_ENDPOINT: ${{ vars.LAKE_CACHE_REVISION_ENDPOINT_PUBLIC }}
-          PUBLIC_ARTIFACT_ENDPOINT: ${{ vars.LAKE_CACHE_ARTIFACT_ENDPOINT_PUBLIC }}
+          S3_ARTIFACT_ENDPOINT: ${{ env.CACHE_ARTIFACT_ENDPOINT }}
+          S3_REVISION_ENDPOINT: ${{ env.CACHE_REVISION_ENDPOINT }}
+          PUBLIC_REVISION_ENDPOINT: ${{ env.CACHE_REVISION_ENDPOINT_PUBLIC }}
+          PUBLIC_ARTIFACT_ENDPOINT: ${{ env.CACHE_ARTIFACT_ENDPOINT_PUBLIC }}
           LAKE_CACHE_KEY_RAW: ${{ secrets.LAKE_CACHE_KEY }}
-          ELAN_TOOLCHAIN: ${{ steps.toolchain.outputs.name }}
           REVISION: ${{ inputs.revision }}
           PUBLICATION_REQUIRED: ${{ inputs.publication-required }}
         run: |
@@ -234,15 +380,35 @@ jobs:
           [ -n "$KEY" ] || skip_or_fail 'the LAKE_CACHE_KEY secret is empty after trimming'
           echo "::add-mask::$KEY"
 
-          # Native put-staged does not load candidate workspace code.
+          # The key-free planner wrote Lake's URLs for the artifacts the bucket lacks and for the
+          # revision map. As in `lake cache put-staged`, every artifact upload must succeed before
+          # the FULL map is uploaded, so a published map only names artifacts in the bucket.
           PLAN="$RUNNER_TEMP/lake-publication-plan"
+          UPLOAD="$RUNNER_TEMP/lake-publication-upload"
+          [ -s "$UPLOAD/map-url" ] || { echo '::error::the upload plan has no revision map URL'; exit 1; }
           started=$SECONDS
-          cd "$PLAN"
-          LAKE_CACHE_KEY="$KEY" \
-          LAKE_CACHE_ARTIFACT_ENDPOINT="$S3_ARTIFACT_ENDPOINT" \
-          LAKE_CACHE_REVISION_ENDPOINT="$S3_REVISION_ENDPOINT" \
-            lake cache put-staged "$PLAN" --repo "$GITHUB_REPOSITORY" \
-              --rev="$REVISION" --toolchain="$ELAN_TOOLCHAIN"
+          # `--fail` passes redirects, so each artifact must report 200 or 201 (as Lake accepts)
+          # and the map 200 (as Lake requires) before the publication counts.
+          if [ -s "$UPLOAD/artifacts.curl" ]; then
+            curl --parallel --parallel-max 50 --fail-early --fail --silent --show-error \
+              --retry 2 --retry-all-errors --max-time 120 \
+              --aws-sigv4 aws:amz:auto:s3 --user "$KEY" --request PUT \
+              --header 'Content-Type: application/vnd.reservoir.artifact' \
+              --write-out '%{http_code} %{url}\n' \
+              --config "$UPLOAD/artifacts.curl" > "$UPLOAD/puts.out"
+            wanted=$(grep -c '^url = ' "$UPLOAD/artifacts.curl")
+            stored=$(grep -E '^20[01] ' "$UPLOAD/puts.out" | cut -d' ' -f2- | sort -u | wc -l)
+            if [ "$stored" != "$wanted" ] || grep -qvE '^20[01] ' "$UPLOAD/puts.out"; then
+              echo "::error::only $stored of $wanted artifact uploads were accepted; the revision map is not uploaded"
+              exit 1
+            fi
+          fi
+          map_status=$(curl --fail --silent --show-error --retry 2 --retry-all-errors --max-time 120 \
+            --aws-sigv4 aws:amz:auto:s3 --user "$KEY" --request PUT \
+            --header 'Content-Type: application/vnd.reservoir.outputs+json-lines' \
+            --output /dev/null --write-out '%{http_code}' \
+            --upload-file "$PLAN/outputs.jsonl" "$(cat "$UPLOAD/map-url")")
+          [ "$map_status" = 200 ] || { echo "::error::the revision map upload answered HTTP $map_status"; exit 1; }
           echo "Lake publication upload seconds: $((SECONDS - started))"
 
           echo 'uploaded=true' >> "$GITHUB_OUTPUT"
@@ -254,7 +420,7 @@ jobs:
         id: confirm
         if: ${{ steps.upload.outputs.uploaded == 'true' }}
         env:
-          PUBLIC_REVISION_ENDPOINT: ${{ vars.LAKE_CACHE_REVISION_ENDPOINT_PUBLIC }}
+          PUBLIC_REVISION_ENDPOINT: ${{ env.CACHE_REVISION_ENDPOINT_PUBLIC }}
           ELAN_TOOLCHAIN: ${{ steps.toolchain.outputs.name }}
           REVISION: ${{ inputs.revision }}
         run: |

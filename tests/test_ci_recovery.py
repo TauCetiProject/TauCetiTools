@@ -597,7 +597,7 @@ class InterruptedBuildTests(unittest.TestCase):
         api.pulls, api.cancelled_runs = [rerun], []  # the rerun failed for real
         self.recover(api, apply=True)
         report = json.loads(self.report.read_text())
-        self.assertEqual((report["heads"], report["memory"]["retried"]), ([], {}))
+        self.assertEqual((report["heads"], list(report["memory"]["retried"])), ([], ["1"]))
         self.assertEqual(dispatches(api), ["1"])
 
     def test_build_cancelled_at_the_job_timeout_is_retried_once_without_waiting_for_grace(self):
@@ -695,6 +695,239 @@ class InterruptedBuildTests(unittest.TestCase):
             self.assertEqual(json.loads(report.read_text())["heads"], [])
 
 
+class OldCutOffBuildTests(unittest.TestCase):
+    """A build cut off before the listing window (a label event's skip dispatch cancels it) is read directly."""
+
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.report = Path(temporary.name) / "stuck.json"
+
+    def recover(self, api, **kwargs):
+        return recovery.recover(api, "owner/project", now=NOW, cleanup=False, stuck_report=self.report, **kwargs)
+
+    @staticmethod
+    def head(description=recovery.CUT_OFF_DESCRIPTION):
+        item = pull(state="FAILURE")
+        item["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["description"] = description
+        return item
+
+    def test_an_old_cut_off_build_outside_the_listing_is_retried_once(self):
+        old = cancelled(created_at="2026-10-20T11:00:00Z", run_started_at="2026-10-20T11:00:00Z")
+        api = Interrupted([self.head()], jobs={30: [TIMED_OUT]})
+        api.request = lambda method, path, data=None, original=api.request: (
+            old if path == "repos/owner/project/actions/runs/30" else original(method, path, data))
+        selected = self.recover(api, apply=True)
+        self.assertEqual([s["retry_of_interrupted"] for s in selected], [30])
+        self.assertEqual(dispatches(api), ["1"])
+        self.assertEqual(self.recover(api, apply=True), [])  # the retry is spent
+        self.assertEqual(dispatches(api), ["1"])
+
+    def test_an_old_real_failure_costs_no_run_read(self):
+        api = Interrupted([self.head("sandboxed build, audit, or simp-NF lint failed")], jobs={30: [TIMED_OUT]})
+        self.assertEqual(self.recover(api, apply=True), [])
+        self.assertFalse(any(path.endswith("/actions/runs/30") for path in api.paths))
+
+    def old_api(self, **changes):
+        old = cancelled(created_at="2026-10-20T11:00:00Z", run_started_at="2026-10-20T11:00:00Z", **changes)
+        api = Interrupted([self.head()], jobs={30: [dict(TIMED_OUT, run_attempt=changes.get("run_attempt", 1))]})
+        original = api.request
+
+        def request(method, path, data=None):
+            if path == "repos/owner/project/actions/runs/30":
+                api.paths.append(path)
+                return old
+            return original(method, path, data)
+
+        api.request = request
+        return api
+
+    def test_an_old_dispatched_or_rerun_cut_off_build_is_reported_not_retried(self):
+        for changes in (dict(event="workflow_dispatch"), dict(run_attempt=2), dict(id=31)):
+            with self.subTest(changes=changes):
+                api = self.old_api(**changes)
+                self.assertEqual(self.recover(api, apply=True), [])
+                self.assertEqual(api.writes, [])
+
+    def test_the_run_read_spending_the_budget_leaves_the_jobs_read_for_the_next_pass(self):
+        api = self.old_api()
+        calls = []
+        def reserved(*args):
+            calls.append(1)
+            return bool(api.paths) and api.paths[-1] == "repos/owner/project/actions/runs/30"
+        with patch.object(recovery, "quota_reserved", side_effect=reserved):
+            retry, exhausted, complete = recovery.interrupted_heads(api, "owner/project", api.pulls, NOW, {})
+        self.assertEqual((retry, exhausted, complete), ([], {}, False))
+        self.assertFalse(any("/jobs?" in path for path in api.paths))
+
+    def test_an_old_cut_off_run_that_never_acquired_a_build_is_not_retried(self):
+        old = cancelled(created_at="2026-10-20T11:00:00Z")
+        api = Interrupted([self.head()], jobs={30: []})
+        api.request = lambda method, path, data=None, original=api.request: (
+            old if path == "repos/owner/project/actions/runs/30" else original(method, path, data))
+        self.assertEqual(self.recover(api, apply=True), [])
+
+
+class ThreadExhaustionTests(unittest.TestCase):
+    """A build that failed only because the CI host ran out of threads is retried once."""
+
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.report = Path(temporary.name) / "stuck.json"
+
+    def recover(self, api, **kwargs):
+        return recovery.recover(api, "owner/project", now=NOW, cleanup=False, stuck_report=self.report, **kwargs)
+
+    def api(self, description=recovery.THREADS_DESCRIPTION, labels=(), **changes):
+        item = pull(state="FAILURE", labels=labels)
+        item["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["description"] = description
+        run = cancelled(**{"conclusion": "failure", **changes})
+        api = Interrupted([item])
+        original = api.request
+
+        def request(method, path, data=None):
+            if path == "repos/owner/project/actions/runs/30":
+                api.paths.append(path)
+                return run
+            return original(method, path, data)
+
+        api.request = request
+        return api
+
+    def test_the_description_is_pr_ci_word_for_word(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/pr-build.yml").read_text()
+        self.assertIn(f'state=failure; desc="{recovery.THREADS_DESCRIPTION}"', workflow)
+
+    def test_a_thread_exhaustion_failure_is_retried_once_without_a_jobs_read(self):
+        api = self.api()
+        selected = self.recover(api, apply=True)
+        self.assertEqual([s["retry_of_interrupted"] for s in selected], [30])
+        self.assertEqual(dispatches(api), ["1"])
+        self.assertFalse(any("/jobs?" in path for path in api.paths))
+        self.assertEqual(self.recover(api, apply=True), [])  # the retry is spent
+        self.assertEqual(dispatches(api), ["1"])
+        self.assertEqual([h["reason"] for h in json.loads(self.report.read_text())["heads"]], ["retry-interrupted"])
+
+    def test_the_retry_is_spent_for_the_head_whatever_fails_on_it_next(self):
+        api = self.api()
+        self.recover(api, apply=True)
+        self.assertEqual(dispatches(api), ["1"])
+        # The retry passed, then a reopen's new original build ran out of threads on the same head.
+        passed = pull(state="SUCCESS", run_id=31)
+        api.pulls = [passed]
+        self.recover(api, apply=True)
+        again = self.api(id=32)
+        again.pulls[0]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0].update(
+            targetUrl="https://github.com/owner/project/actions/runs/32", createdAt="2026-10-28T17:40:00Z")
+        original = again.request
+        again.request = lambda method, path, data=None: original(
+            method, path.replace("/runs/32", "/runs/30") if path.endswith("/runs/32") else path, data)
+        self.assertEqual(recovery.recover(again, "owner/project", now=NOW, cleanup=False, stuck_report=self.report,
+                                          apply=True), [])
+        self.assertEqual(again.writes, [])
+        # A new head is owed its own retry.
+        moved = self.api()
+        moved.pulls[0]["headRefOid"] = "b" * 40
+        moved.pulls[0]["commits"]["nodes"][0]["commit"]["oid"] = "b" * 40
+        self.assertEqual(len(recovery.recover(moved, "owner/project", now=NOW, cleanup=False,
+                                              stuck_report=self.report, apply=True)), 1)
+
+    def test_a_hosted_timeout_is_retried_once_like_a_thread_failure(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/pr-build.yml").read_text()
+        self.assertIn(f'state=failure; desc="{recovery.HOSTED_TIMEOUT_DESCRIPTION}"', workflow)
+        api = self.api(description=recovery.HOSTED_TIMEOUT_DESCRIPTION)
+        selected = self.recover(api, apply=True)
+        self.assertEqual([s["retry_of_interrupted"] for s in selected], [30])
+        self.assertEqual(dispatches(api), ["1"])
+        self.assertFalse(any("/jobs?" in path for path in api.paths))
+        self.assertEqual(self.recover(api, apply=True), [])  # the retry is spent
+        self.assertEqual(dispatches(api), ["1"])
+
+    def test_an_ordinary_failure_is_not_retried(self):
+        api = self.api(description="sandboxed build, audit, or simp-NF lint failed")
+        self.assertEqual(self.recover(api, apply=True), [])
+        self.assertEqual(dispatches(api), [])
+
+    def test_a_later_cancellation_on_the_head_keeps_the_retry_spent(self):
+        threads = self.api().pulls[0]
+        cancelled_head = pull(state="FAILURE", run_id=33)
+        for kind in ("retried", "exhausted"):
+            with self.subTest(kind=kind):
+                previous = {"memory": {kind: {"1": dict(head=HEAD, run=30, posted=None, seen=NOW, threads=True)}}}
+                # A cancelled build's retry (or a cancelled rerun found exhausted) replaces the entry.
+                if kind == "retried":
+                    memory = recovery.remember(previous, [cancelled_head], {}, [(1, cancelled_head)], NOW)
+                else:
+                    memory = recovery.remember(previous, [cancelled_head], {1: 33}, [], NOW)
+                self.assertTrue(memory[kind]["1"]["threads"])
+                retry, exhausted, _ = recovery.interrupted_heads(Interrupted([threads]), "owner/project",
+                                                                 [threads], NOW, memory)
+                self.assertEqual((retry, exhausted), ([], {1: 30}))
+
+    def test_a_dispatch_recovery_did_not_record_is_owed_its_retry(self):
+        # Recovery's replacement for a build cancelled before it got a runner is a dispatch, but not
+        # the head's retry; neither is a label rebuild or a manual run.
+        api = self.api(event="workflow_dispatch")
+        self.assertEqual([s["retry_of_interrupted"] for s in self.recover(api, apply=True)], [30])
+        self.assertEqual(dispatches(api), ["1"])
+        self.assertEqual(self.recover(api, apply=True), [])  # the retry is spent
+        self.assertEqual(dispatches(api), ["1"])
+        self.assertEqual([h["reason"] for h in json.loads(self.report.read_text())["heads"]], ["retry-interrupted"])
+        # The retry is a dispatch too; when it fails on infrastructure, the memory says it was the retry.
+        again = self.api(event="workflow_dispatch", id=31)
+        again.pulls[0]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0].update(
+            targetUrl="https://github.com/owner/project/actions/runs/31", createdAt="2026-10-28T17:40:00Z")
+        original = again.request
+        again.request = lambda method, path, data=None: original(
+            method, path.replace("/runs/31", "/runs/30") if path.endswith("/runs/31") else path, data)
+        self.assertEqual(self.recover(again, apply=True), [])
+        self.assertEqual(again.writes, [])
+
+    def test_a_cut_off_builds_retry_that_fails_on_infrastructure_is_not_retried_again(self):
+        # Recovery retried the head's cut-off build; that retry, a dispatch, then hit the hosted limit.
+        previous = dict(schema=recovery.STUCK_SCHEMA, repo="owner/project", heads=[],
+                        memory=dict(retried={"1": dict(head=HEAD, run=29, posted=None, seen=NOW)}, exhausted={}))
+        self.report.write_text(json.dumps(previous))
+        api = self.api(description=recovery.HOSTED_TIMEOUT_DESCRIPTION, event="workflow_dispatch")
+        self.assertEqual(self.recover(api, apply=True), [])
+        self.assertEqual(api.writes, [])
+
+    def test_a_retry_that_runs_out_of_threads_too_is_reported_not_retried(self):
+        for changes in (dict(run_attempt=2),):
+            with self.subTest(changes=changes):
+                api = self.api(**changes)
+                self.assertEqual(self.recover(api, apply=True), [])
+                self.assertEqual(api.writes, [])
+        # Spent on that head even after a later build passes and another runs out of threads.
+        api.pulls = [pull(state="SUCCESS", run_id=31)]
+        self.recover(api, apply=True)
+        again = self.api(id=32)
+        again.pulls[0]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0].update(
+            targetUrl="https://github.com/owner/project/actions/runs/32", createdAt="2026-10-28T17:40:00Z")
+        original = again.request
+        again.request = lambda method, path, data=None: original(
+            method, path.replace("/runs/32", "/runs/30") if path.endswith("/runs/32") else path, data)
+        self.assertEqual(self.recover(again, apply=True), [])
+        self.assertEqual(again.writes, [])
+
+    def test_only_a_completed_failed_ordinary_build_qualifies(self):
+        for changes in (dict(conclusion="cancelled"), dict(status="in_progress", conclusion=None), dict(id=31)):
+            with self.subTest(changes=changes):
+                api = self.api(**changes)
+                self.assertEqual(self.recover(api, apply=True), [])
+                self.assertEqual(api.writes, [])
+
+    def test_other_failures_and_self_tested_heads_cost_no_run_read(self):
+        for kwargs in (dict(description="sandboxed build, audit, or simp-NF lint failed"),
+                       dict(labels=["self-tested"])):
+            with self.subTest(**kwargs):
+                api = self.api(**kwargs)
+                self.assertEqual(self.recover(api, apply=True), [])
+                self.assertFalse(any(path.endswith("/actions/runs/30") for path in api.paths))
+                self.assertEqual(api.writes, [])
+
+
 class StuckHeadTests(unittest.TestCase):
     def stuck(self, pulls, live=()):
         return recovery.stuck_heads(pulls, list(live), {}, NOW)
@@ -722,7 +955,10 @@ class StuckHeadTests(unittest.TestCase):
         previous = dict(memory=dict(retried={"1": entry}, exhausted={}))
         self.assertEqual(recovery.remember(previous, [], {}, [], NOW + 86400)["retried"], {"1": entry})
         self.assertEqual(recovery.remember(previous, [], {}, [], NOW + 15 * 86400)["retried"], {})
-        moved = pull(state="FAILURE", run_id=31)
+        # A retry is kept for as long as its head is current, whatever the verdict; a new head drops it.
+        later = pull(state="FAILURE", run_id=31)
+        self.assertEqual(recovery.remember(previous, [later], {}, [], NOW)["retried"], {"1": entry})
+        moved = pull(state="FAILURE", head="b" * 40, run_id=31)
         self.assertEqual(recovery.remember(previous, [moved], {}, [], NOW)["retried"], {})
 
     def test_report_keeps_the_start_of_a_continuing_stuck_period(self):
@@ -741,6 +977,29 @@ class StuckHeadTests(unittest.TestCase):
             self.assertEqual((clear["stuck_since"], clear["complete"]), (None, False))
             again = recovery.write_stuck_report(path, "owner/project", heads, NOW + 7 * 3600, True)
             self.assertEqual(again["stuck_since"], NOW + 7 * 3600)
+
+
+
+class AnyAuthorSelfTestTests(unittest.TestCase):
+    """Readiness and admission honour the label from any author, so it always keeps its route here."""
+
+    def test_any_authors_labelled_head_is_neither_built_retried_nor_stuck(self):
+        old = "2026-10-21T05:00:00Z"
+        api = Interrupted([pull(labels=["self-tested"], pushed=old)])
+        with TemporaryDirectory() as tmp:
+            recovery.recover(api, "owner/project", now=NOW, cleanup=False, apply=True,
+                             stuck_report=Path(tmp) / "stuck.json")
+        self.assertEqual(api.writes, [])
+        api = Interrupted([pull(state="FAILURE", labels=["self-tested"])], cancelled_runs=[cancelled()],
+                          jobs={30: [TIMED_OUT]})
+        with TemporaryDirectory() as tmp:
+            recovery.recover(api, "owner/project", now=NOW, cleanup=False, apply=True,
+                             stuck_report=Path(tmp) / "stuck.json")
+        self.assertEqual(api.writes, [])
+        self.assertEqual(recovery.stuck_heads([pull(labels=["self-tested"])], [], {}, NOW), [])
+        for excluded in ("full-lint", "lint-repair"):
+            with self.subTest(excluded=excluded):
+                self.assertFalse(recovery.self_tested(pull(labels=["self-tested", excluded])))
 
 
 if __name__ == "__main__":

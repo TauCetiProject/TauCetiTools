@@ -18,13 +18,15 @@ import json, os, sys
 from pathlib import Path
 name = Path(sys.argv[0]).name
 with open(os.environ['CALLS'], 'a') as f:
-    f.write(json.dumps([name, *sys.argv[1:], 'cache=' + os.environ.get('LAKE_ARTIFACT_CACHE', '')]) + '\\n')
+    f.write(json.dumps([name, *sys.argv[1:], 'cache=' + os.environ.get('LAKE_ARTIFACT_CACHE', ''),
+                        'rayon=' + os.environ.get('RAYON_NUM_THREADS', '')]) + '\\n')
 def status(key):
     return int(os.environ.get(key, '0'))
 if name == 'lake':
     if sys.argv[1] == 'build':
         if '-o' in sys.argv:
             Path(sys.argv[sys.argv.index('-o') + 1]).write_text('{}\\n')
+        sys.stdout.write(os.environ.get('BUILD_OUTPUT', ''))
         sys.exit(status('BUILD_STATUS'))
     if sys.argv[1:3] == ['cache', 'stage']:
         sys.exit(status('STAGE_STATUS'))
@@ -44,7 +46,7 @@ def phases():
 
 
 class SandboxPhases(unittest.TestCase):
-    def run_sandbox(self, invocations, *, scoped=True, staging=False, cache=False, **statuses):
+    def run_sandbox(self, invocations, *, scoped=True, staging=False, cache=False, batch=False, **statuses):
         """Run sandbox-build.sh once per argument list, stopping at the first failure as the
         workflow's consecutive steps do. Returns the last status, the calls and the phase names."""
         with tempfile.TemporaryDirectory() as temporary:
@@ -61,20 +63,31 @@ class SandboxPhases(unittest.TestCase):
                     f".write(json.dumps([\"{name}\", *sys.argv[1:]]) + \"\\n\")' \"$@\"\n"
                     + (f'exit "${{{key}:-0}}"\n' if key else 'exit 0\n'))
             (root / 'trusted/ci_log_filter.py').write_text('import sys\nsys.stdout.write(sys.stdin.read())\n')
-            (root / 'trusted/bulk-unpack-cache.py').write_text(
-                'import json, os\nwith open(os.environ["CALLS"], "a") as f: '
-                'f.write(json.dumps(["bulk-unpack-cache"]) + "\\n")\n')
+            (root / 'trusted/thread_exhaustion.py').write_text(
+                (SCRIPT.parent / 'thread_exhaustion.py').read_text())
+            # Exits with the next of the comma-separated OUTPUT_CHECK_STATUSES (0 once they run out).
+            (root / 'trusted/lake_output_check.py').write_text(
+                'import json, os, sys\nfrom pathlib import Path\n'
+                'with open(os.environ["CALLS"], "a") as f: f.write(json.dumps(["lake_output_check", *sys.argv[1:]]) + "\\n")\n'
+                'counter = Path(os.environ["CALLS"] + ".checks")\n'
+                'n = int(counter.read_text()) if counter.exists() else 0\ncounter.write_text(str(n + 1))\n'
+                'statuses = [s for s in os.environ.get("OUTPUT_CHECK_STATUSES", "").split(",") if s]\n'
+                'sys.exit(int(statuses[n]) if n < len(statuses) else 0)\n')
             for name in ('bin/lake', 'drivers/audit-driver', 'drivers/local-axioms',
                          'drivers/lint-env-driver', 'watchdog/bin/lean'):
                 path = root / name
                 path.write_text(STUB)
                 path.chmod(0o755)
-            env = dict(os.environ, PATH=str(root / 'bin') + ':' + os.environ['PATH'],
+            # The sandbox starts from `env -i`, so nothing outside sets the leantar thread count.
+            inherited = {key: value for key, value in os.environ.items() if key != 'RAYON_NUM_THREADS'}
+            env = dict(inherited, PATH=str(root / 'bin') + ':' + os.environ['PATH'],
                        CALLS=str(root / 'calls.jsonl'), TAUCETI_TRUSTED_SCRIPTS=str(root / 'trusted'),
                        WATCHDOG_TOOLCHAIN=str(root / 'watchdog'),
                        LINT_DRIVER_EXE=str(root / 'drivers/lint-env-driver'),
                        AXIOMS_ONLY_MODULES=str(scope) if scoped else '',
+                       LINT_ONLY_MODULES=str(scope) if scoped else '',
                        STAGE_LAKE_CACHE='1' if staging else '',
+                       IS_BATCH='true' if batch else '',
                        LAKE_ARTIFACT_CACHE='true' if cache else '',
                        LAKE_RESTORE_ARTIFACTS='true' if cache else '',
                        **{key: str(value) for key, value in statuses.items()})
@@ -108,10 +121,106 @@ class SandboxPhases(unittest.TestCase):
                     self.assertEqual(whole[0], 0)
                     self.assertEqual(whole[2][-1], 'end')
 
+    def test_a_build_failed_by_thread_exhaustion_exits_75(self):
+        # pr-build.yml turns status 75 from the build phase into an infrastructure failure.
+        unpacking = ('✖ [2/3] Unpacking TauCeti.B\nThreadPoolBuildError { kind: IOError(Os { code: 11, '
+                     'kind: WouldBlock, message: "Resource temporarily unavailable" }) }\n')
+        for output, expected in ((unpacking, 75), (unpacking + '✖ [3/3] Building TauCeti.C\n', 1), ('', 1)):
+            with self.subTest(output=output):
+                status, _, _ = self.run_sandbox([['build']], BUILD_STATUS=1, BUILD_OUTPUT=output)
+                self.assertEqual(status, expected)
+
+    def test_only_a_staged_batch_build_fails_fast(self):
+        # A landing candidate stops at its first failure: the queue's repair worker builds the
+        # whole library itself. Every other build reports every broken module.
+        for scenario, expected in (
+            ({}, False), ({'staging': True}, False), ({'batch': True}, False),
+            ({'staging': True, 'batch': True}, True),
+        ):
+            with self.subTest(**scenario):
+                _, calls, _ = self.run_sandbox([['build']], **scenario)
+                builds = [call for call in calls if call[:2] == ['lake', 'build']]
+                self.assertEqual(len(builds), 1)
+                self.assertEqual('--fail-fast' in builds[0], expected)
+                self.assertIn('--iofail', builds[0])
+
+    def test_staged_outputs_are_checked_against_their_traces(self):
+        # Batch 506 attempt 339: a truncated restored .olean.private kept its trace, so Lake trusted
+        # it. A staging build checks every output and compiles the damaged modules from source.
+        def run(statuses="", **scenario):
+            status, calls, names = self.run_sandbox([['build']], staging=True, batch=True,
+                                                    OUTPUT_CHECK_STATUSES=statuses, **scenario)
+            return status, [call[:2] for call in calls if call[0] in ('lake', 'lake_output_check')], names
+
+        build, check = ['lake', 'build'], ['lake_output_check', 'discard']
+        self.assertEqual(run(), (0, [build, check], ['build', 'output-check']))
+        self.assertEqual(run('3'), (0, [build, check, build, check],
+                                    ['build', 'output-check', 'build', 'output-check']))
+        # A rebuild that reaches further damage repairs that too, at most twice.
+        self.assertEqual(run('3,3')[:2], (0, [build, check, build, check, build, check]))
+        self.assertEqual(run('3,3,3')[0], 1)
+        # A failed build is checked too (a damaged module can fail its dependents' compilation) and
+        # keeps its own status; a check that cannot run blocks only a passing build's publication.
+        self.assertEqual(run(BUILD_STATUS=5)[:2], (5, [build, check]))
+        self.assertEqual(run('2')[0], 1)
+        self.assertEqual(run('2', BUILD_STATUS=5)[0], 5)
+        # Ordinary PR builds publish nothing and skip the check.
+        _, calls, _ = self.run_sandbox([['build']], cache=True)
+        self.assertNotIn('lake_output_check', [call[0] for call in calls])
+
+    def test_only_the_build_caps_leantar_threads(self):
+        # Stock Lake runs one leantar per cached module, about one per CPU at once; each one's
+        # rayon pool is capped so a large guest does not start thousands of threads.
+        for scenario in ({}, {'cache': True}, {'staging': True, 'batch': True}):
+            with self.subTest(**scenario):
+                _, calls, _ = self.run_sandbox([[]], **scenario)
+                builds = [call for call in calls if call[:2] == ['lake', 'build']]
+                self.assertEqual([call[-1] for call in builds], ['rayon=4'])
+                others = [call for call in calls if call[0] in ('lake', 'audit-driver', 'local-axioms', 'lean')
+                          and call[:2] != ['lake', 'build']]
+                self.assertTrue(others)
+                self.assertTrue(all(call[-1] == 'rayon=' for call in others))
+
+    def test_every_build_saves_base_headers_before_lake_restores(self):
+        # declaration-names.sh decides whether to record; it reads the base headers from the
+        # cache before `lake build`, and stock Lake restores everything, with no bulk unpack.
+        for scenario in ({'cache': True}, {'cache': True, 'scoped': False}, {},
+                         {'cache': True, 'batch': True}, {'staging': True, 'batch': True}):
+            with self.subTest(**scenario):
+                _, calls, _ = self.run_sandbox([['build']], **scenario)
+                names = [call[0] for call in calls]
+                self.assertEqual(names[:2], ['declaration-names.sh', 'lake'])
+                self.assertEqual(calls[0][1], 'save')
+                self.assertEqual(calls[1][:2], ['lake', 'build'])
+
     def test_each_phase_runs_only_its_own_work(self):
         _, calls, names = self.run_sandbox([['lint-style']])
         self.assertEqual([call[0] for call in calls], ['lint-style.sh'])
         self.assertEqual(names, ['lint-style'])
+
+    def test_an_attested_build_restores_without_building_and_stages_the_outputs(self):
+        status, calls, names = self.run_sandbox([['build'], ['finish']], scoped=False, staging=True, cache=True,
+                                                batch=True, ATTESTED_BUILD='1')
+        self.assertEqual(status, 0)
+        [build] = [call for call in calls if call[:2] == ['lake', 'build']]
+        self.assertIn('--no-build', build)
+        self.assertEqual(build[build.index('-o') + 1], '.lake/outputs.jsonl')
+        self.assertIn(['lake', 'cache', 'stage', '.lake/outputs.jsonl', '.lake/publication-stage',
+                       'cache=true', 'rayon='], calls)
+
+    def test_an_attested_build_fails_when_anything_needs_building(self):
+        status, calls, _ = self.run_sandbox([['build']], scoped=False, staging=True, cache=True, batch=True,
+                                            ATTESTED_BUILD='1', BUILD_STATUS=3)
+        self.assertEqual(status, 3)
+
+    def test_an_attested_build_needs_the_staged_cache_and_runs_no_check(self):
+        status, calls, _ = self.run_sandbox([['build']], scoped=False, ATTESTED_BUILD='1')
+        self.assertEqual((status, calls), (1, []))
+        for phase in ('audits', 'module-system', 'lint-env', 'lint-style'):
+            with self.subTest(phase=phase):
+                status, calls, _ = self.run_sandbox([[phase]], scoped=False, staging=True, batch=True,
+                                                    ATTESTED_BUILD='1')
+                self.assertEqual((status, calls), (2, []))
 
     def test_unknown_phases_run_nothing(self):
         for arguments in (['lint'], ['build', 'audits'], ['']):
@@ -140,8 +249,10 @@ class WorkflowPhaseSteps(unittest.TestCase):
         for step in self.phase_steps:
             with self.subTest(step=step['name']):
                 self.assertEqual(step['run'], first['run'])
+                # An attested landing (ATTESTED) runs only the build and finish phases.
+                skipped = "env.ATTESTED != 'true' && " if step['env']['SANDBOX_PHASE'] not in ('build', 'finish') else ''
                 expected = ("${{ env.INFRA != '1' }}" if step is first else
-                            "${{ !cancelled() && env.INFRA != '1' && (success() || "
+                            f"${{{{ !cancelled() && env.INFRA != '1' && {skipped}(success() || "
                             "(env.IS_BATCH == 'true' && steps.sandbox_build.outcome == 'success')) }}")
                 self.assertEqual(step['if'], expected)
                 self.assertEqual({k: v for k, v in step['env'].items() if k != 'SANDBOX_PHASE'},
@@ -158,19 +269,21 @@ class WorkflowPhaseSteps(unittest.TestCase):
         self.assertTrue(condition.startswith('${{ always() && ') and condition.endswith('}}'))
         self.assertEqual(sorted(set(re.findall(r'steps\.(\w+)\.outcome', condition))), sorted(ids))
 
-        def runs(outcomes):
+        def runs(outcomes, attested=False):
             """Evaluate the step's `if` (GitHub's && || format contains) for the given outcomes."""
             expression = condition[3:-2].replace('&&', ' and ').replace('||', ' or ').replace('always()', 'True')
             expression = re.sub(r'steps\.(\w+)\.outcome', lambda m: repr(outcomes[m[1]]), expression)
+            expression = expression.replace('env.ATTESTED', repr('true' if attested else 'false'))
             return eval(expression, {'contains': lambda text, item: item in text,  # noqa: S307
                                      'format': lambda text, *values: text.format(*values)})
 
-        def combined(outcomes):
+        def combined(outcomes, attested=False):
             """The `build` step's outcome: skipped, or its script's result."""
-            if not runs(dict(zip(ids, outcomes, strict=True))):
+            if not runs(dict(zip(ids, outcomes, strict=True)), attested):
                 return 'skipped'
             result = subprocess.run(['bash', '-e', '-c', build['run']], capture_output=True, text=True,
-                                    env=dict(os.environ, OUTCOMES=' '.join(outcomes)))
+                                    env=dict(os.environ, OUTCOMES=' '.join(outcomes),
+                                             ATTESTED='true' if attested else 'false'))
             return 'success' if result.returncode == 0 else 'failure'
 
         for outcomes, expected in (
@@ -186,6 +299,17 @@ class WorkflowPhaseSteps(unittest.TestCase):
         ):
             with self.subTest(outcomes=outcomes):
                 self.assertEqual(combined(outcomes), expected)
+        # An attested landing: only the build and the finish run, and both must pass.
+        restore_only = ['success'] + ['skipped'] * 4 + ['success']
+        for outcomes, expected in (
+            (restore_only, 'success'),
+            (['failure'] + ['skipped'] * 5, 'failure'),
+            (['success'] + ['skipped'] * 4 + ['failure'], 'failure'),
+            (['success'] + ['skipped'] * 5, 'skipped'),
+        ):
+            with self.subTest(attested=outcomes):
+                self.assertEqual(combined(outcomes, attested=True), expected)
+        self.assertEqual(combined(restore_only), 'skipped', 'an ordinary run never passes on two phases')
 
     def test_reporting_attributes_each_phase_step(self):
         import importlib.util

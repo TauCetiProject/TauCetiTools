@@ -499,6 +499,7 @@ Store private source files under `~/.config/tauceti/projects/exampleorg__example
 | `LAKE_CACHE_KEY` | Cache provider's project-scoped write credential | Trusted cache publication workflow only |
 | `ZULIP_EMAIL`, `ZULIP_API_KEY` | Chosen bot's credentials | Notification workflow secrets |
 | `FLEET_READ_TOKEN` | Downstream fleet's read credential | Runner selection when enabled |
+| `FLEET_INVENTORY_APP_PRIVATE_KEY` | Read-only runner inventory App PEM; App ID in variable `FLEET_INVENTORY_APP_ID` | Runner selection when enabled, in place of `FLEET_READ_TOKEN` |
 | `DATABASE_URL` | Hosted grant or custom PostgreSQL | Bors runtime secret, never public configuration |
 | `GITHUB_INTEGRATION_ID`, `GITHUB_INTEGRATION_PEM` | Bors App ID, base64 PEM | Bors runtime |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | Bors App OAuth credentials | Bors runtime |
@@ -752,8 +753,11 @@ the appropriate `tauceti-fleet-pr` or `tauceti-fleet-staging` class. PR-only hos
 remain ineligible for staging. Staging retries exclude previously failed machine IDs.
 
 Enable fleet routing explicitly with the existing `FLEET_CI_ENABLED`,
-`FLEET_READ_TOKEN`, and `FLEET_RUNNER_GROUP_ID` settings. Inventory is read only
-from that group; labels on runners outside the group grant no eligibility.
+`FLEET_READ_TOKEN`, and `FLEET_RUNNER_GROUP_ID` settings. The shared
+`pr-build.yml` picker can instead read the inventory with a token minted from a
+read-only App (organization self-hosted runners: read): set the variable
+`FLEET_INVENTORY_APP_ID` and pass the secret `FLEET_INVENTORY_APP_PRIVATE_KEY`.
+Inventory is read only from that group; labels on runners outside the group grant no eligibility.
 Partial or ambiguous inventories retain the existing cloud fallback. The picker
 uses this inventory to choose a destination; it does not reserve a runner.
 
@@ -795,6 +799,27 @@ It can queue without a bound, including when `pr_queue_limit = 0`: that limit
 controls when later preference tiers are tried, rather than the overflow queue.
 Jobs already waiting on the fleet stay there when cloud capacity becomes free.
 Set `FLEET_CI_ENABLED=false` to stop routing new jobs to the fleet.
+
+Set the repository variable `FLEET_PRIORITY_LABEL` to a PR label (for a sprint, say `grh`) to
+start the PR builds of PRs carrying it on Fleet runners before every other PR build:
+
+```sh
+gh variable set FLEET_PRIORITY_LABEL --repo OWNER/REPO --body grh
+# Off: every PR build waits in queue order again.
+gh variable set FLEET_PRIORITY_LABEL --repo OWNER/REPO --body ''
+```
+
+The picker compares the label case-insensitively with the PR's labels: the
+`pull_request_target` event's own when they include it, otherwise one read of the PR's current
+labels, since an `opened` event usually predates labelling (a Forgejo PR's from its forge, for
+the queue's `pr`-priority main-integration builds). Such a build targets the
+`tauceti-fleet-pr-priority` class, regardless of `pr_queue_limit` and cloud capacity, while an
+online Fleet runner offers that class; otherwise, or if the labels cannot be read, it is routed
+like any other PR build. Every Fleet PR runner offers the class, and while priority builds wait,
+updated hosts register freed slots as runners that offer only it, so no ordinary build can take
+them (TauCetiFleet `services/ci-broker/README.md`, "Priority PR builds"). Waiting priority builds
+count toward `pr_queue_limit`, so ordinary builds spill to later tiers sooner. A label added
+after a build was queued takes effect at the PR's next build.
 
 ### Runtime Namespace controls
 
@@ -1447,9 +1472,8 @@ when the selected modules have no documented declarations. Findings use defining
 ownership, so imported declarations remain outside the preflight scope.
 
 Staging and merge-queue builds, `full-lint` PRs, dependency changes and uncertain module
-scope disable changed-only preflight. Environment lint retains its existing changed-module
-scope plus downstream `unusedArguments`; `full-lint`, repair PRs and unknown scope select every
-module. Global docstring and source-style checks retain coverage floors and sentinels,
+scope disable changed-only preflight. Every staging batch, `full-lint` and repair PRs, and
+unknown scope lint every module; other builds lint the changed modules. Global docstring and source-style checks retain coverage floors and sentinels,
 baseline visibility and complete suppression inventories. Nightly verification and the
 full-lint repair workflow remain in place.
 Ordinary PRs do not report out-of-scope baseline or suppression entries as fixed.

@@ -53,6 +53,8 @@ DESCRIPTORS = {"o": ("olean", "olean.server", "olean.private"), "i": ("ilean",),
                "rs": ("ir.sig",), "r": ("ir",), "c": ("c",), "b": ("bc",)}
 PREFERRED = "repair-revisions"
 UNRANKED = 1 << 30
+# The oldest ilean format whose "module" field this script relies on.
+ILEAN_VERSION = 5
 
 
 def preferred_inputs(project):
@@ -145,6 +147,16 @@ def source_present(project, module):
     return source.is_file() and not source.is_symlink()
 
 
+def raise_stack_limit():
+    """leantar 0.1.21 overflows the default 8 MiB stack on a large olean; lift it to the hard limit."""
+    try:
+        import resource
+        _, hard = resource.getrlimit(resource.RLIMIT_STACK)
+        resource.setrlimit(resource.RLIMIT_STACK, (hard, hard))
+    except (ImportError, OSError, ValueError):
+        pass
+
+
 def extract_records(records, staging):
     """One native extraction for all selected archives, never into a live build."""
     if not records:
@@ -159,8 +171,15 @@ def extract_records(records, staging):
     env = dict(os.environ)
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
     env.setdefault("RAYON_NUM_THREADS", str(min(16, cpus)))
+    # The rlimit raised below sizes only leantar's main thread. A `-j` batch unpacks on Rust worker
+    # threads, whose stacks default to 2 MiB whatever the rlimit: on Lean v4.37.0-rc1 (leantar
+    # 0.1.21) every staging run's batch aborted with "has overflowed its stack" (23 Nov 2026), and
+    # Lake then restored the 39,000 modules one process each. RUST_MIN_STACK sizes those threads;
+    # it reserves address space, and only touched pages use memory (TauCetiWorker does the same).
+    env.setdefault("RUST_MIN_STACK", str(256 * 1024 * 1024))
     print(f"bulk-unpack-cache: restoring {len(records)} archives in one invocation", flush=True)
-    subprocess.run([str(leantar), "-x", "-j", "-"], input=json.dumps(requests), text=True, check=True, env=env)
+    subprocess.run([str(leantar), "-x", "-j", "-"], input=json.dumps(requests), text=True, check=True, env=env,
+                   preexec_fn=raise_stack_limit)
     extracted = []
     for record in records:
         base = staging / record["hash"]
@@ -171,7 +190,13 @@ def extract_records(records, staging):
         info = json.loads(regular(ilean).read_text())
         module = info.get("module")
         allowed = module_paths(module)
-        if info.get("version") != 5 or ilean.name != module.split(".")[-1] + ".ilean":
+        # Only the ilean's "module" field is read. Lean bumps the ilean version when other
+        # fields change (5 through v4.36, 6 from v4.37.0-rc1) and keeps "module" the module
+        # name; an exact version check sent every rc1 build to stock Lake's per-module
+        # restore. module_paths and the file name below still validate the name itself.
+        version = info.get("version")
+        if (not isinstance(version, int) or isinstance(version, bool) or version < ILEAN_VERSION
+                or ilean.name != module.split(".")[-1] + ".ilean"):
             raise ValueError("unknown archive module layout")
         files = []
         for directory, destination, _ in OUTPUTS:

@@ -23,6 +23,11 @@
 # order in this one invocation, as before.
 set -euxo pipefail
 
+# leantar 0.1.21 (Lean v4.37.0-rc1) overflows the default 8 MiB stack packing a large olean
+# (TauCeti.Algebra.Lie.F4.ModularLattice: exit 139); every process this script starts, Lake's
+# `-o` packing and cache staging included, inherits the larger limit.
+ulimit -s unlimited 2>/dev/null || ulimit -s "$(ulimit -H -s)" 2>/dev/null || true
+
 PHASES=(build audits module-system lint-env lint-style finish)
 if [ "$#" -eq 0 ]; then
   selected=("${PHASES[@]}")
@@ -47,9 +52,22 @@ test -x "$WATCHDOG_TOOLCHAIN/bin/lean"
 export LAKE_OVERRIDE_LEAN=true
 export LEAN="$WATCHDOG_TOOLCHAIN/bin/lean"
 
+# An attested landing (ATTESTED_BUILD=1, pr-build.yml's `tauceti-bors-attested`, decision 200): a trusted
+# repair worker already built, audited and linted exactly this commit with main's tools and policy, and
+# the queue says so. This run then elaborates nothing: the build phase restores the outputs from the
+# artifact cache with `--no-build`, which fails if any module would need building, and the finish phase
+# stages them for the isolated publisher. No audit or lint phase runs, so no lint driver is needed.
+ATTESTED_BUILD="${ATTESTED_BUILD:-}"
+if [ "$ATTESTED_BUILD" = "1" ] && [ "${STAGE_LAKE_CACHE:-}" != "1" ]; then
+  echo "::error::an attested landing needs the staged artifact cache (STAGE_LAKE_CACHE=1)" >&2
+  exit 1
+fi
+
 # The environment lint's compiled driver was built by pr-build.yml on the host before any candidate
 # code ran, and is mounted read-only; lint-env.sh will not compile one inside the sandbox.
-test -x "${LINT_DRIVER_EXE:?the prebuilt environment-lint driver is required}"
+if [ "$ATTESTED_BUILD" != "1" ]; then
+  test -x "${LINT_DRIVER_EXE:?the prebuilt environment-lint driver is required}"
+fi
 
 # CI telemetry: when each phase below starts, and the build's own per-module log, for the host's
 # telemetry step to summarise (pr-build.yml, scripts/ci_telemetry.py). Written under .lake because
@@ -68,12 +86,17 @@ phase() { printf '%s\t%s\n' "$1" "$(date +%s.%N)" >> "$TELEMETRY/phases.tsv" 2>/
 # #check/#eval, a `simp?`/`ring_nf?`-style "Try this: …" suggestion, a linter note. A clean elaboration
 # logs nothing above trace, so this is exit-code enforcement, not output scraping.
 #
-# Every build, staging (IS_BATCH=true: merge-group or bors staging) and ordinary PR alike, runs to
-# completion after a failure, so the log reports every independently broken module. Staging used to
-# add --fail-fast so a doomed batch freed the runner sooner, but a batch failure costs a whole serial
-# staging round, and a round that exposes only the first broken module leaves the next culprit for
-# another round: measured on 2026-11-03, about 3.3 failed rounds per landed large batch. The extra
-# runner minutes of a complete build buy the controller every attributable culprit at once.
+# An ordinary PR build runs to completion after a failure, so its log reports every independently
+# broken module to the author. A queue staging build (IS_BATCH=true with STAGE_LAKE_CACHE=1: a
+# landing candidate) adds --fail-fast: Lake stops scheduling new jobs after the first failure, lets
+# the running ones finish, and the run ends with that failure. The staging verdict is only ever
+# pass or fail, and on a failure the queue's repair worker builds the whole library itself
+# (TauCetiWorker repair_stream) and then runs the audits and lints, so it finds every broken module
+# however few the staging log names. Staging once ran without --fail-fast because a round exposing
+# one culprit left the next for another round (about 3.3 failed rounds per large batch on
+# 2026-11-03), but that predates the repair worker's own build; since then the complete build only
+# delayed the repair. Measured on 23 Nov 2026, the first error came 0.1 to 25 minutes into builds
+# that ran 21 to 50 minutes (7.5 to 25 minutes after it).
 #
 # These exports also reach the later phases' `lake env` and `lake cache stage`, so every phase
 # sets them, whichever it runs.
@@ -82,31 +105,82 @@ if [ "${STAGE_LAKE_CACHE:-}" = "1" ]; then
   export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true
   # Generate the native map in the final build, rather than walking the graph again.
   LAKE_BUILD_FLAGS+=(--rehash -o .lake/outputs.jsonl)
+  if [ "${IS_BATCH:-}" = "true" ]; then
+    LAKE_BUILD_FLAGS+=(--fail-fast)
+  fi
+  if [ "$ATTESTED_BUILD" = "1" ]; then
+    # Restore and map every output, and fail (Lake exits 3) instead of elaborating anything.
+    LAKE_BUILD_FLAGS+=(--no-build)
+  fi
 fi
 
 build_phase() {
   # The build is the first phase, so it starts the phase record afresh.
   : > "$TELEMETRY/phases.tsv" 2>/dev/null || true
-  if [ "${LAKE_ARTIFACT_CACHE:-}" = "true" ] && [ "${LAKE_RESTORE_ARTIFACTS:-}" = "true" ]; then
-    # Stock Lake forks once per cached module. Prepare fresh private caches in one
-    # leantar call for ordinary PRs as well as staging. Retain archives for native
-    # publication; Lake still verifies inputs before using the restored outputs.
-    phase cache-unpack
-    python3 "$TRUSTED_SCRIPTS/bulk-unpack-cache.py" .
-  fi
-  # Keep each changed module's restored main header for the declaration-names record below.
-  # Advisory: a failure here only means no record.
-  bash "$TRUSTED_SCRIPTS/declaration-names.sh" save || true
+  # Keep each changed module's base main header for the declaration-names record below. Stock Lake
+  # restores only outputs whose inputs still match, never the base version of a changed module, so
+  # declaration-names.sh reads those from the restored cache (base-headers.py), extracting only the
+  # archives whose file names could hold one. For all of TauCeti that took 2 to 5s on 96 CPUs,
+  # where unpacking the whole cache for it (bulk-unpack-cache.py) took about 110s there and about
+  # 400s on a 96-CPU fleet guest, against about 30s for Lake's own restore. Advisory: a failure
+  # here only means no record.
   phase build
+  bash "$TRUSTED_SCRIPTS/declaration-names.sh" save || true
+  run_lake_build
+  # A staging build's outputs are published. Lake trusts any output whose trace matches its inputs
+  # without reading it, so an interrupted write or a corrupt cached archive (a truncated
+  # .olean.private, an empty .ir.sig) would otherwise crash the audits and reach the public cache.
+  # Check every output against the content hash its trace names; compile the damaged modules from
+  # source instead of trusting them. This also runs after a failed build, which such a module can
+  # cause.
+  if [ "${STAGE_LAKE_CACHE:-}" = "1" ]; then
+    # A failed build can hide further damaged modules it never reached, so recheck after each
+    # rebuild, up to two rebuilds.
+    for check_round in 1 2 3; do
+      phase output-check
+      check_status=0
+      python3 "$TRUSTED_SCRIPTS/lake_output_check.py" discard . || check_status=$?
+      case "$check_status" in
+        0) break ;;
+        3)
+          if [ "$check_round" = 3 ]; then
+            echo '::error::outputs still differ from their traces after rebuilding them twice'
+            exit 1
+          fi
+          echo '::warning::some outputs differed from their traces; rebuilding those modules from source'
+          phase build
+          run_lake_build
+          ;;
+        *)
+          if [ "$build_status" = 0 ]; then
+            echo '::error::the built outputs could not be checked against their traces, so they cannot be published'
+            exit 1
+          fi
+          break
+          ;;
+      esac
+    done
+  fi
+  if [ "$build_status" != 0 ]; then exit "$build_status"; fi
+}
+
+run_lake_build() {
   # `--output-error=warn` keeps tee passing the build's output through even if writing the copy fails,
-  # and `|| true` drops tee's own status, so `pipefail` reports exactly Lake's.
+  # and `|| true` drops tee's own status, so `pipefail` reports exactly Lake's. thread_exhaustion.py
+  # passes Lake's output and status through, except that a build failed only by the host running out
+  # of threads exits 75, which pr-build.yml reports as an infrastructure failure.
   set +e
-  lake build "${LAKE_BUILD_FLAGS[@]}" 2>&1 \
+  # Lake restores each cached module with its own leantar, about one per CPU at once, and each leantar's rayon pool
+  # defaults to one thread per CPU. On a 96-CPU native fleet guest that reached thousands of tasks per build and exhausted
+  # the host's CI task limit (24 Nov 2026). leantar parallelises across the archives it is given,
+  # and Lake gives it one, so the extra workers only sit idle: on a 96-CPU host a full stock
+  # restore of TauCeti (39,164 modules) peaked at 695 tasks in 37s with 4, against 5,248 tasks
+  # in 60s by default.
+  RAYON_NUM_THREADS=4 python3 "$TRUSTED_SCRIPTS/thread_exhaustion.py" lake build "${LAKE_BUILD_FLAGS[@]}" 2>&1 \
     | { tee --output-error=warn "$TELEMETRY/lake-build.log" 2>/dev/null || true; } \
     | { python3 "$TRUSTED_SCRIPTS/ci_log_filter.py" build || { echo '::warning::build log summary failed; showing remaining output'; cat; }; }
   build_status=${PIPESTATUS[0]}
   set -e
-  if [ "$build_status" != 0 ]; then exit "$build_status"; fi
 }
 
 audits_phase() {
@@ -198,6 +272,10 @@ finish_phase() {
 }
 
 for selected_phase in "${selected[@]}"; do
+  if [ "$ATTESTED_BUILD" = "1" ] && [[ " audits module-system lint-env lint-style " == *" $selected_phase "* ]]; then
+    echo "::error::an attested landing runs no $selected_phase phase" >&2
+    exit 2
+  fi
   case "$selected_phase" in
     build) build_phase ;;
     audits) audits_phase ;;

@@ -412,7 +412,7 @@ class Workflow(unittest.TestCase):
                     reader=self.publisher_reader(**changes),
                 )
                 self.assertEqual(result["verdicts"]["publication"], "infrastructure")
-                self.assertEqual(self.elapsed, 1200 if incomplete else 0)
+                self.assertEqual(self.elapsed, 2700 if incomplete else 0)
 
     def test_publication_accepts_all_bounded_fraction_lengths_on_supported_python_versions(self):
         for digits in ("1", "12", "123", "1234", "12345", "123456", "1234567", "12345678", "123456789"):
@@ -459,7 +459,7 @@ class Workflow(unittest.TestCase):
             reader=self.publisher_reader(publisher_changes={"steps": []}),
         )
         self.assertEqual(result["verdicts"]["publication"], "infrastructure")
-        self.assertEqual(self.elapsed, 1200)
+        self.assertEqual(self.elapsed, 2700)
 
     def test_publication_observation_retries_a_transient_api_failure_within_the_deadline(self):
         reader = self.publisher_reader()
@@ -577,11 +577,6 @@ class Workflow(unittest.TestCase):
         self.assertEqual(failed["verdicts"]["build"], "failure")
         self.assertEqual(failed["verdicts"]["publication"], "not_required")
 
-    def test_pr_lane_always_runs_full_lint_without_reading_pr_metadata(self):
-        client = unittest.mock.Mock()
-        req = replace(self.request, lane="pr")
-        self.assertFalse(cw.native_lint_policy(req, self.policy, context(req, self.policy), client=client))
-        client.request.assert_not_called()
 
 
 class Evidence(unittest.TestCase):
@@ -834,7 +829,13 @@ class PinGuard(unittest.TestCase):
         self.assertEqual(flags(added_lines=1251), {"SOURCE_SIZE_POLICY_COMPLETE": "1", "NEWFILE_TOO_LONG": "1"})
         self.assertEqual(flags(existing_lines=3001), {"SOURCE_SIZE_POLICY_COMPLETE": "1", "TOO_LARGE": "1"})
         self.assertEqual(self.member_policy(existing_lines=3001, pin_changed=True), {"SOURCE_SIZE_POLICY_COMPLETE": "1"})
-        self.assertEqual(self.member_policy(binary=True), {"SOURCE_SIZE_POLICY_COMPLETE": "1"})
+        # Binary content is measurable (zero lines), and the text-content guard rejects the member.
+        with contextlib.redirect_stdout(io.StringIO()):
+            binary = self.member_policy(binary=True)
+        self.assertEqual({key: value for key, value in binary.items() if key != "rejected_members"},
+                         {"SOURCE_SIZE_POLICY_COMPLETE": "1", "CONTENT_FORBIDDEN": "1"})
+        (record,) = binary["rejected_members"]
+        self.assertIn("Binary.lean contains a NUL byte", record["reasons"][0])
         # A moved file is neither new nor a full rewrite, matching the PR CI review-size guard.
         self.assertEqual(self.member_policy(moved_lines=2500), {"SOURCE_SIZE_POLICY_COMPLETE": "1"})
         self.assertEqual(
@@ -1082,34 +1083,21 @@ class ShippedWorkflow(unittest.TestCase):
         self.assertLess(steps.index(step), next(i for i,s in enumerate(steps) if s.get("id") == "build"))
         self.assertIn('repair-cache-get.sh pr "$REPAIR_HEAD" "$REPAIR_BASE"', step["run"])
 
-    def test_warm_staging_tree_is_hidden_from_trusted_setup_and_sealed_last(self):
-        steps = self.value["jobs"]["sandboxed-build"]["steps"]
-        names = [step.get("name") for step in steps]
-        prepare = self.step("Prepare this batch's staging tree from its previous attempt")
-        join = self.step("Join this batch's previous staging tree")
-        keep = self.step("Keep this batch's staging tree for its next attempt")
-        for step in (prepare, join, keep):
-            self.assertIs(step["continue-on-error"], True)  # optional: never fails or skips the build
-            self.assertNotIn("TOKEN", str(step))
-            self.assertNotIn("secrets.", str(step))
-        self.assertIn("env.SOURCE_CANDIDATE == 'true' && env.IS_BATCH == 'true'", prepare["if"])
-        # Prepare follows the last normalisation; trusted setup then runs before the kept tree joins.
-        self.assertEqual(names.index(prepare["name"]),
-                         names.index("Prepare and record the tested integration (frozen batches unchanged)") + 1)
-        for trusted in ("Fetch Mathlib with the (bump-validated) config (network, no token; no PR code)",
-                        "Restore source candidate repair outputs",
-                        "Build the trusted environment-lint driver (before any candidate code runs)"):
-            self.assertLess(names.index(trusted), names.index(join["name"]))
-        self.assertEqual(names.index(join["name"]) + 1, names.index("Build exact candidate under bwrap, offline"))
-        self.assertEqual(steps[-1], keep)
-        self.assertIn("!cancelled()", keep["if"])
-        self.assertIn("steps.sandbox_build.outcome", keep["if"])
+    def test_staging_never_reuses_a_previous_attempts_tree(self):
+        # The kept-tree steps (Tools #311, 20 Nov 2026) never activated: renaming the kept build out
+        # of the disk's mount into the bind-mounted pr/.lake fails with EXDEV, yet the base cache fetch
+        # was skipped. Every staging attempt now restores and builds in a fresh pr/.lake.
+        text = (self.root / ".github/workflows/pr-build.yml").read_text()
+        for marker in ("warm_tree.py", "WARM_TREE", "WARM_VOLUME", "WARM_ACTIVE"):
+            self.assertNotIn(marker, text)
         fetch = self.step("Fetch ${{ inputs.lean_root }}'s own oleans from the Lake cache (network, no token; no PR code)")
-        self.assertIn("env.WARM_TREE != '1'", fetch["if"])
-        self.assertNotIn("WARM", self.step("Restore source candidate repair outputs")["if"])
+        self.assertEqual(fetch["if"], "${{ env.INFRA != '1' && env.TAUCETI_CACHE_ENABLED == '1' }}")
 
     def test_source_publication_and_finalizer_use_separate_trusted_control_capacity(self):
-        control = "${{ fromJSON(inputs.source_candidate_enabled && inputs.source_candidate_control_runner || '\"ubuntu-24.04\"') }}"
+        control = ("${{ inputs.source_candidate_enabled && fromJSON(inputs.source_candidate_control_runner) || "
+                   "inputs.fleet_routing && (github.event_name == 'repository_dispatch' && "
+                   "(github.event.action == 'tauceti-bors-staging' || github.event.action == 'tauceti-bors-attested')) "
+                   "&& fromJSON(inputs.control_runner) || 'ubuntu-24.04' }}")
         jobs = self.value["jobs"]
         self.assertEqual(jobs["finalize-merge-group-build"]["runs-on"], control)
         publisher = jobs["publish-merge-group-cache"]
@@ -1134,8 +1122,8 @@ class ShippedWorkflow(unittest.TestCase):
 
     def test_cache_staging_is_skipped_only_for_per_pr_source_requests(self):
         step = self.step("Configure the Lake artifact cache (no-op unless the public endpoints are set)")
-        shell = step["run"].replace("${{ env.IS_BATCH }}", "true")
-        shell = re.sub(r"\$\{\{.*?\}\}", "Math", shell)
+        shell = step["run"]
+        self.assertNotIn("${{", shell)
         endpoints = {
             "PUBLIC_ARTIFACT_ENDPOINT": "https://cache.example/a",
             "PUBLIC_REVISION_ENDPOINT": "https://cache.example/r",
@@ -1163,7 +1151,7 @@ class ShippedWorkflow(unittest.TestCase):
                     for key, value in os.environ.items()
                     if not key.startswith(("CI_SOURCE_", "SOURCE_CANDIDATE", "TAUCETI_CACHE_"))
                 }
-                env.update(endpoints, **extra, GITHUB_ENV=str(github_env))
+                env.update(endpoints, **extra, GITHUB_ENV=str(github_env), IS_BATCH="true", LEAN_ROOT="Math")
                 child = subprocess.run(
                     ["bash", "-euo", "pipefail", "-c", shell], cwd=directory, env=env, capture_output=True, text=True
                 )
@@ -1174,7 +1162,7 @@ class ShippedWorkflow(unittest.TestCase):
         shell = self.step("Resolve PR head")["run"]
         # Non-source expressions are irrelevant in the selected branch. If the
         # source branch accidentally falls through, the failing stubs expose it.
-        shell = re.sub(r"\$\{\{.*?\}\}", "legacy-unreachable", shell)
+        self.assertNotIn("${{", shell)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             package = root / "tauceti_tools"
@@ -1190,6 +1178,8 @@ class ShippedWorkflow(unittest.TestCase):
             env = dict(
                 os.environ,
                 SOURCE_CANDIDATE="true",
+                LEAN_ROOT="Math",
+                ROADMAP_DIR="MathRoadmap",
                 RUNNER_TEMP=str(root),
                 GITHUB_OUTPUT=str(root / "out"),
                 GITHUB_ENV=str(root / "env"),
@@ -1204,9 +1194,7 @@ class ShippedWorkflow(unittest.TestCase):
     def test_source_executable_pin_mode_is_a_decided_rejection_even_with_unchanged_blob(self):
         shell = self.step("Scope guard — allow ${{ inputs.lean_root }} sources and validated pins")["run"]
         shell = shell[shell.index("pins_changed=0") : shell.index('if [ "$pins_changed" = "1" ]')]
-        shell = shell.replace("${{ steps.pr.outputs.mergebase }}", "base").replace(
-            "${{ steps.pr.outputs.sha }}", "head"
-        )
+        self.assertNotIn("${{", shell)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "gate/scripts").mkdir(parents=True)
@@ -1222,7 +1210,8 @@ class ShippedWorkflow(unittest.TestCase):
                     child = subprocess.run(
                         ["bash", "-euo", "pipefail", "-c", "pins_known=1\n" + shell],
                         cwd=root,
-                        env=dict(os.environ, SOURCE_CANDIDATE="true", PIN_MODE=mode, GITHUB_ENV=str(output)),
+                        env=dict(os.environ, SOURCE_CANDIDATE="true", PIN_MODE=mode, GITHUB_ENV=str(output),
+                                 SCOPE_MERGEBASE="base", SCOPE_HEAD="head"),
                         capture_output=True,
                         text=True,
                     )
@@ -1258,15 +1247,7 @@ class ShippedWorkflow(unittest.TestCase):
 
     def test_source_restricted_paths_cannot_inherit_a_legacy_bors_waiver(self):
         shell = self.step("Report build and bump-guard statuses to the PR head commit")["run"]
-        values = {
-            "env.SCOPE_OK": "1",
-            "env.PINS_KNOWN": "1",
-            "env.OUT_OF_SCOPE": "1",
-            "env.IS_BATCH": "true",
-            "steps.build.outcome": "success",
-            "inputs.lean_root": "Math",
-        }
-        shell = re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda match: values.get(match[1], ""), shell)
+        self.assertNotIn("${{", shell)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "gate/scripts").mkdir(parents=True)
@@ -1280,6 +1261,12 @@ class ShippedWorkflow(unittest.TestCase):
                 OUT_OF_SCOPE="1",
                 SCOPE_OK="1",
                 SOURCE_SIZE_POLICY_COMPLETE="1",
+                PINS_KNOWN="1",
+                LEAN_ROOT="Math",
+                STATUS_SHA="", STATUS_PR="", STATUS_BASE_REF="",
+                SOURCE_FETCH_OUTCOME="", IMPORT_HEADERS_OUTCOME="", DOT_NOTATION_OUTCOME="",
+                SANDBOX_BUILD_OUTCOME="success", BUILD_OUTCOME="success",
+                SHIM_COVERAGE_OUTCOME="", SHIM_EXPIRY_OUTCOME="",
                 RAW_HEAD="a" * 40,
                 CAPTURED_BASE="b" * 40,
                 CANDIDATE_MODE="frozen-candidate",

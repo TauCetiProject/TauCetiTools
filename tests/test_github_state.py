@@ -3,6 +3,7 @@
 import io
 import json
 import unittest
+import urllib.error
 from unittest.mock import patch
 
 from tauceti_tools.github_state import State, Unavailable
@@ -89,6 +90,55 @@ class SharedStateTests(unittest.TestCase):
                     state.query('pr', number=7)
                 self.assertNotIn('secret', str(caught.exception))
         request.assert_called_once()
+
+    def shed(self, code=503, retry_after=None):
+        headers = {} if retry_after is None else {'Retry-After': str(retry_after)}
+        return urllib.error.HTTPError('https://state.invalid/v1/query?secret', code, 'Service Unavailable',
+                                      headers, io.BytesIO(b'{"error":"storage_unavailable"}'))
+
+    @staticmethod
+    def raising(make):
+        def urlopen(*args, **kwargs):
+            raise make()
+        return urlopen
+
+    def test_shed_read_is_retried_without_holding_the_batch(self):
+        state = State('org/repo', token='secret')
+        replies = [self.shed(), self.shed(502), io.BytesIO(json.dumps(page([{'id': '1'}])).encode())]
+        with patch('urllib.request.urlopen', side_effect=replies) as request, \
+             patch('tauceti_tools.github_state.time.sleep') as sleep:
+            result = state.query('issue_comments', number=7)
+        self.assertEqual(result['data'], [{'id': '1'}])
+        self.assertEqual(request.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(state.stats['retries'], 2)
+        self.assertEqual(state.transport_hold, 0)
+
+    def test_persistent_shedding_sets_the_shared_hold_with_the_status(self):
+        state = State('org/repo', token='secret')
+        with patch('urllib.request.urlopen', side_effect=self.raising(self.shed)) as request, \
+             patch('tauceti_tools.github_state.time.sleep'):
+            with self.assertRaises(Unavailable) as caught:
+                state.query('pr', number=7)
+            self.assertEqual(caught.exception.reason, 'transport_HTTP503')
+            self.assertNotIn('secret', str(caught.exception))
+            with self.assertRaisesRegex(Unavailable, 'transport_hold'):
+                state.query('pr', number=8)
+        self.assertEqual(request.call_count, 4)
+
+    def test_long_retry_after_or_other_errors_hold_without_retrying(self):
+        for error, reason in [(lambda: self.shed(429, 60), 'transport_HTTP429'),
+                              (lambda: self.shed(401), 'transport_HTTP401')]:
+            state = State('org/repo', token='secret')
+            with self.subTest(reason=reason), \
+                 patch('urllib.request.urlopen', side_effect=self.raising(error)) as request, \
+                 patch('tauceti_tools.github_state.time.sleep') as sleep:
+                with self.assertRaises(Unavailable) as caught:
+                    state.query('pr', number=7)
+                self.assertEqual(caught.exception.reason, reason)
+                request.assert_called_once()
+                sleep.assert_not_called()
+                self.assertGreater(state.transport_hold, 0)
 
 
 if __name__ == '__main__':

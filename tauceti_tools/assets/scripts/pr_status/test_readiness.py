@@ -1,6 +1,7 @@
 """Contract tests using the actual pinned Auto-merge engine, without network calls."""
 
 import copy
+from contextlib import nullcontext
 import time
 import importlib
 import json
@@ -48,6 +49,21 @@ class GateContract(unittest.TestCase):
 
     def test_complete_current_review_and_all_guards_are_ready(self):
         self.check("ready-to-merge")
+
+    def test_queue_refusal_of_this_head_needs_the_author(self):
+        def request(head=HEAD, login="tauceti-queue[bot]"):
+            return {"user": {"login": login}, "body": f"Merge-queue recovery for head `{head[:7]}`: "
+                    f"this PR conflicts with `main`.\n\n<!--tauceti-rebase:v1 {head}-->\n"}
+        head = "a" * 40
+        pr = dict(PR, head={"sha": head})
+        current = board(head=head)
+        result = readiness.classify(pr, [current, request(head)], STATUSES, PATHS, MERGE_BASE, NOW)
+        self.assertEqual((result["category"], result["eligible"]), ("awaiting-author", False))
+        for others in ([request("b" * 40)], [request(head, login="someone")], [request(head, login="tauceti-queue")]):
+            result = readiness.classify(pr, [current, *others], STATUSES, PATHS, MERGE_BASE, NOW)
+            self.assertEqual(result["category"], "ready-to-merge", others)
+        self.assertEqual(readiness._rest_login({"login": "tauceti-queue", "__typename": "Bot"}), "tauceti-queue[bot]")
+        self.assertEqual(readiness._rest_login({"login": "kim", "__typename": "User"}), "kim")
 
     def test_scope_failure_for_human_files_is_not_ready(self):
         self.check("needs-human-review", statuses=dict(STATUSES, scope="failure"),
@@ -159,9 +175,8 @@ class GateContract(unittest.TestCase):
 
 
 class ReadEvidence(unittest.TestCase):
-    def test_shared_unchanged_decision_reuses_gate_without_extending_membership_expiry(self):
+    def test_shared_unchanged_decision_reuses_a_self_tested_gate(self):
         from transport import ReconciliationAPI
-        from tauceti_tools import self_tested as declarations
         import self_tested
         current = copy.deepcopy(PR)
         current.update(user={'login': 'peer'}, labels=[{'name': 'self-tested'}])
@@ -169,14 +184,9 @@ class ReadEvidence(unittest.TestCase):
         statuses = {k: v for k, v in STATUSES.items() if k != 'build'}
         api = ReconciliationAPI()
         api.shared_evidence, api.git_cache, api.policy = MagicMock(), 'verified-git-cache', 'policy-pin'
-        key = 'Org/team', 'peer'
-        previous = declarations._MEMBERS.get(key)
-        declarations._MEMBERS[key] = time.monotonic()-40, True
-        self.addCleanup(lambda: declarations._MEMBERS.pop(key, None) if previous is None
-                        else declarations._MEMBERS.__setitem__(key, previous))
         with patch.object(readiness.core, 'transport', api), \
              patch.object(readiness, 'evidence', side_effect=lambda *a, **kw: (copy.deepcopy(current), [board()], statuses)), \
-             patch.dict('os.environ', TAUCETI_SELF_TESTED_TEAM='Org/team'), \
+             patch.dict('os.environ', TAUCETI_SELF_TESTED_REPO='owner/repo'), \
              patch.object(readiness.core, 'gh_api', side_effect=AssertionError('no direct API reads')), \
              patch('tauceti_tools.git_inputs.merge_base', return_value=MERGE_BASE), \
              patch.object(readiness, 'diff_engine', return_value=SimpleNamespace(git_diff=Mock(return_value=PATHS))) as diff, \
@@ -184,13 +194,12 @@ class ReadEvidence(unittest.TestCase):
              patch.object(self_tested, 'decide', return_value=True) as eligibility:
             first = readiness.assess(1, repo='owner/repo')
             saved_until = api.decisions['1']['valid_until']
-            self.assertLessEqual(saved_until, time.time()+20)
+            self.assertGreater(saved_until, time.time()+60)
             current['labels'].append({'name': 'ready-to-merge'})
             current['base']['sha'] = 'new-main-same-merge-base'
             second = readiness.assess(1, repo='owner/repo')
             self.assertEqual(api.decisions['1']['valid_until'], saved_until)
             api.decisions['1']['valid_until'] = 0
-            declarations._MEMBERS[key] = time.monotonic()-61, False
             eligibility.return_value = False
             expired = readiness.assess(1, repo='owner/repo')
         self.assertTrue(first['eligible'])
@@ -201,6 +210,37 @@ class ReadEvidence(unittest.TestCase):
         self.assertEqual(expired['category'], 'awaiting-CI')
         self.assertEqual(eligibility.call_count, 2)
         self.assertEqual(diff.return_value.git_diff.call_count, 1)
+
+    def test_a_labelled_failing_head_is_never_answered_from_the_cache(self):
+        from transport import ReconciliationAPI
+        from tauceti_tools.self_tested import CUT_OFF_DESCRIPTION
+        current = copy.deepcopy(PR)
+        current.update(labels=[{'name': 'self-tested'}])
+        current['head']['ref'] = 'math'
+        statuses = dict(STATUSES, build='failure')
+        api = ReconciliationAPI()
+        api.shared_evidence, api.git_cache, api.policy = MagicMock(), 'verified-git-cache', 'policy-pin'
+        descriptions = [CUT_OFF_DESCRIPTION, 'sandboxed build, audit, or simp-NF lint failed']
+        replies = [{'repository': {'object': {'status': {'context': {
+            'state': 'FAILURE', 'description': d, 'targetUrl': 'https://github.com/owner/repo/actions/runs/7',
+            'createdAt': '2026-11-24T01:00:00Z'}}}}}
+            for d in descriptions]
+        import self_tested
+        with patch.object(readiness.core, 'transport', api), \
+             patch.object(readiness, 'evidence', side_effect=lambda *a, **kw: (copy.deepcopy(current), [board()], dict(statuses))), \
+             patch('tauceti_tools.git_inputs.merge_base', return_value=MERGE_BASE), \
+             patch.object(readiness, 'diff_engine', return_value=SimpleNamespace(git_diff=Mock(return_value=PATHS))), \
+             patch.object(readiness, 'diff_guards', return_value=([], '')), \
+             patch.object(readiness, 'graphql_data', side_effect=replies), \
+             patch.object(readiness.core, 'gh_api', side_effect=lambda path, **kw:
+                          '[]' if 'pr-build.yml/runs?' in path else '{"status":"completed","conclusion":"failure"}'), \
+             patch.object(self_tested, 'decide', return_value=True):
+            first = readiness.assess(1, repo='owner/repo')
+            second = readiness.assess(1, repo='owner/repo')
+        self.assertNotIn('drop_self_tested', first)
+        self.assertTrue(second['drop_self_tested'])
+        self.assertEqual(second['category'], 'ci-failed')
+        self.assertEqual((api.cache_hits, api.decisions), (0, {}))
 
     def node(self):
         return {"number": 1, "state": "OPEN", "isDraft": False, "baseRefName": "main",
@@ -334,16 +374,14 @@ class ReadEvidence(unittest.TestCase):
 
     def test_audit_assesses_open_prs_concurrently_and_keeps_each_result_with_its_pr(self):
         import threading
-        import tauceti_tools.self_tested as policy
         snapshot = {"repo": "owner/repo", "prs": [
             {"number": n, "state": "OPEN" if n != 3 else "CLOSED", "is_draft": n == 4} for n in range(1, 9)]}
-        seen_runs, lock, active, peak = [], threading.Lock(), [0], [0]
+        lock, active, peak = threading.Lock(), [0], [0]
 
         def assess(number, repo=None):
             with lock:
                 active[0] += 1
                 peak[0] = max(peak[0], active[0])
-                seen_runs.append(policy._RUN.get())
             time.sleep(0.05)
             with lock:
                 active[0] -= 1
@@ -361,10 +399,6 @@ class ReadEvidence(unittest.TestCase):
         self.assertEqual(result["prs"]["5"]["reason"], "evidence unavailable")
         self.assertGreater(peak[0], 1)
         self.assertLessEqual(peak[0], 3)
-        # Every worker sees the same audit-scoped membership answers, and they end with the audit.
-        self.assertEqual(len({id(run) for run in seen_runs}), 1)
-        self.assertIsInstance(seen_runs[0], policy.RunMembership)
-        self.assertIsNone(policy._RUN.get())
 
     def test_missing_policy_publishes_unverified_audit(self):
         with patch.object(readiness, "engine", side_effect=RuntimeError("missing policy")):
@@ -375,7 +409,7 @@ class ReadEvidence(unittest.TestCase):
 
 
 def guard_repository(tmp, files):
-    """A served repository with a base commit and a head adding `files` ({path: line count})."""
+    """A served repository with a base commit and a head adding `files` ({path: line count or bytes})."""
     import os
     import subprocess
     from pathlib import Path
@@ -396,6 +430,9 @@ def guard_repository(tmp, files):
     git("commit", "-qm", "base")
     base = git("rev-parse", "HEAD")
     for path, lines in files.items():
+        if isinstance(lines, bytes):  # raw content rather than a line count
+            (directory / path).write_bytes(lines)
+            continue
         (directory / path).write_text("".join(f"-- line {i}\n" for i in range(lines)))
     git("add", "-A")
     git("commit", "-qm", "head")
@@ -411,6 +448,8 @@ class SelfTestedDiffGuards(unittest.TestCase):
                   "too large to review: +3500 / -0 lines across 5 files"),
                  ({"TauCeti/Long.lean": 1251}, readiness.SCOPE_NEW_FILE,
                   "TauCeti/Long.lean: new Lean files must be at most 1250 lines (found 1251)"),
+                 ({"TauCeti/Blob.lean": b"\0\xff"}, readiness.SCOPE_CONTENT,
+                  "adds content a plain text diff cannot review: TauCeti/Blob.lean contains a NUL byte"),
                  ({"TauCeti/Short.lean": 1250}, "", None))
         for files, scope, sentence in cases:
             with tempfile.TemporaryDirectory() as tmp:
@@ -441,11 +480,12 @@ class SelfTestedDiffGuards(unittest.TestCase):
         text = workflow.read_text()
         for description, variable in ((readiness.SCOPE_TOO_LARGE, "TOO_LARGE"),
                                       (readiness.SCOPE_UNMEASURED, "DIFF_UNKNOWN"),
-                                      (readiness.SCOPE_NEW_FILE, "NEWFILE_TOO_LONG")):
-            self.assertIn(f'"${{{{ env.{variable} }}}}" = "1" ]; then\n'
+                                      (readiness.SCOPE_NEW_FILE, "NEWFILE_TOO_LONG"),
+                                      (readiness.SCOPE_CONTENT, "CONTENT_FORBIDDEN")):
+            self.assertIn(f'"${{{variable}:-}}" = "1" ]; then\n'
                           f'            sc_state=failure; sc_desc="{description}"', text)
 
-    def assess(self, guards, statuses=None, labels=("self-tested",), comments=None):
+    def assess(self, guards, statuses=None, labels=("self-tested",), comments=None, patch_api=True):
         current = copy.deepcopy(PR)
         current["labels"] = [{"name": name} for name in labels]
         current["head"]["ref"] = "math"
@@ -455,7 +495,7 @@ class SelfTestedDiffGuards(unittest.TestCase):
         with patch.object(readiness, "evidence", return_value=(
                     current, [board()] if comments is None else comments,
                     {"scope": "success"} if statuses is None else statuses)), \
-             patch.object(readiness.core, "gh_api", return_value=MERGE_BASE), \
+             patch.object(readiness.core, "gh_api", return_value=MERGE_BASE) if patch_api else nullcontext(), \
              patch.object(readiness, "diff_engine", return_value=fake), \
              patch.object(readiness, "diff_guards", return_value=guards) as measure, \
              patch.object(self_tested, "reconcile", return_value=True):
@@ -502,12 +542,270 @@ class SelfTestedDiffGuards(unittest.TestCase):
         self.assertTrue(result["eligible"], result)
         self.assertNotIn("scope_failure", result)
 
+    def red(self, description, state="FAILURE", labels=("self-tested",), run=None,
+            url="https://github.com/owner/repo/actions/runs/7", rebuilds=(), jobs=None):
+        """Assess a labelled head whose `build` status failed, with `description` on GitHub.
+
+        `rebuilds` are the successful pr-build runs a listing returns; `jobs` their jobs."""
+        statuses = dict(STATUSES, build="failure")
+        reply = {"repository": {"object": {"status": {"context": {
+            "state": state, "description": description, "targetUrl": url,
+            "createdAt": "2026-11-24T01:00:00Z"}}}}}
+        run = json.dumps(dict(dict(id=7, created_at="2026-11-24T00:50:00Z", run_attempt=1),
+                              **(run or {"status": "completed", "conclusion": "failure"})))
+        jobs = json.dumps(jobs if jobs is not None else [{"name": "pr-build / sandboxed-build", "conclusion": "success"}])
+        self.listings = []
+
+        def api(path, **kw):
+            if "/workflows/pr-build.yml/runs?" in path:
+                self.listings.append(path)
+                return json.dumps([r for r in rebuilds if f"event={r['event']}&" in path
+                                   or ("head_sha=" in path and r["event"] == "pull_request_target")])
+            if "/jobs?" in path:
+                return jobs
+            if "/actions/runs/" in path:
+                return run
+            return MERGE_BASE
+        with patch.object(readiness, "graphql_data", return_value=reply) as read, \
+             patch.object(readiness.core, "gh_api", side_effect=api):
+            result, measure = self.assess((["too large"], readiness.SCOPE_TOO_LARGE),
+                                          statuses=statuses, labels=labels, patch_api=False)
+        return result, measure, read
+
+    def test_a_later_green_rebuild_of_the_head_keeps_the_label(self):
+        failed = "sandboxed build, audit, or simp-NF lint failed"
+        later, earlier = "2026-11-24T02:00:00Z", "2026-11-24T00:30:00Z"
+        green = [
+            dict(id=9, event="workflow_dispatch", head_sha="main", display_title="pr-build 1", created_at=later, run_attempt=1),
+            dict(id=8, event="pull_request_target", head_sha=HEAD, display_title="pr-build 1", created_at=later, run_attempt=2),
+            dict(id=10, event="workflow_dispatch", head_sha="main", display_title=f"pr-build pr=1 head={HEAD}",
+                 created_at=later, run_attempt=1),
+            dict(id=11, event="repository_dispatch", head_sha="main", display_title="pr-build 1", created_at=later, run_attempt=1)]
+        for run in green:
+            result, _, _ = self.red(failed, rebuilds=[run])
+            self.assertNotIn("drop_self_tested", result, run)
+        unrelated = [
+            dict(id=9, event="workflow_dispatch", head_sha="main", display_title="pr-build 2", created_at=later, run_attempt=1),
+            dict(id=9, event="workflow_dispatch", head_sha="main", display_title="pr-build 1", created_at=earlier, run_attempt=1),
+            dict(id=8, event="pull_request_target", head_sha="other", display_title="pr-build 1", created_at=later, run_attempt=1),
+            dict(id=6, event="pull_request_target", head_sha=HEAD, display_title="pr-build 1", created_at=earlier,
+                 run_started_at=earlier, run_attempt=1)]
+        for run in unrelated:
+            result, _, _ = self.red(failed, rebuilds=[run])
+            self.assertTrue(result["drop_self_tested"], run)
+        skipped = [{"name": "pr-build / sandboxed-build", "conclusion": "skipped"}]
+        result, _, _ = self.red(failed, rebuilds=green[:1], jobs=skipped)
+        self.assertTrue(result["drop_self_tested"])
+        self.assertTrue(all("status=success" in path for path in self.listings), self.listings)
+
+    def test_a_green_rerun_of_the_reporting_run_keeps_the_label(self):
+        failed = "sandboxed build, audit, or simp-NF lint failed"
+        rerun = dict(status="completed", conclusion="success", run_attempt=2, run_started_at="2026-11-24T02:00:00Z")
+        result, _, _ = self.red(failed, run=rerun)
+        self.assertNotIn("drop_self_tested", result)
+        stale = dict(rerun, run_started_at="2026-11-24T00:50:00Z")
+        result, _, _ = self.red(failed, run=stale)
+        self.assertTrue(result["drop_self_tested"])
+
+    def test_a_cancelled_or_unfinished_run_keeps_the_label(self):
+        for run in ({"status": "completed", "conclusion": "cancelled"}, {"status": "in_progress", "conclusion": None}):
+            result, _, _ = self.red("sandboxed build, audit, or simp-NF lint failed", run=run)
+            self.assertNotIn("drop_self_tested", result, run)
+        result, _, _ = self.red("sandboxed build, audit, or simp-NF lint failed", url="https://example.org/x")
+        self.assertNotIn("drop_self_tested", result)
+
+    def test_a_failed_pr_build_on_the_head_removes_the_label(self):
+        result, measure, read = self.red("sandboxed build, audit, or simp-NF lint failed")
+        read.assert_called_once_with(readiness.BUILD_STATUS, owner="owner", name="repo", head=HEAD)
+        measure.assert_not_called()
+        self.assertTrue(result["drop_self_tested"])
+        self.assertEqual(result["category"], "ci-failed")
+        self.assertFalse(result["eligible"])
+        self.assertNotIn("scope_failure", result)
+
+    def test_an_inert_label_is_removed_too(self):
+        for labels in (("self-tested", "full-lint"), ("self-tested", "lint-repair")):
+            result, _, read = self.red("sandboxed build, audit, or simp-NF lint failed", labels=labels)
+            read.assert_called_once()
+            self.assertTrue(result["drop_self_tested"], labels)
+            self.assertEqual(result["category"], "ci-failed")
+
+    def test_a_cut_off_build_keeps_the_label(self):
+        from tauceti_tools.self_tested import CUT_OFF_DESCRIPTION
+        result, measure, _ = self.red(CUT_OFF_DESCRIPTION)
+        self.assertNotIn("drop_self_tested", result)
+        measure.assert_called_once()
+
+    def test_a_thread_exhaustion_failure_keeps_the_label(self):
+        from tauceti_tools.self_tested import THREADS_DESCRIPTION
+        result, measure, _ = self.red(THREADS_DESCRIPTION)
+        self.assertNotIn("drop_self_tested", result)
+        measure.assert_called_once()
+
+    def test_a_hosted_timeout_keeps_the_label(self):
+        from tauceti_tools.self_tested import HOSTED_TIMEOUT_DESCRIPTION
+        result, measure, _ = self.red(HOSTED_TIMEOUT_DESCRIPTION)
+        self.assertNotIn("drop_self_tested", result)
+        measure.assert_called_once()
+
+    def test_a_status_that_is_no_longer_failed_keeps_the_label(self):
+        for state in ("PENDING", "SUCCESS"):
+            result, _, _ = self.red("sandboxed build, audit, or simp-NF lint failed", state=state)
+            self.assertNotIn("drop_self_tested", result)
+
+    def test_unlabelled_and_green_heads_read_nothing_more(self):
+        for labels, statuses in (((), dict(STATUSES, build="failure")), (("self-tested",), STATUSES)):
+            with patch.object(readiness, "graphql_data") as read:
+                result, _ = self.assess(([], ""), statuses=statuses, labels=labels)
+            read.assert_not_called()
+            self.assertNotIn("drop_self_tested", result)
+
+    def test_cut_off_description_is_pr_ci_word_for_word(self):
+        from pathlib import Path
+        from tauceti_tools.self_tested import CUT_OFF_DESCRIPTION
+        workflow = next(directory / ".github/workflows/pr-build.yml"
+                        for directory in Path(readiness.__file__).resolve().parents
+                        if (directory / ".github/workflows/pr-build.yml").is_file())
+        self.assertIn(f'state=failure; desc="{CUT_OFF_DESCRIPTION}"', workflow.read_text())
+
     def test_prs_that_ran_pr_ci_are_not_measured(self):
         for labels in ((), ("self-tested", "full-lint")):
             result, measure = self.assess((["too large"], readiness.SCOPE_TOO_LARGE),
                                           statuses=STATUSES, labels=labels)
             measure.assert_not_called()
             self.assertTrue(result["eligible"], (labels, result))
+
+
+class TauCetiQueueMembership(unittest.TestCase):
+    """The queue that lands PRs is TauCeti's own; GitHub's native merge queue stays empty."""
+
+    OBSERVATION = {"batches": [{"members": [{"pr": 11, "head_sha": "a"}, {"pr": 12, "head_sha": "b"}]},
+                               {"members": [{"pr": 13, "head_sha": "c"}]}]}
+    STATUS = {"waiting": {"inputs": [
+        {"number": 21, "source_identity": {"forge": {"kind": "github"}}},
+        {"number": 22, "source_identity": None},
+        {"number": 6342, "source_identity": {"forge": {"kind": "forgejo"}}},
+    ]}}
+
+    def response(self, body):
+        raw = json.dumps(body).encode()
+        resp = MagicMock()
+        resp.__enter__.return_value.read.side_effect = lambda n=-1: raw
+        return resp
+
+    def numbers(self, status=None):
+        import bors_observation
+        with patch.object(bors_observation, "observation", return_value=self.OBSERVATION), \
+             patch.object(readiness.urllib.request, "urlopen",
+                          return_value=self.response(self.STATUS if status is None else status)):
+            return readiness.tauceti_queue_numbers()
+
+    def test_batch_members_and_github_waiting_inputs_are_queued(self):
+        self.assertEqual(self.numbers(), {11, 12, 13, 21, 22})
+
+    def test_a_malformed_status_is_an_error_not_an_empty_queue(self):
+        for status in ({"waiting": {"inputs": [{"number": "21"}]}}, [], {"waiting": []},
+                       {"waiting": {"inputs": [{"number": 21, "source_identity": "github"}]}},
+                       {"waiting": {"inputs": [{"number": 21, "source_identity": {"forge": "github"}}]}}):
+            with self.subTest(status=status), self.assertRaises(ValueError):
+                self.numbers(status)
+
+    def test_a_malformed_observation_is_an_error_not_an_empty_queue(self):
+        import bors_observation
+        for observed in ({}, {"batches": [{}]}, {"batches": [{"members": [{"pr": "11"}]}]}):
+            with self.subTest(observed=observed), \
+                 patch.object(bors_observation, "observation", return_value=observed), \
+                 patch.object(readiness.urllib.request, "urlopen", return_value=self.response(self.STATUS)):
+                with self.assertRaises(ValueError):
+                    readiness.tauceti_queue_numbers()
+
+    def audit_with(self, reads, landed=None, repo="TauCetiProject/TauCeti"):
+        """Run the audit over PRs 1-3 with these queue reads; record the order of calls."""
+        snapshot = {"repo": repo, "prs": [
+            {"number": n, "state": "OPEN", "is_draft": False} for n in (1, 2, 3)]}
+        order, reads = [], iter(reads)
+
+        def read(repo):
+            order.append("queue")
+            value = next(reads)
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        def assess(n, repo):
+            order.append("assess")
+            return {"number": n, "eligible": True, "category": None}
+
+        def landings(moment):
+            order.append("landings")
+            if isinstance(landed, Exception):
+                raise landed
+            return set(landed or ())
+        with patch.object(readiness, "engine"), patch.object(readiness, "assess", side_effect=assess), \
+             patch.object(readiness, "queue_snapshot", side_effect=read), \
+             patch.object(readiness, "landed_github_numbers_since", side_effect=landings):
+            return readiness.audit(snapshot), order
+
+    @staticmethod
+    def known(numbers, holder=None):
+        return {"known": True, "numbers": list(numbers), "reservation_holder": holder}
+
+    def test_a_pr_landed_during_the_audit_counts_as_queued(self):
+        result, order = self.audit_with([self.known([1, 2], holder=9), self.known([2, 3], holder=8)], landed={1})
+        self.assertEqual(order, ["queue", "assess", "assess", "assess", "queue", "landings"])
+        self.assertEqual(result["queue"]["numbers"], [1, 2, 3])
+        self.assertEqual(result["queue"]["landed_during_audit"], [1])
+        self.assertEqual(result["queue"]["reservation_holder"], 8)
+
+    def test_a_pr_withdrawn_during_the_audit_is_not_queued(self):
+        result, _ = self.audit_with([self.known([1, 2]), self.known([2])], landed=set())
+        self.assertEqual(result["queue"]["numbers"], [2])
+
+    def test_an_unreadable_landings_feed_keeps_the_later_read_alone(self):
+        result, _ = self.audit_with([self.known([1, 2]), self.known([2])], landed=OSError("down"))
+        self.assertEqual(result["queue"]["numbers"], [2])
+        self.assertIn("unavailable", result["queue"]["landed_check"])
+
+    def test_an_unknown_first_read_leaves_the_later_one(self):
+        result, order = self.audit_with([RuntimeError("down"), self.known([2])])
+        self.assertEqual((result["queue"]["numbers"], "landings" in order), ([2], False))
+
+    def test_an_unknown_queue_after_the_audit_stays_unknown(self):
+        result, _ = self.audit_with([self.known([1]), RuntimeError("down")])
+        self.assertFalse(result["queue"]["known"])
+
+    def test_landings_feed_lists_github_landings_since_the_moment(self):
+        body = {"fields": ["forge", "number", "first_approved_at", "landed_at"], "landings": [
+            ["github", 11, 1.0, 100.0], ["github", 12, 1.0, 200.0], ["forgejo", 13, 1.0, 300.0]]}
+        with patch.object(readiness.urllib.request, "urlopen", return_value=TauCetiQueueMembership.response(None, body)):
+            self.assertEqual(readiness.landed_github_numbers_since(150.0), {12})
+
+    def test_another_repository_does_not_read_the_tauceti_queue(self):
+        sweep = SimpleNamespace(REPO=None, queue_entries=lambda: [{"number": 5}],
+                                reservation_holder=lambda entries, now: None)
+        with patch.object(readiness, "sweep_engine", return_value=sweep), \
+             patch.object(readiness, "tauceti_queue_numbers", side_effect=AssertionError("read")), \
+             patch.object(readiness.core, "_BLOCKED_UNTIL", 0):
+            snap = readiness.queue_snapshot("someone/else")
+        self.assertEqual(snap["numbers"], [5])
+
+    def test_snapshot_unions_both_queues_and_keeps_github_reservation_policy(self):
+        sweep = SimpleNamespace(REPO=None, queue_entries=lambda: [{"number": 5}],
+                                reservation_holder=lambda entries, now: None)
+        with patch.object(readiness, "sweep_engine", return_value=sweep), \
+             patch.object(readiness, "tauceti_queue_numbers", return_value={11, 21}), \
+             patch.object(readiness.core, "_BLOCKED_UNTIL", 0):
+            snap = readiness.queue_snapshot("TauCetiProject/TauCeti")
+        self.assertEqual(snap, {"known": True, "numbers": [5, 11, 21], "reservation_holder": None})
+
+    def test_an_unreadable_tauceti_queue_makes_the_queue_unknown(self):
+        sweep = SimpleNamespace(REPO=None, queue_entries=lambda: [],
+                                reservation_holder=lambda entries, now: None)
+        with patch.object(readiness, "sweep_engine", return_value=sweep), \
+             patch.object(readiness, "tauceti_queue_numbers", side_effect=OSError("down")), \
+             patch.object(readiness.core, "_BLOCKED_UNTIL", 0):
+            with self.assertRaises(RuntimeError):
+                readiness.queue_snapshot("TauCetiProject/TauCeti")
 
 
 if __name__ == "__main__":

@@ -20,6 +20,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = yaml.safe_load((ROOT / '.github/workflows/nightly-verify.yml').read_text())
 JOBS = WORKFLOW['jobs']
+# The triggers, the main-only admission and the concurrency group live in the caller.
+SCHEDULE = yaml.safe_load((ROOT / '.github/workflows/nightly-verify-schedule.yml').read_text())
 
 
 def step(job, name):
@@ -50,30 +52,119 @@ class NightlyVerification(unittest.TestCase):
                     'LAKE_ARTIFACT_CACHE': 'true', 'LAKE_RESTORE_ARTIFACTS': 'true'}
 
     def shell(self, body, substitutions=None):
-        for key, value in (substitutions or {}).items():
-            body = body.replace('${{ ' + key + ' }}', value)
+        # Scripts read expressions from their step's environment; supply each substituted value
+        # under every variable name a step binds that expression to.
         self.assertNotIn('${{', body)
+        env = dict(self.env)
+        for key, value in (substitutions or {}).items():
+            for job in WORKFLOW['jobs'].values():
+                for step in job.get('steps', []):
+                    for name, expression in (step.get('env') or {}).items():
+                        if str(expression) == '${{ ' + key + ' }}':
+                            env[name] = value
         return subprocess.run(['bash', '-euo', 'pipefail', '-c', body], cwd=self.root,
-                              env=self.env, text=True, capture_output=True)
+                              env=env, text=True, capture_output=True)
 
     def outputs(self):
         output = Path(self.env['GITHUB_OUTPUT'])
         return dict(line.split('=', 1) for line in output.read_text().splitlines())
 
+    def assertNightlyRunsOneAtATimeOnlyOnMain(self):
+        # The callee has no trigger of its own, so every run goes through the caller's admission.
+        self.assertEqual(list(WORKFLOW[True]), ['workflow_call'])
+        self.assertNotIn('concurrency', WORKFLOW)
+        # No workflow-level group in the caller, which could cancel or displace a running check.
+        self.assertNotIn('concurrency', SCHEDULE)
+        caller = SCHEDULE['jobs']['run']
+        # TauCeti's own copy, or TauCetiTools' at main once TauCeti's caller is a stub.
+        self.assertIn(caller['uses'], ('./.github/workflows/nightly-verify.yml',
+                                       'TauCetiProject/TauCetiTools/.github/workflows/nightly-verify.yml@main'))
+        self.assertEqual(caller['needs'], 'admit')
+        self.assertEqual(caller['if'], "needs.admit.outputs.main == 'true'")
+        self.assertFalse(caller['concurrency']['cancel-in-progress'])
+        # Admitted runs of main share one group, and each toolchain tag has its own, so a tag run
+        # never displaces a queued nightly or another tag; any other run gets a group of its own.
+        # The caller without toolchain-tag runs predates the `tag` input.
+        group = caller['concurrency']['group']
+        dispatch = SCHEDULE[True].get('workflow_dispatch') or {}
+        tagged = 'tag' in (dispatch.get('inputs') or {})
+        if tagged:
+            self.assertEqual(group, "${{ needs.admit.outputs.main == 'true' && (needs.admit.outputs.tag "
+                                    "&& format('nightly-verify-{0}', needs.admit.outputs.tag) || "
+                                    "'nightly-verify') || format('nightly-verify-not-admitted-{0}', "
+                                    "github.run_id) }}")
+            self.assertEqual(caller['with']['tag'], '${{ needs.admit.outputs.tag }}')
+            self.assertTagRunsAreAdmittedAndMainBecomesASnapshotCandidate()
+        else:
+            self.assertEqual(group, "${{ needs.admit.outputs.main == 'true' && 'nightly-verify' || "
+                                    "format('nightly-verify-not-admitted-{0}', github.run_id) }}")
+        admit = SCHEDULE['jobs']['admit']
+        self.assertEqual(admit['outputs']['main'], '${{ steps.ref.outputs.main }}')
+        script = next(s for s in admit['steps'] if s.get('id') == 'ref')['run']
+        for ref, admitted in (('refs/heads/main', 'true'), ('refs/heads/Main', 'false'),
+                              ('refs/heads/feature', 'false'), ('refs/tags/main', 'false')):
+            with tempfile.TemporaryDirectory() as folder:
+                output = Path(folder) / 'output'
+                subprocess.run(['bash', '-euo', 'pipefail', '-c', script], check=True,
+                               capture_output=True, text=True,
+                               env={**os.environ, 'GITHUB_REF': ref, 'GITHUB_OUTPUT': str(output)})
+                self.assertEqual(output.read_text(), f'main={admitted}\n', ref)
+
+    def assertTagRunsAreAdmittedAndMainBecomesASnapshotCandidate(self):
+        jobs = SCHEDULE['jobs']
+        # A tag push runs the tagged commit's copy of the caller, which TauCetiNightly does not
+        # admit; it only dispatches main's copy with the tag.
+        self.assertEqual(SCHEDULE[True]['push'], {'tags': ['v*']})
+        forward = jobs['forward-tag']
+        self.assertIn("github.event_name == 'push'", forward['if'])
+        self.assertEqual(forward['permissions'], {'actions': 'write'})
+        self.assertIn("github.event_name != 'push'", jobs['admit']['if'])
+        script = next(s for s in jobs['admit']['steps'] if s.get('id') == 'tag')['run']
+        for tag, admitted in (('', True), ('v4.36.0', True), ('v4.37.0-rc1', True),
+                              ('v4.35.0+patch1', True), ('main-2026-11-28', False),
+                              ('v4.36.0;id', False), ('refs/tags/v4.36.0', False), ('feature', False)):
+            with tempfile.TemporaryDirectory() as folder:
+                output = Path(folder) / 'output'
+                result = subprocess.run(['bash', '-euo', 'pipefail', '-c', script],
+                                        capture_output=True, text=True,
+                                        env={**os.environ, 'TAG': tag, 'GITHUB_OUTPUT': str(output)})
+                self.assertEqual(result.returncode == 0, admitted, tag)
+                if admitted:
+                    self.assertEqual(output.read_text(), f'tag={tag}\n', tag)
+        # Only a main run whose trusted publication succeeded, of the commit the run was created
+        # for, becomes a `main-YYYY-MM-DD` candidate. The job holds no permission: the
+        # security-audit pool reads its success and pushes the tag itself.
+        snapshot = jobs['snapshot-candidate']
+        self.assertEqual(snapshot['permissions'], {})
+        self.assertNotIn('snapshot-tag', jobs)
+        head = 'a' * 40
+        for tag, published, revision, expected in (
+                ('', 'true', head, True), ('', '', head, False), ('', 'false', head, False),
+                ('v4.36.0', 'true', head, False), ('', 'true', 'b' * 40, False), ('', 'true', '', False)):
+            needs = SimpleNamespace(admit=SimpleNamespace(outputs=SimpleNamespace(tag=tag)),
+                                    run=SimpleNamespace(outputs=SimpleNamespace(trusted_published=published,
+                                                                                revision=revision)))
+            self.assertEqual(condition(snapshot['if'], needs=needs, github=SimpleNamespace(sha=head)),
+                             expected, (tag, published, revision))
+
     def test_jobs_have_separate_budgets_and_transfer_only_the_clean_manifest(self):
-        # Full source builds retain their budget on general CI capacity.
+        # Full source builds run on Fleet's protected nightly slot, with a long budget.
         self.assertEqual(JOBS['verify']['runs-on'], {
-            'group': 'TauCetiFleet',
-            'labels': ['self-hosted', 'linux', 'x64', 'tauceti-fleet-pr'],
+            'group': 'TauCetiNightly',
+            'labels': ['self-hosted', 'linux', 'x64', 'tauceti-fleet-nightly'],
         })
         self.assertGreater(JOBS['verify']['timeout-minutes'], 360)
         self.assertNotIn('needs', JOBS['verify'])
-        self.assertFalse(WORKFLOW['concurrency']['cancel-in-progress'])
+        self.assertNightlyRunsOneAtATimeOnlyOnMain()
         self.assertEqual(JOBS['reference']['timeout-minutes'], 240)
         self.assertIn('verify', JOBS['reference']['needs'])
         for s in JOBS['reference']['steps']:
             if s.get('uses', '').startswith('actions/checkout@'):
-                self.assertEqual(s['with']['ref'], '${{ needs.verify.outputs.sha }}')
+                # The project at the commit under test; in TauCetiTools' copy also the shared tools,
+                # at that workflow's own revision.
+                tools = s['with'].get('repository') == '${{ job.workflow_repository }}'
+                self.assertEqual(s['with']['ref'], '${{ job.workflow_sha }}' if tools
+                                 else '${{ needs.verify.outputs.revision }}')
                 self.assertFalse(s['with']['persist-credentials'])
         steps = JOBS['verify']['steps']
         snapshot = step('verify', 'Record what the clean build produced')
@@ -86,7 +177,7 @@ class NightlyVerification(unittest.TestCase):
         self.assertEqual(upload['with']['if-no-files-found'], 'error')
         download = step('reference', 'Download the clean manifest from the source-build job')
         self.assertEqual(download['with']['name'], '${{ needs.verify.outputs.manifest }}')
-        self.assertIn('github.run_attempt', step('verify', 'rev')['run'])
+        self.assertIn('$GITHUB_RUN_ATTEMPT', step('verify', 'rev')['run'])
         self.assertEqual(step('verify', 'fresh_build')['env']['LAKE_RESTORE_ARTIFACTS'], 'false')
 
     def test_audit_failure_allows_comparison_but_missing_clean_evidence_blocks_it(self):
@@ -98,27 +189,21 @@ class NightlyVerification(unittest.TestCase):
             # independent comparison when the source build and evidence transfer succeeded.
             needs = SimpleNamespace(verify=SimpleNamespace(result='failure',
                 outputs=SimpleNamespace(build=build, manifest_upload=upload)))
-            for job in ('pick-reference-runner', 'reference'):
-                self.assertEqual(condition(JOBS[job]['if'], needs=needs,
-                    github=SimpleNamespace(repository='TauCetiProject/TauCeti')), expected)
+            self.assertEqual(condition(JOBS['reference']['if'], needs=needs,
+                github=SimpleNamespace(repository='TauCetiProject/TauCeti')), expected)
             self.assertEqual(condition(step('verify', 'fresh_manifest')['if'],
                 steps=SimpleNamespace(fresh_build=SimpleNamespace(outcome=build))), build == 'success')
 
-    def test_reference_placement_uses_a_new_capacity_decision_and_attempt_fence(self):
-        self.assertEqual(JOBS['pick-reference-runner']['needs'], 'verify')
-        source = JOBS['reference']['runs-on'].replace('needs.pick-reference-runner', 'needs.picker')
-        for current, selected, target, expected in (
-            (1, '1', '["self-hosted","tauceti-fleet-pr"]', ['self-hosted', 'tauceti-fleet-pr']),
-            (1, '1', '["nscloud-build"]', ['nscloud-build']),
-            (2, '1', '["namespace-build"]', 'ubuntu-24.04'),
-            (2, '', '', 'ubuntu-24.04'),
-        ):
-            with self.subTest(current=current, selected=selected):
-                actual = condition(source, github=SimpleNamespace(run_attempt=current),
-                                   needs=SimpleNamespace(picker=SimpleNamespace(
-                                       outputs=SimpleNamespace(attempt=selected, runner=target))),
-                                   fromJSON=json.loads, format=lambda s, *args: s.format(*args))
-                self.assertEqual(actual, expected)
+    def test_reference_waits_for_the_nightly_slot_and_never_cloud_capacity(self):
+        self.assertNotIn('pick-reference-runner', JOBS)
+        self.assertEqual(JOBS['reference']['needs'], 'verify')
+        self.assertNotIn('concurrency', JOBS['reference'])
+        for job in ('verify', 'reference'):
+            self.assertEqual(JOBS[job]['runs-on'], {
+                'group': 'TauCetiNightly', 'labels': ['self-hosted', 'linux', 'x64', 'tauceti-fleet-nightly']})
+        text = (ROOT / '.github/workflows/nightly-verify.yml').read_text()
+        for label in ('nscloud-', 'namespace-profile-', 'namespace-features:'):
+            self.assertNotIn(label, text)
 
     def test_restore_uses_the_materialized_helper_with_the_reference_as_target(self):
         # Model the reference checkout's uvx wrapper failing on a runner without uvx.
@@ -231,6 +316,128 @@ class NightlyVerification(unittest.TestCase):
                 if build == 'cancelled':
                     self.assertNotIn('FAILED', content)
                     self.assertNotIn('suspect', content)
+
+    def run_report(self, env, jobs=None):
+        body = JOBS['report']['steps'][0]['run'].split("python3 - <<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
+        env = {'SHA': 'a' * 40, 'ZULIP_EMAIL': 'test@example.com', 'ZULIP_API_KEY': 'fixture',
+               'ZULIP_SITE': 'https://zulip.invalid', 'ZULIP_CHANNEL': 'Tau Ceti',
+               'ZULIP_TOPIC': 'Nightly verification', 'RUN_URL': 'https://example.com/run',
+               'GH_TOKEN': 'fixture', 'GITHUB_API_URL': 'https://api.invalid',
+               'GITHUB_REPOSITORY': 'TauCetiProject/TauCeti', 'GITHUB_RUN_ID': '7',
+               'GITHUB_RUN_ATTEMPT': '1', **env}
+        posted = MagicMock()
+        posted.__enter__.return_value.read.return_value = b'{"result":"success"}'
+        listed = MagicMock()
+        listed.__enter__.return_value.read.return_value = json.dumps({'jobs': jobs or []}).encode()
+        def urlopen(request, timeout=None):
+            return listed if '/actions/runs/' in request.full_url else posted
+        with patch.dict(os.environ, env, clear=True), \
+                patch('urllib.request.urlopen', side_effect=urlopen) as send, \
+                contextlib.redirect_stdout(io.StringIO()):
+            exec(compile(body, 'nightly-report', 'exec'), {})
+        sent = [c.args[0] for c in send.call_args_list if '/api/v1/messages' in c.args[0].full_url]
+        self.assertEqual(len(sent), 1)
+        return urllib.parse.parse_qs(sent[0].data.decode())['content'][0]
+
+    def test_capacity_check_runs_before_the_build_and_fails_short_runners(self):
+        steps = JOBS['verify']['steps']
+        check = step('verify', 'capacity')
+        self.assertLess(steps.index(step('verify', 'Fetch Mathlib oleans for the clean build')), steps.index(check))
+        self.assertEqual(steps.index(check) + 1, steps.index(step('verify', 'fresh_build')))
+        self.assertEqual(JOBS['verify']['outputs']['capacity'], '${{ steps.capacity.outputs.status }}')
+        self.assertEqual(JOBS['report']['permissions'], {'actions': 'read', 'contents': 'read'})
+        self.env['RUNNER_NAME'] = 'fleet-example'
+        # Report 1 TiB free whatever the host has, so the slot budget below is the smaller figure
+        # on GitHub-hosted runners too.
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir()
+        (bin_dir / 'df').write_text("#!/bin/sh\nprintf ' Avail\\n%s\\n' 1073741824\n")
+        (bin_dir / 'df').chmod(0o755)
+        self.env['PATH'] = f"{bin_dir}{os.pathsep}{self.env['PATH']}"
+        progress = self.root / 'native-progress.json'
+        for need, native, code, status in (('1', None, 0, 'ok'), ('100000000', None, 1, 'short'),
+                                           ('100', (128, 40), 1, 'short'), ('80', (128, 40), 0, 'ok'),
+                                           ('1', (128, None), 0, 'ok')):
+            with self.subTest(need=need, native=native):
+                Path(self.env['GITHUB_OUTPUT']).write_text('')
+                self.env['NEED_GIB'] = need
+                self.env['NATIVE_PROGRESS'] = str(progress)
+                progress.unlink(missing_ok=True)
+                if native:
+                    budget, allocated = native
+                    progress.write_text(json.dumps({'disk_budget_bytes': budget * 1024**3,
+                        'disk_allocated': None if allocated is None else allocated * 1024**3}))
+                result = self.shell(check['run'])
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(self.outputs()['status'], status)
+                self.assertIn('fleet-example', self.outputs()['detail'])
+                if native and native[1] is not None:
+                    self.assertIn('88 GiB left in its slot', self.outputs()['detail'])
+
+    def test_report_names_capacity_shortfalls_and_lost_runners(self):
+        content = self.run_report({'RESULT': 'failure', 'BUILD': 'skipped', 'CAPACITY': 'short',
+                                   'CAPACITY_DETAIL': 'runner r had 81 GiB free'})
+        self.assertIn('not attempted: runner r had 81 GiB free', content)
+        self.assertNotIn('FAILED', content)
+        jobs = [{'name': 'run / verify', 'runner_name': 'fleet-0fb9966f7c40-1',
+                 'started_at': '2026-11-27T00:04:32Z', 'completed_at': '2026-11-27T02:17:33Z',
+                 'steps': [{'name': 'Set up job', 'started_at': '2026-11-27T00:04:33Z', 'conclusion': 'success'},
+                           {'name': 'Build main from source', 'started_at': '2026-11-27T00:12:23Z',
+                            'conclusion': None},
+                           {'name': 'Record what the clean build produced', 'started_at': None,
+                            'conclusion': None}]}]
+        content = self.run_report({'RESULT': 'failure'}, jobs)
+        self.assertIn('runner stopped reporting', content)
+        self.assertIn('`fleet-0fb9966f7c40-1` for 2.2 hours and stopped during "Build main from source"', content)
+        self.assertNotIn('FAILED', content)
+        # A job cancelled before any runner took it is not called a lost runner.
+        unstarted = [{'name': 'run / verify', 'runner_name': '', 'started_at': '2026-11-22T21:06:58Z',
+                      'completed_at': '2026-11-22T21:16:59Z', 'steps': []}]
+        for listing in (unstarted, []):
+            content = self.run_report({'RESULT': 'cancelled'}, listing)
+            self.assertIn('recorded no build outcome', content)
+            self.assertIn('run log shows what happened', content)
+            self.assertNotIn('runner stopped reporting', content)
+
+    def run_clean_build(self, *passes):
+        """Run the clean-build step with a fake `lake` whose successive calls print and exit as given."""
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir()
+        for i, (output, code) in enumerate(passes):
+            (self.root / f'pass-{i}').write_text(output)
+            (self.root / f'code-{i}').write_text(str(code))
+        lake = bin_dir / 'lake'
+        lake.write_text('#!/usr/bin/env bash\n'
+                        f'calls={self.root}/calls; n=$(wc -l < "$calls" 2>/dev/null || echo 0)\n'
+                        'echo "$*" >> "$calls"\n'
+                        f'cat {self.root}/pass-$n; exit $(cat {self.root}/code-$n)\n')
+        lake.chmod(0o755)
+        body = step('verify', 'fresh_build')['run'].replace('/usr/bin/time -v ', '')
+        self.env['PATH'] = f"{bin_dir}:{self.env['PATH']}"
+        result = self.shell(body)
+        calls = (self.root / 'calls').read_text().splitlines()
+        self.assertTrue(all(c == 'build -o .lake/outputs.jsonl' for c in calls), calls)
+        return result, len(calls)
+
+    def test_clean_build_reruns_once_only_after_killed_compilers(self):
+        killed = ('✖ [3/9] Building TauCeti.Big (257s)\nerror: Lean exited with code 137\n'
+                  'Some required targets logged failures:\n- TauCeti.Big\nerror: build failed\n')
+        broken = 'error: TauCeti/Foo.lean:3:0: unknown identifier\nerror: build failed\n'
+        cases = (
+            ((('ok\n', 0),), 0, 1),
+            (((killed, 1), ('ok\n', 0)), 0, 2),
+            (((killed, 1), (killed, 1)), 1, 2),
+            (((broken, 1),), 1, 1),
+            (((killed + broken, 1),), 1, 1),
+            (((killed + broken * 20000, 1),), 1, 1),
+        )
+        for passes, code, calls in cases:
+            with self.subTest(passes=passes):
+                shutil.rmtree(self.root / 'bin', ignore_errors=True)
+                (self.root / 'calls').unlink(missing_ok=True)
+                result, made = self.run_clean_build(*passes)
+                self.assertEqual((result.returncode != 0, made), (code != 0, calls), result.stdout + result.stderr)
+                self.assertEqual('exit 137' in result.stdout, calls == 2)
 
     def test_all_workflow_shell_steps_parse(self):
         for job in JOBS.values():

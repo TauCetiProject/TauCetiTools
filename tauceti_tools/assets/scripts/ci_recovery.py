@@ -13,6 +13,7 @@ from pathlib import Path
 
 from github_api import APIError, Deferred, GitHub
 from pr_ci_lifecycle import ACTIVE, ordinary, pr_numbers, reconcile, reserved, runs
+import tauceti_tools.self_tested as self_tested_route
 
 INVENTORY = """
 query($owner: String!, $name: String!, $after: String) {
@@ -24,7 +25,7 @@ query($owner: String!, $name: String!, $after: String) {
       nodes {
         number headRefOid isDraft updatedAt createdAt
         labels(first: 100) { nodes { name } }
-        commits(last: 1) { nodes { commit { oid committedDate status { contexts { context state targetUrl createdAt } } } } }
+        commits(last: 1) { nodes { commit { oid committedDate status { contexts { context state targetUrl createdAt description } } } } }
       }
       pageInfo { hasNextPage endCursor }
     }
@@ -52,8 +53,11 @@ def labels(pull):
 
 
 def self_tested(pull):
-    # The existing PR assessment owns the routing label. Do not cancel a
-    # label-event run or dispatch a build while it makes that decision.
+    """Whether the `self-tested` label routes this PR around PR CI, from any author.
+
+    The existing PR assessment owns the routing label. Do not cancel a
+    label-event run or dispatch a build while it makes that decision.
+    """
     names = labels(pull)
     return "self-tested" in names and not names & {"full-lint", "lint-repair"}
 
@@ -215,11 +219,24 @@ def cancelled_before_build(api, repo, run):
     return jobs is not None and all(
         job.get("status") == "completed"
         and (job.get("name", "").startswith("pick-runner /")
-             or job.get("name") == "sandboxed-build" and not job.get("runner_id") and not job.get("runner_name"))
+             or job.get("name", "").split(" / ")[-1] == "pick-runner"
+             or job.get("name", "").split(" / ")[-1] == "sandboxed-build"
+             and not job.get("runner_id") and not job.get("runner_name"))
         for job in jobs
     )
 
 
+# The `build` description PR CI's report step posts when its build was cut off before the tested
+# head was recorded (pr-build.yml). A label event's `skip_build` dispatch cancels an in-flight build
+# through the per-PR concurrency group this way, so such a head can wait any length of time.
+CUT_OFF_DESCRIPTION = self_tested_route.CUT_OFF_DESCRIPTION
+# The `build` description PR CI posts when its build failed only because the CI host ran out of
+# threads (pr-build.yml, thread_exhaustion.py). Like a cut-off build, the head is owed one retry.
+THREADS_DESCRIPTION = self_tested_route.THREADS_DESCRIPTION
+# The `build` description PR CI posts when a build on a GitHub-hosted runner ran past the hosted
+# build time limit (pr-build.yml). It is handled exactly like the thread failure.
+HOSTED_TIMEOUT_DESCRIPTION = self_tested_route.HOSTED_TIMEOUT_DESCRIPTION
+INFRASTRUCTURE_DESCRIPTIONS = self_tested_route.INFRASTRUCTURE_DESCRIPTIONS
 # How far back the hourly pass lists cancelled runs. Every interruption is seen by many passes
 # within it; the report's memory keeps what an earlier pass learned about a head after that.
 INTERRUPTED_WINDOW = 2 * 86400
@@ -241,15 +258,30 @@ def interrupted(api, repo, run):
         return False
     jobs = unacquired(api, repo, run)
     return jobs is not None and any(
-        job.get("name") == "sandboxed-build" and job.get("conclusion") == "cancelled"
+        job.get("name", "").split(" / ")[-1] == "sandboxed-build" and job.get("conclusion") == "cancelled"
         and (job.get("runner_id") or job.get("runner_name"))
         for job in jobs
     )
 
 
-def retried(run):
-    """An interrupted run is itself the head's retry when a dispatch or a rerun produced it."""
-    return run.get("event") != "pull_request_target" or (run.get("run_attempt") or 1) > 1
+def failed_on_infrastructure(repo, run):
+    """The run is an ordinary PR build that completed as a failure (its head's `build` status says
+    the host ran out of threads or that a hosted build ran past its time limit; that status is what
+    made it a candidate)."""
+    return ordinary(run, repo) and run.get("status") == "completed" and run.get("conclusion") == "failure"
+
+
+def retried(run, infrastructure=False):
+    """Whether an interrupted run is itself the head's retry, so the head is owed none.
+
+    A rerun always is. For a cut-off build a dispatch is too, as it always was: the retry memory
+    matches a cut-off head's retry by verdict, which changes once that retry starts. For a build that
+    failed on infrastructure the memory keeps recovery's retry, of any kind, for as long as the head
+    is current (see `remember`), so a dispatch it did not record is not the head's retry:
+    recovery's replacement for a build cancelled before it got a runner, a label rebuild or a manual
+    run.
+    """
+    return (run.get("run_attempt") or 1) > 1 or not infrastructure and run.get("event") != "pull_request_target"
 
 
 def interrupted_heads(api, repo, observed, now, memory, api_reserve=0, api_budget=0):
@@ -269,7 +301,12 @@ def interrupted_heads(api, repo, observed, now, memory, api_reserve=0, api_budge
             continue
         key, current = str(pull["number"]), verdict(pull)
         known = [memory.get(kind, {}).get(key) or {} for kind in ("retried", "exhausted")]
-        if any({k: entry.get(k) for k in current} == current for entry in known):
+        if any({k: entry.get(k) for k in current} == current for entry in known) or infrastructure_build(pull) and (
+                any(entry.get("threads") and entry.get("head") == current["head"] for entry in known)
+                or known[0].get("head") == current["head"]):
+            # A thread-exhaustion retry is spent for the head, whatever build fails on it next. So is
+            # any retry recovery made on the head, for a failure on infrastructure: the failing build
+            # may be that retry, a dispatch like any other.
             exhausted[pull["number"]] = run_id
         else:
             candidates.setdefault(run_id, []).append(pull)
@@ -278,27 +315,68 @@ def interrupted_heads(api, repo, observed, now, memory, api_reserve=0, api_budge
     if quota_reserved(api, api_reserve, api_budget):
         return [], exhausted, False
     since = dt.datetime.fromtimestamp(now - INTERRUPTED_WINDOW, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    retry, complete = [], True
-    # Lazily paginated: the budget is checked before each further page or jobs read.
-    for run in runs(api, repo, f"status=cancelled&created=%3E%3D{since}", include_ignored=True):
-        if quota_reserved(api, api_reserve, api_budget):
-            complete = False
-            break
-        if run["id"] not in candidates:
-            continue
+    retry, complete, listed = [], True, set()
+
+    def classify(run, infrastructure=False):
+        nonlocal complete
         try:
-            if not interrupted(api, repo, run):
-                continue
+            if not (failed_on_infrastructure(repo, run) if infrastructure else interrupted(api, repo, run)):
+                return
         except APIError as error:
             print(f"ci-recovery: run {run['id']}: {error}", file=sys.stderr)
             complete = False
-            continue
+            return
         for pull in candidates[run["id"]]:
-            if retried(run):
+            if retried(run, infrastructure):
                 exhausted[pull["number"]] = run["id"]
             else:
                 retry.append(dict(pull, interrupted=run))
+
+    # Lazily paginated: the budget is checked before each further page or jobs read.
+    for run in runs(api, repo, f"status=cancelled&created=%3E%3D{since}", include_ignored=True):
+        if quota_reserved(api, api_reserve, api_budget):
+            return retry, exhausted, False
+        listed.add(run["id"])
+        if run["id"] in candidates:
+            classify(run)
+    # A head whose build was cut off before the listing window, or whose build failed only because
+    # the host ran out of threads or a hosted build ran past its time limit (a failure, so never
+    # listed above), still owes its one retry: read its run directly. Only those descriptions
+    # qualify, so real failures cost nothing here.
+    for run_id, pulls in candidates.items():
+        infrastructure = any(infrastructure_build(p) for p in pulls)
+        if run_id in listed or not (infrastructure or any(cut_off_build(p) for p in pulls)):
+            continue
+        if quota_reserved(api, api_reserve, api_budget):
+            return retry, exhausted, False
+        try:
+            run = api.request("GET", f"repos/{repo}/actions/runs/{run_id}")
+        except APIError as error:
+            print(f"ci-recovery: run {run_id}: {error}", file=sys.stderr)
+            complete = False
+            continue
+        if not isinstance(run, dict) or run.get("id") != run_id:
+            continue
+        if infrastructure:
+            classify(run, infrastructure=True)  # The run alone decides; no jobs read.
+            continue
+        if quota_reserved(api, api_reserve, api_budget):
+            return retry, exhausted, False  # Its jobs read waits for the next pass.
+        classify(run)
     return retry, exhausted, complete
+
+
+def cut_off_build(pull):
+    """Whether the head's failing `build` status is PR CI's report of a build cut off mid-run."""
+    row = build_status(pull["commits"]["nodes"][-1]["commit"]) or {}
+    return row.get("state", "").lower() == "failure" and (row.get("description") or "").startswith(CUT_OFF_DESCRIPTION)
+
+
+def infrastructure_build(pull):
+    """Whether the head's failing `build` status is PR CI's report of a build failed only on
+    infrastructure: the CI host ran out of threads, or a hosted build ran past its time limit."""
+    row = build_status(pull["commits"]["nodes"][-1]["commit"]) or {}
+    return row.get("state", "").lower() == "failure" and (row.get("description") or "").startswith(INFRASTRUCTURE_DESCRIPTIONS)
 
 
 def last_push(pull):
@@ -353,9 +431,11 @@ MEMORY_DAYS = 14
 
 
 def remember(previous, observed, exhausted, dispatched, now):
-    """The retry memory to keep. An entry holds while its PR's head still has the same verdict; a PR
-    the pass did not observe keeps its entry for `MEMORY_DAYS`, so a draft round trip forgets nothing."""
+    """The retry memory to keep. An entry holds while its PR's head still has the same verdict (a
+    thread-exhaustion retry: while the head is current); a PR the pass did not observe keeps its
+    entry for `MEMORY_DAYS`, so a draft round trip forgets nothing."""
     current = {str(p["number"]): verdict(p) for p in observed}
+    heads = {str(p["number"]): p["headRefOid"] for p in observed}
     memory = {}
     for kind in ("retried", "exhausted"):
         kept = {}
@@ -363,16 +443,28 @@ def remember(previous, observed, exhausted, dispatched, now):
             if not isinstance(entry, dict) or type(entry.get("seen")) not in (int, float):
                 continue
             if key in current:
-                if current[key] and {k: entry.get(k) for k in current[key]} == current[key]:
+                # A thread-exhaustion retry is remembered for as long as its head is current.
+                # Any retry recovery made is remembered for as long as its head is current too, so
+                # that a failure on infrastructure can tell the head's retry from other dispatches.
+                if (current[key] and {k: entry.get(k) for k in current[key]} == current[key]
+                        or (entry.get("threads") or kind == "retried") and entry.get("head") == heads[key]):
                     kept[key] = dict(entry, seen=now)
             elif now - entry["seen"] <= MEMORY_DAYS * 86400:
                 kept[key] = entry
         memory[kind] = kept
+    # A head whose thread-exhaustion retry is spent stays spent when a later entry for the same head
+    # (a cancelled build's retry, say) replaces the one that recorded it.
+    spent = {key: entry["head"] for kept in memory.values() for key, entry in kept.items() if entry.get("threads")}
+    spent.update((str(p["number"]), p["headRefOid"]) for p in observed if infrastructure_build(p))
+
+    def entry(key, value):
+        return dict(value, seen=now, **({"threads": True} if spent.get(key) == value.get("head") else {}))
+
     for number in exhausted:
         if str(number) not in memory["retried"] and current.get(str(number)):
-            memory["exhausted"][str(number)] = dict(current[str(number)], seen=now)
+            memory["exhausted"][str(number)] = entry(str(number), current[str(number)])
     for number, pull in dispatched:
-        memory["retried"][str(number)] = dict(verdict(pull), seen=now)
+        memory["retried"][str(number)] = entry(str(number), verdict(pull))
     return memory
 
 

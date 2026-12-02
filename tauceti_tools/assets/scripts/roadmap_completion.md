@@ -38,7 +38,9 @@ is explicit), so crossing midnight between generators does not change the window
   Archived specification-size estimates remain in JSON but are not displayed.
 
 Histories sample the final first-parent snapshot of each complete UTC day;
-unchanged days carry forward. They do not read feature branches, untracked files,
+unchanged days carry forward. A commit's day is the newest committer date among it
+and all its first-parent ancestors, because the merge queue can land commits that
+it created days earlier. They do not read feature branches, untracked files,
 or the current partial day. Old reports are applied to the specification that
 existed at that observation date. Edited specifications retaining the same layer
 IDs keep their old assessments with a stale flag, as on the Progress page;
@@ -52,10 +54,24 @@ the last seven complete days, `A` be net specification growth per day over those
 same seven days (floored at zero), and `B` be the current unfinished backlog.
 
 ```text
-inferred completion/day = (C / L) * v
-stop-authoring days     = B / inferred completion/day
-continue-authoring days = B / (inferred completion/day - A)
+modelled completion/day = (C / L) * v
+stop-authoring days     = B / modelled completion/day
+continue-authoring days = B / (modelled completion/day - A)
 ```
+
+The observed pace ignores library growth. Let `W` be the signed completion units
+of the events dated in the last seven complete days (reopenings subtract):
+
+```text
+observed completion/day = W / 7
+observed stop-authoring days     = B / observed completion/day
+observed continue-authoring days = B / (observed completion/day - A)
+```
+
+The JSON carries both: `completion_units_per_day`, `stop_authoring` and
+`continue_authoring` are modelled; `observed_completion_units_per_day`,
+`observed_stop_authoring` and `observed_continue_authoring` are observed. The
+exhaustion table shows the observed scenarios.
 
 Roadmap credit is frozen at the number of specification lines at archival;
 later edits to an archived document do not create completion credit. Reopening
@@ -66,10 +82,12 @@ without re-reading git history. Events are signed credit changes: archival can
 emit offsetting removals of active-layer keys and additions of archived-layer keys.
 Consumers should sum their signed units; these pairs create no net new completion.
 
-Absent positive completion history or positive recent library growth produces
-`insufficient-history` with `days: null`. An incomplete seven-day observation
-window does the same. If authoring equals or exceeds inferred completion, the
-continued-authoring scenario is `not-catching-up`, also with `days: null`.
+For the modelled pace, absent positive completion history or positive recent
+library growth produces `insufficient-history` with `days: null`. For both, an
+incomplete seven-day observation window does the same (the observed pace is then
+null). If the completion pace, less `A` when authoring continues, is zero or
+negative, the scenario is `not-catching-up`, also with `days: null`: this
+includes a covered week with no net observed completions.
 An empty recorded backlog produces zero days. No non-finite JSON numbers are used.
 
 These are rough extrapolations of observations, not measurements of effort or

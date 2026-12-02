@@ -170,9 +170,12 @@ jobs:
                 (scripts / "ci_status.py").write_text(
                     "import json,sys\nfrom pathlib import Path\n"
                     "with Path('statuses.jsonl').open('a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')\n")
-                command = re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda m: values.get(m[1], ""), script)
-                result = subprocess.run(["bash", "-eu", "-c", command], cwd=root, capture_output=True, text=True,
-                                        env={**os.environ, "MERGE_BACKEND": backend, "IS_BATCH": "false",
+                self.assertNotIn("${{", script)
+                step_env = workflow.env_for("Report build and bump-guard statuses to the PR head commit", values)
+                flags = {key[4:]: value for key, value in values.items() if key.startswith("env.")}
+                result = subprocess.run(["bash", "-eu", "-c", script], cwd=root, capture_output=True, text=True,
+                                        env={**os.environ, **step_env, **flags,
+                                             "MERGE_BACKEND": backend, "IS_BATCH": "false",
                                              "OUT_OF_SCOPE": "1", "RAW_HEAD": "a" * 40, "CAPTURED_BASE": "b" * 40,
                                              "CANDIDATE_MODE": "pr-integration",
                                              "TESTED_SHA": "c" * 40, "TESTED_TREE": "d" * 40,

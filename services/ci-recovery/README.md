@@ -17,12 +17,12 @@ at it. Copy the service and timer to `~/.config/systemd/user/`, reload the user
 manager, and enable/start the timer. The wrapper requires the queue checkout and
 its Python environment at `~/TauCetiQueue` (override its import path with
 `TAUCETI_QUEUE_CHECKOUT`) and uses the queue host's existing GitHub App files.
-Every request, including the `self-tested` team membership read, uses an installation token of
-the queue App minted per pass; it is never written into the release or journal, and the host's
-personal `gh` login is not used. The membership read needs the App's organization permission
-**Members: Read-only**. Without it the wrapper logs that and skips self-tested cleanup for the
-pass (unknown membership never cancels a build); missing-build recovery is unaffected.
-`SELF_TESTED_TEAM_TOKEN` in the unit's environment names an explicit token for that read instead.
+Every request uses an installation token of the queue App minted per pass; it is never written
+into the release or journal, and the host's personal `gh` login is not used.
+
+Any PR author may add the `self-tested` label; it skips PR CI, and readiness and admission honour
+it from any author. This pass therefore never builds a labelled head that lacks a `build` status,
+and never retries its interrupted build.
 
 The shared sweeper first snapshots every active ordinary PR build, including
 `pending`, `waiting`, `queued`, `requested` and `in_progress` runs. Date windows
@@ -30,7 +30,7 @@ split inventories larger than GitHub's 1,000-result cap; equal timestamps stay
 in one window. No cancellation changes a collection while it is being paginated.
 
 An ordinary PR build is obsolete when its PR closed/merged, its explicitly tested
-head differs from the current head, or inline trusted-author/scope eligibility accepts its persistent `self-tested`
+head differs from the current head, or inline scope eligibility accepts its persistent `self-tested`
 declaration. No Actions receipt is required. Full-lint requests retain ordinary CI. Legacy dispatches without a
 tested head can be cleaned up after closure but cannot prove head supersession.
 Unknown identities and staging builds are preserved. Each cancellation rechecks
@@ -79,7 +79,34 @@ a writable report (such as the Actions fallback) reports interrupted builds but 
 A memory entry holds while the head's failing status is the same one (a rerun posts a new status),
 and for two weeks while the PR is not seen open and ready. One listing of the last two days'
 cancelled pr-build runs finds the candidates, and each costs one jobs read; the pass budget is
-checked before the listing and before each jobs read.
+checked before the listing and before each jobs read. A build cut off before that window is found
+through its `build` description instead ("build not run — tested H/B/T identity missing or
+invalid", which PR CI posts when a run is cancelled before it records the tested head; a label
+event's `skip_build` dispatch does this through the per-PR concurrency group): its run is read
+directly, at one run read and one jobs read, and judged the same way, whatever its age.
+
+A build that failed only because the CI host ran out of threads gets the same one retry. The
+sandboxed build runs `lake build` under `thread_exhaustion.py`, which exits 75 when the build failed and was not cancelled,
+its output has Lake's "failed to create thread: Resource temporarily unavailable" abort or leantar's
+rayon `ThreadPoolBuildError` with OS error 11, and every Lake job reported with anything but `✔`
+(including `⚠` and `ℹ`, which `--iofail` fails) is an `Unpacking` (cache restore) job. PR CI then posts the `build` description "infrastructure failure: the CI host ran out
+of threads; CI recovery retries once" instead of the generic build failure. Such a run is a failure,
+not a cancellation, so the listing never finds it: the pass reads it directly (one run read, no jobs
+read) and retries the head once if the run is the head's original, completed, failed
+`pull_request_target` attempt. The retry is spent for that head: the memory keeps it while the head
+is current, so a later build on the same head that runs out of threads (a retry, a rerun, or a
+reopen's new build) is reported as stuck rather than retried again. A Lean process that aborts with
+the thread error inside a `Building` job stays an ordinary failure, since candidate code can print
+the same text from a module it compiles. Candidate code that subverts the sandbox's process tree
+(writing to Lake's output through /proc, then killing Lake) can still forge the verdict. That earns
+at most one extra build per head, so it is accepted (thread_exhaustion.py explains why).
+
+A build on a GitHub-hosted runner whose build phase ran past its time limit (`HOSTED_BUILD_TIMEOUT_MINUTES`,
+180 minutes by default) is handled the same way. PR CI stops the phase, and when `timeout` reports
+that it stopped the phase after the whole limit had elapsed, it posts the `build` description "infrastructure failure: the
+build ran past the hosted runner time limit; CI recovery retries once". The retry goes through the
+picker again, so it builds on Fleet when Fleet has room. Candidate code cannot claim the retry without
+spending the full limit on a hosted runner. Queue batches and source candidates have no such limit.
 
 Each pass also reports stuck heads: open, non-draft, non-`self-tested` heads that, three hours after
 their last push, have no `build` status and no live pr-build, or whose build and its one retry were

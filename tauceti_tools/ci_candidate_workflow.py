@@ -9,6 +9,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -18,7 +19,6 @@ from .assets.scripts import ci_checkout, ci_git
 from .assets.scripts.github_api import APIError, Deferred, GitHub
 from .ci_candidate import (
     MAX_MEMBER_MANIFEST_BYTES,
-    MAX_MEMBERS,
     MEMBER_MANIFEST_FILE,
     PR_LANE,
     CandidateRequest,
@@ -240,11 +240,7 @@ def resolve(request, policy, context, store, *, token=None, client=None):
             raise ValueError("candidate does not advance its exact source base")
         # The identity transfer deliberately omits trees. Read the tree OID
         # from the verified commit object without asking Git to walk its tree.
-        header = git.run("cat-file", "commit", request.head).stdout.split(b"\n", 1)[0]
-        if not header.startswith(b"tree "):
-            raise ValueError("candidate commit has no tree identity")
-        tree = ci_git.sha(header[5:].decode("ascii"))
-        if tree != request.tree:
+        if commit_tree(git, request.head) != request.tree:
             raise ValueError("candidate tree differs from the request")
     check_source_repository(policy, client)
     result = {
@@ -254,31 +250,94 @@ def resolve(request, policy, context, store, *, token=None, client=None):
         "mergebase": request.base,
         "tree": request.tree,
     }
-    result["lint_scoped"] = native_lint_policy(request, policy, context, client=client)
     return result
 
 
+TRANSFER_ERRORS = (subprocess.CalledProcessError, subprocess.TimeoutExpired)
+
+
+class SourceTransfers:
+    """Fetch exact commits from the source forge, or by SHA from the GitHub execution repository.
+
+    The GitHub repository mirrors the source and receives the queue's retained candidate refs, so a
+    source forge outage (HTTP 504s from Forgejo) need not fail the build as infrastructure. Only
+    commits the request already names are taken from GitHub, by SHA; the caller verifies every ref
+    and object afterwards exactly as it does for the source forge. After one fallback the
+    remaining transfers try GitHub first, so a down forge costs its retries once per job.
+    """
+
+    def __init__(self):
+        self.degraded = False
+
+    def run(self, what, from_source, from_mirror):
+        (first_name, first), (second_name, second) = (("source forge", from_source), ("GitHub", from_mirror))[
+            :: -1 if self.degraded else 1
+        ]
+        try:
+            return first()
+        except TRANSFER_ERRORS as error:
+            if first_name == "source forge":
+                self.degraded = True
+            print(
+                f"::warning::{what}: the {first_name} transfer failed ({type(error).__name__}); "
+                f"fetching the same commits from the {second_name}",
+                file=sys.stderr,
+                flush=True,
+            )
+            first_error = error
+        try:
+            return second()
+        except TRANSFER_ERRORS:
+            print(f"::warning::{what}: the {second_name} transfer failed too", file=sys.stderr, flush=True)
+            raise first_error from None
+
+
+def commit_tree(git, commit):
+    """The tree OID recorded in a verified commit object, read without walking the tree."""
+    header = git.run("cat-file", "commit", commit).stdout.split(b"\n", 1)[0]
+    if not header.startswith(b"tree "):
+        raise ValueError("candidate commit has no tree identity")
+    return ci_git.sha(header[5:].decode("ascii"))
+
+
 def fetch(request, policy, context, workspace, *, token=None, client=None):
-    """Use the complete-history source helper; credentials never enter the checkout."""
+    """Use the complete-history source helper; credentials never enter the checkout.
+
+    Each transfer falls back to the GitHub execution repository by commit SHA (`SourceTransfers`).
+    The fetched head, base, tree, manifest and members are checked against the request whichever
+    repository supplied them, so the fallback cannot change what is built."""
     check_workflow_context(request, policy, context)
     client = client or Forgejo(policy.credential_origin, token=token)
     check_source_repository(policy, client)
-    value = ci_checkout.fetch_sources(
-        policy.source.repository,
-        policy.source.repository,
-        request.head,
-        request.base,
-        request.base,
-        workspace,
-        token=token,
-        credential_origin=policy.credential_origin,
+    transfers = SourceTransfers()
+
+    def sources(repository, **credential):
+        return ci_checkout.fetch_sources(
+            repository, repository, request.head, request.base, request.base, workspace, **credential
+        )
+
+    value = transfers.run(
+        "the candidate and its base",
+        lambda: sources(policy.source.repository, token=token, credential_origin=policy.credential_origin),
+        # GitHub reads are anonymous: the source credential never leaves its own origin.
+        lambda: sources(policy.execution.repository),
     )
     with tempfile.TemporaryDirectory(prefix="source-member-home-") as home:
         git = ci_checkout.SourceGit(
             Path(value["store"]), home, token=token, token_origin=policy.credential_origin, follow_redirects=False
         )
+        if commit_tree(git, request.head) != request.tree:
+            raise ValueError("fetched candidate tree differs from the request")
         if request.member_manifest is not None:
-            git.fetch_sources(policy.source.repository.clone_url, [(request.manifest_ref, "refs/ci/members")])
+            transfers.run(
+                "the member manifest",
+                lambda: git.fetch_sources(
+                    policy.source.repository.clone_url, [(request.manifest_ref, "refs/ci/members")]
+                ),
+                lambda: git.fetch_sources(
+                    policy.execution.repository.clone_url, [(request.member_manifest.commit, "refs/ci/members")]
+                ),
+            )
             if (
                 git.commit(git.run("rev-parse", "refs/ci/members").stdout.decode().strip())
                 != request.member_manifest.commit
@@ -291,14 +350,24 @@ def fetch(request, policy, context, workspace, *, token=None, client=None):
                 git.commit(head)
             git.run("commit-graph", "write", "--reachable")
         else:
-            git.fetch_sources(
-                policy.source.repository.clone_url,
-                [(request.member_ref(m), f"refs/ci/member-{m.ref_key}") for m in request.accepted_members],
+            members = request.accepted_members
+            transfers.run(
+                "the accepted members",
+                lambda: git.fetch_sources(
+                    policy.source.repository.clone_url,
+                    [(request.member_ref(m), f"refs/ci/member-{m.ref_key}") for m in members],
+                ),
+                lambda: git.fetch_sources(
+                    policy.execution.repository.clone_url,
+                    [(m.head, f"refs/ci/member-{m.ref_key}") for m in members],
+                ),
             )
             for member in request.accepted_members:
                 if git.run("rev-parse", f"refs/ci/member-{member.ref_key}").stdout.decode().strip() != member.head:
                     raise ValueError("fetched member differs from the accepted head")
     check_source_repository(policy, client)
+    if transfers.degraded:
+        value["source_fallback"] = "github"
     return value
 
 
@@ -425,6 +494,8 @@ def member_size_policy(request, policy, context, workspace, *, read=None):
                 values["TOO_LARGE"] = "1"
             if size["new_files_too_long"]:
                 values["NEWFILE_TOO_LONG"] = "1"
+            if size["forbidden_content"]:
+                values["CONTENT_FORBIDDEN"] = "1"
             if size["violations"]:
                 reject(member, size["violations"], size, chained.get(member))
     if rejected:
@@ -505,93 +576,6 @@ def toolchain_pin(request, policy, context, store, *, token=None, client=None):
     return raw
 
 
-def native_lint_policy(request, policy, context, *, client):
-    """Collect native metadata before any dependency executable runs on the job."""
-    check_workflow_context(request, policy, context)
-    if request.lane == PR_LANE:
-        # Per-PR evidence is shared by every PR at the same head, so it must
-        # not depend on any one PR's branch name or labels.
-        return False
-    if len(request.accepted_members) > MAX_MEMBERS or any(
-        member.source is not None and member.source != policy.source for member in request.accepted_members
-    ):
-        # Full lint is the safe default when a batch includes another source.
-        # Never ask Forgejo for the same-numbered GitHub PR or share credentials.
-        return False
-    started = time.monotonic()
-    try:
-        check_source_repository(policy, client)
-        for member in request.accepted_members:
-            if time.monotonic() - started > 45:
-                raise ValueError("native lint policy time bound reached")
-            pull = client.request("GET", f"repos/{policy.source.repository.name}/pulls/{member.pr}")
-            if not isinstance(pull, dict) or type(pull.get("number")) is not int or pull["number"] != member.pr:
-                raise ValueError("native lint policy PR unavailable")
-            head, labels = pull.get("head"), pull.get("labels")
-            if (
-                not isinstance(head, dict)
-                or head.get("sha") != member.head
-                or not isinstance(head.get("ref"), str)
-                or not head["ref"]
-            ):
-                raise ValueError("native lint policy head changed or unavailable")
-            if head["ref"].startswith("lint-repair/"):
-                raise ValueError("native lint repair requires full lint")
-            if (
-                not isinstance(labels, list)
-                or len(labels) > 100
-                or any(
-                    not isinstance(label, dict) or not isinstance(label.get("name"), str) or not label["name"]
-                    for label in labels
-                )
-            ):
-                raise ValueError("native lint labels unavailable")
-            if any("full-lint" in label["name"].split(",") for label in labels):
-                raise ValueError("native full-lint label is present")
-        check_source_repository(policy, client)
-    except (ForgeError, ValueError, OSError):
-        return False
-    return True
-
-
-def lint_scope(request, policy, context, checkout, destination, configuration_path, *, observation):
-    """Only saved trusted native policy and local objects; no credential/network use."""
-    check_workflow_context(request, policy, context)
-    destination = Path(destination)
-    destination.mkdir(parents=True, exist_ok=True)
-    if (
-        not isinstance(observation, dict)
-        or observation.get("request_digest") != request.digest
-        or observation.get("lint_scoped") is not True
-    ):
-        return {"LINT_ONLY_MODULES": "", "LINT_SCOPE_DIR": str(destination)}
-    from .assets.scripts import lint_scope_files
-
-    try:
-        files = [
-            name.decode("utf-8")
-            for name in lint_scope_files.changed_files(str(checkout), request.base, request.head).split(b"\0")
-            if name
-        ]
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return {"LINT_ONLY_MODULES": "", "LINT_SCOPE_DIR": str(destination)}
-    # The renderer gives the shared shell script its project-specific root, but
-    # this module obtains it from the independently pinned project configuration.
-    project = load(str(configuration_path))
-    prefix = project.roots[0].replace(".", "/") + "/"
-    modules, unmatched = [], []
-    for name in files:
-        if name.startswith(prefix) and re.fullmatch(
-            re.escape(prefix[:-1]) + r"(/[A-Za-z_][A-Za-z0-9_']*)+\.lean", name
-        ):
-            modules.append(name[:-5].replace("/", "."))
-        elif name.endswith(".lean"):
-            unmatched.append(name)
-    (destination / "modules.txt").write_text("".join(m + "\n" for m in sorted(set(modules))))
-    (destination / "unmatched.txt").write_text("".join(name + "\n" for name in unmatched))
-    return {"LINT_ONLY_MODULES": str(destination / "modules.txt"), "LINT_SCOPE_DIR": str(destination)}
-
-
 class PublicationPending(EvidenceUnavailable):
     """Authenticated job/step evidence is not complete yet; retry within the deadline."""
 
@@ -659,7 +643,7 @@ def publication_verdict(request, policy, context, reader, *, clock=time.monotoni
         return "not_required"
     start = clock()
     acquired = False
-    while clock() - start < 1200:
+    while clock() - start < 2700:  # within the finalizer job's 55 min; the publisher may run 40
         try:
             run = reader.get(f"/actions/runs/{context['run_id']}")
             value = reader.get(f"/actions/runs/{context['run_id']}/attempts/{context['attempt']}/jobs?per_page=100")
@@ -889,7 +873,6 @@ def main(argv=None):
             "resolve",
             "fetch",
             "toolchain",
-            "lint-scope",
             "member-policy",
             "bump-policy",
             "finalize",
@@ -907,9 +890,7 @@ def main(argv=None):
     parser.add_argument("--policy-dir")
     parser.add_argument("--toolchain-output")
     parser.add_argument("--checkout")
-    parser.add_argument("--destination")
     parser.add_argument("--evidence")
-    parser.add_argument("--observation")
     parser.add_argument("--revision")
     parser.add_argument("--artifact-name")
     parser.add_argument("--lean-root")
@@ -976,13 +957,6 @@ def main(argv=None):
         raw = toolchain_pin(request, policy, context, args.store, token=token)
         Path(args.toolchain_output).write_bytes(raw)
         result = {"head": request.head, "tree": request.tree, "toolchain": raw.decode().strip()}
-    elif args.command == "lint-scope":
-        if not args.checkout or not args.destination:
-            parser.error("lint-scope requires --checkout and --destination")
-        observation = read_json(Path(args.observation).read_bytes()) if args.observation else None
-        result = lint_scope(
-            request, policy, context, args.checkout, args.destination, args.configuration, observation=observation
-        )
     elif args.command == "member-policy":
         if not args.workspace:
             parser.error("member-policy requires --workspace")
@@ -1025,7 +999,7 @@ def main(argv=None):
             )
     if args.github_env:
         with open(args.github_env, "a") as output:
-            if args.command in {"bootstrap", "lint-scope", "member-policy", "bump-policy"}:
+            if args.command in {"bootstrap", "member-policy", "bump-policy"}:
                 for key, value in result.items():
                     if args.command == "member-policy" and key == "rejected_members":
                         continue  # machine-readable evidence stays in the output file and log lines
@@ -1069,7 +1043,8 @@ def main(argv=None):
         return 0 if all(value in {"success", "not_required"} for value in result["verdicts"].values()) else 1
     if args.command == "member-policy" and any(
         result.get(flag) == "1"
-        for flag in ("TOO_LARGE", "DIFF_UNKNOWN", "NEWFILE_TOO_LONG", "SOURCE_MEMBER_POLICY_REJECTED")
+        for flag in ("TOO_LARGE", "DIFF_UNKNOWN", "NEWFILE_TOO_LONG", "CONTENT_FORBIDDEN",
+                     "SOURCE_MEMBER_POLICY_REJECTED")
     ):
         print("::error::source member review-size policy rejected this candidate; inspect source-member-policy.json")
         return 1
