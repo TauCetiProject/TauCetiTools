@@ -161,6 +161,47 @@ class ResumeTests(unittest.TestCase):
             self.assertEqual(batch.main(self.args), 0)
         self.assertEqual([c.args[0] for c in self.labels.call_args_list], ['4', '2', '3', '1'])
 
+    def test_shared_batches_drop_retained_numbers_that_are_not_open_prs(self):
+        from tauceti_tools.github_state import Unavailable
+        service = self.shared_service((1, 2))
+        service.query.return_value.update(revision=100, checked_revision=100)
+        # Comments on issue 802 and on closed PR 900 name them as changed parents.
+        service.changes.return_value = (101, [dict(kind='issue_comments', id='1', parent='802'),
+                                              dict(kind='issue_comments', id='2', parent='900')])
+        self.labels.side_effect = lambda n: (_ for _ in ()).throw(Unavailable('coverage_pr')) if int(n) > 2 else None
+        with patch.dict(os.environ, TAUCETI_PR_STATUS_SHARED_EVIDENCE='true'), \
+             patch('shared.State', return_value=service):
+            self.assertEqual(batch.main(self.args), 0)  # Seeds the boundary at 100.
+            self.assertEqual(batch.main(self.args), 75)
+            saved = self.read()
+            self.assertEqual(saved['active']['pending'], [802, 900])
+            self.assertEqual(set(saved['first_pending']), {'802', '900'})
+            service.changes.return_value = (102, [])
+            service.query.return_value.update(revision=102, checked_revision=102)
+            self.labels.reset_mock()
+            self.assertEqual(batch.main(self.args), 0)
+        self.assertEqual(sorted(c.args[0] for c in self.labels.call_args_list), ['1', '2'])
+        saved = self.read()
+        self.assertIsNone(saved['active'])
+        self.assertEqual(saved['first_pending'], {})
+        self.assertEqual(set(saved['shared_discovery']['heads']), {'1', '2'})
+
+    def test_shared_batches_keep_retained_numbers_with_new_activity(self):
+        from tauceti_tools.github_state import Unavailable
+        service = self.shared_service((1,))
+        service.query.return_value.update(revision=100, checked_revision=100)
+        service.changes.return_value = (101, [dict(kind='pr', id='9')])
+        self.labels.side_effect = lambda n: (_ for _ in ()).throw(Unavailable('coverage_pr')) if n == '9' else None
+        with patch.dict(os.environ, TAUCETI_PR_STATUS_SHARED_EVIDENCE='true'), \
+             patch('shared.State', return_value=service):
+            self.assertEqual(batch.main(self.args), 0)
+            self.assertEqual(batch.main(self.args), 75)
+            # PR 9 reopens after the inventory the next batch reads (still at 101).
+            service.changes.return_value = (102, [dict(kind='pr', id='9')])
+            service.query.return_value.update(revision=101, checked_revision=101)
+            self.assertEqual(batch.main(self.args), 75)
+        self.assertEqual(self.read()['active']['pending'], [9])
+
     def shared_service(self, numbers):
         service = SimpleNamespace(repository=batch.REPO, stats={}, transport_hold=0,
                                   _get=Mock(return_value={'revision': 100}),

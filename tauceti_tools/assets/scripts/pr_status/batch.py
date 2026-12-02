@@ -420,6 +420,8 @@ def main(argv=None):
             return deferred('batch time budget reached before discovery')
         if core.transport.shared_evidence is not None:
             discovered = iso(dt.datetime.now(dt.timezone.utc))
+            retained = set((state['active'] or {}).get('pending', [])) | set(map(int, state['retry']))
+            observed = (state.get('shared_discovery') or {}).get('revision')
             direct, broad = discovery.discover(core.transport.shared_evidence.state, state,
                                                core.transport.policy,
                                                full=args.all_open and state['active'] is None)
@@ -432,6 +434,15 @@ def main(argv=None):
                                                   + sorted(map(int, state['retry']))))
             active['started_at'] = discovered
             state['active'] = active
+            # A number with new activity in this boundary stays: the inventory may predate it.
+            dropped = discovery.stale(core.transport.shared_evidence.state, state,
+                                      retained - set(direct) - set(args.pr), observed)
+            if dropped:
+                log(f"dropped {len(dropped)} retained numbers that are not open PRs: {dropped}")
+                active['pending'] = [n for n in active['pending'] if n not in set(dropped)]
+                for key in map(str, dropped):
+                    for field in ('retry', 'first_pending', 'decisions', 'comparisons'):
+                        state[field].pop(key, None)
         elif state['active'] is None:
             started = iso(dt.datetime.now(dt.timezone.utc))
             since = iso(dt.datetime.fromisoformat(state['watermark'].replace('Z', '+00:00')) - dt.timedelta(minutes=2))

@@ -1,18 +1,15 @@
 """Coalesce existing shared-state changes into the batch's retained PR queue."""
 
 import json
+import re
 import time
 
 from tauceti_tools.github_state import Unavailable
 
 
-def seed(state):
-    value = state._get('changes', after='0')
-    boundary = value.get('revision')
-    if type(boundary) is not int or boundary < 0:
-        raise Unavailable('invalid_change_boundary')
+def open_inventory(state):
+    """The complete open-PR inventory as ``(revision, {number: head})``."""
     snapshot = state.query('open_prs')
-    boundary = min(boundary, snapshot.get('checked_revision', snapshot.get('revision', boundary)))
     inventory = snapshot['data']
     if not isinstance(inventory, list):
         raise Unavailable('invalid_open_inventory')
@@ -21,7 +18,47 @@ def seed(state):
         if type(row.get('number')) is not int or not isinstance(row.get('headRefOid'), str):
             raise Unavailable('invalid_open_pr')
         heads[str(row['number'])] = row['headRefOid']
+    return snapshot.get('checked_revision', snapshot.get('revision')), heads
+
+
+def seed(state):
+    value = state._get('changes', after='0')
+    boundary = value.get('revision')
+    if type(boundary) is not int or boundary < 0:
+        raise Unavailable('invalid_change_boundary')
+    revision, heads = open_inventory(state)
+    if type(revision) is int:
+        boundary = min(boundary, revision)
     return boundary, heads
+
+
+def stale(state, checkpoint, retained, observed):
+    """Retained numbers that are not open PRs, to drop instead of retrying forever.
+
+    Comment changes name issues as well as PRs, and a closed PR's own activity
+    names it too. Those numbers enter the queue, but the service never covers an
+    issue as a PR, so they would be retried by every batch. A number qualifies
+    only when it was retained by an earlier batch with no new activity since
+    (the caller's ``retained``), is absent from the open heads, and is absent from a complete open-PR inventory at least as
+    new as ``observed``, the boundary through which it was discovered. A missing
+    or older inventory drops nothing. Open PRs found this way rejoin the heads,
+    so the rotating repair covers them; a wrongly dropped PR returns with its
+    next change.
+    """
+    heads = checkpoint['shared_discovery']['heads']
+    unknown = sorted(n for n in retained if str(n) not in heads)
+    if not unknown or type(observed) is not int:
+        return []
+    try:
+        revision, inventory = open_inventory(state)
+    except Unavailable:
+        return []
+    if type(revision) is not int or revision < observed:
+        return []
+    for number in unknown:
+        if str(number) in inventory and re.fullmatch('[0-9a-f]{40}', inventory[str(number)]):
+            heads[str(number)] = inventory[str(number)]
+    return [n for n in unknown if str(n) not in inventory]
 
 
 def discover(service, checkpoint, policy, *, full=False, repair_limit=50):

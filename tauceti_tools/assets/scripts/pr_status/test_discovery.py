@@ -73,5 +73,28 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(discovery.discover(state, checkpoint, 'pin', repair_limit=0), ([8, 9], [7]))
 
 
+    def test_retained_numbers_absent_from_a_complete_inventory_are_stale(self):
+        state, checkpoint = Mock(), self.checkpoint()
+        # 802 is an issue and 900 a closed PR; 9 is open but missing from the heads.
+        state.query.return_value = dict(revision=12, checked_revision=12,
+                                        data=[dict(number=n, headRefOid=h*40) for n, h in
+                                              ((7, 'a'), (8, 'b'), (9, 'c'))])
+        self.assertEqual(discovery.stale(state, checkpoint, {7, 9, 802, 900}, 11), [802, 900])
+        self.assertEqual(checkpoint['shared_discovery']['heads']['9'], 'c'*40)
+        state.query.assert_called_once_with('open_prs')
+
+    def test_stale_numbers_need_a_complete_inventory_newer_than_their_discovery(self):
+        state, checkpoint = Mock(), self.checkpoint()
+        state.query.return_value = dict(revision=10, data=[])
+        self.assertEqual(discovery.stale(state, checkpoint, {802}, 11), [])
+        self.assertEqual(discovery.stale(state, checkpoint, {802}, None), [])
+        state.query.side_effect = Unavailable('coverage_open_prs')
+        self.assertEqual(discovery.stale(state, checkpoint, {802}, 9), [])
+        # Retained numbers that are all open heads need no inventory read.
+        state.query.reset_mock()
+        self.assertEqual(discovery.stale(state, checkpoint, {7, 8}, 9), [])
+        state.query.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()
