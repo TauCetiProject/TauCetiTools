@@ -68,6 +68,11 @@ class ManifestExecution(unittest.TestCase):
                 )
                 return super().run(*args, check=check)
 
+            def fetch(self, url, references, **options):
+                if url == fixture.config.source.repository.clone_url:
+                    url = fixture.remote.as_uri()
+                return super().fetch(url, references, **options)
+
         class Client:
             forge = fixture.config.credential_origin
 
@@ -88,6 +93,7 @@ class ManifestExecution(unittest.TestCase):
         for patcher in (
             patch.object(cw.ci_git, "Git", LocalGit),
             patch.object(cw.ci_checkout.SourceGit, "transfer", local_transfer),
+            patch.object(cw.ci_git.time, "sleep"),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)

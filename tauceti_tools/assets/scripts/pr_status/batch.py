@@ -420,10 +420,15 @@ def main(argv=None):
             return deferred('batch time budget reached before discovery')
         if core.transport.shared_evidence is not None:
             discovered = iso(dt.datetime.now(dt.timezone.utc))
-            dirty = discovery.discover(core.transport.shared_evidence.state, state, core.transport.policy,
-                                       full=args.all_open and state['active'] is None)
+            direct, broad = discovery.discover(core.transport.shared_evidence.state, state,
+                                               core.transport.policy,
+                                               full=args.all_open and state['active'] is None)
+            log(f"discovered: {len(direct)} PRs with their own activity; {len(broad)} by broad invalidation")
             active = state['active'] or dict(started_at=discovered, pending=[], completed={})
-            active['pending'] = list(dict.fromkeys(args.pr + active['pending'] + dirty
+            # PRs with their own new activity (a review, a build result, a push, a comment)
+            # move ahead of retained work: after a main move the retained queue holds every
+            # open PR, and draining it takes several batches.
+            active['pending'] = list(dict.fromkeys(args.pr + direct + active['pending'] + broad
                                                   + sorted(map(int, state['retry']))))
             active['started_at'] = discovered
             state['active'] = active
@@ -466,26 +471,46 @@ def main(argv=None):
             core.transport.shared_evidence.main_ref()
         stop, failures, deferred_evidence = [], [], []
 
+        def transport_wait():
+            """Seconds until the shared service's transport hold lapses, or None without one."""
+            shared = core.transport.shared_evidence
+            if shared is None:
+                return None
+            return max(0.0, shared.state.transport_hold - time.monotonic())
+
         def one(number):
-            if stop:
-                return
-            if time.monotonic() >= deadline:
-                stop.append(('budget', 'batch time budget reached'))
-                return
-            failed = False
-            checked_from = iso(dt.datetime.now(dt.timezone.utc))
-            try:
-                labels.reconcile(str(number))
-            except (core.RateLimited, Deferred) as exc:
-                stop.append(('quota', str(exc)))
-                return
-            except (Unavailable, PreparationUnavailable) as exc:
-                deferred_evidence.append(number)
-                log(f'PR #{number}: {exc}; pending repair retained')
-                return
-            except Exception as exc:
-                failed = True
-                log(f"PR #{number}: label reconciliation failed: {exc}")
+            while True:
+                if stop:
+                    return
+                if time.monotonic() >= deadline:
+                    stop.append(('budget', 'batch time budget reached'))
+                    return
+                failed = False
+                checked_from = iso(dt.datetime.now(dt.timezone.utc))
+                try:
+                    labels.reconcile(str(number))
+                except (core.RateLimited, Deferred) as exc:
+                    stop.append(('quota', str(exc)))
+                    return
+                except (Unavailable, PreparationUnavailable) as exc:
+                    wait = transport_wait() if getattr(exc, 'reason', '').startswith('transport_') else None
+                    if wait is not None:
+                        # One failed request holds the shared service for 30 seconds. Without
+                        # waiting, every remaining PR fails at once on the hold and the whole
+                        # batch ends having assessed nothing.
+                        if time.monotonic() + wait >= deadline:
+                            stop.append(('transport', str(exc)))
+                            return
+                        log(f'PR #{number}: {exc}; retrying after the {wait:.0f}s transport hold')
+                        time.sleep(wait)
+                        continue
+                    deferred_evidence.append(number)
+                    log(f'PR #{number}: {exc}; pending repair retained')
+                    return
+                except Exception as exc:
+                    failed = True
+                    log(f"PR #{number}: label reconciliation failed: {exc}")
+                break
             with lock:
                 key = str(number)
                 if failed:

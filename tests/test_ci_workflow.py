@@ -508,7 +508,7 @@ class UntrustedValueTests(unittest.TestCase):
                 self.assertRegex(run, re.escape(wrapper) + r'(?:"\$\{time_limit\[@\]\}" .*)?env -i /usr/bin/bwrap')
         # Host steps that print candidate text or read what the sandbox wrote.
         for name, command in (
-            ("Scope guard", "printf '%s\\n' \"$files\""),
+            ("Scope guard", "cat \"$RUNNER_TEMP/scope-files\""),
             ("Import-boundary guard", "grep -rIn"),
             ("Reject option overrides", "python3 gate/scripts/check_source_options.py"),
             ("Preflight exact-candidate import headers", "python3 gate/scripts/check-imports.py"),
