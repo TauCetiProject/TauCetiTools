@@ -16,7 +16,7 @@
 # cwd on entry is the exact immutable candidate checkout.
 #
 # Usage: sandbox-build.sh [PHASE], where PHASE is one of build, audits, module-system, lint-env,
-# lint-style or finish. With a PHASE this runs only that phase, so pr-build.yml can give each
+# lint-style, finish or partial. With a PHASE this runs only that phase, so pr-build.yml can give each
 # phase its own workflow step and a run's current step names its phase. Every step is a separate
 # bwrap invocation with the same mounts and environment, and the phases share state only through
 # the candidate's .lake, as they did within one invocation. Without a PHASE every phase runs in
@@ -29,12 +29,13 @@ set -euxo pipefail
 ulimit -s unlimited 2>/dev/null || ulimit -s "$(ulimit -H -s)" 2>/dev/null || true
 
 PHASES=(build audits module-system lint-env lint-style finish)
+# `partial` runs only when named, after a failed build phase, never in the default sequence.
 if [ "$#" -eq 0 ]; then
   selected=("${PHASES[@]}")
-elif [ "$#" -eq 1 ] && [[ " ${PHASES[*]} " == *" $1 "* ]]; then
+elif [ "$#" -eq 1 ] && [[ " ${PHASES[*]} partial " == *" $1 "* ]]; then
   selected=("$1")
 else
-  echo "usage: sandbox-build.sh [${PHASES[*]}]" >&2
+  echo "usage: sandbox-build.sh [${PHASES[*]} partial]" >&2
   exit 2
 fi
 
@@ -239,6 +240,60 @@ lint_style_phase() {
   bash "$TRUSTED_SCRIPTS/lint-style.sh"
 }
 
+check_cache_layout() {
+  if ! grep -Eq '^[[:space:]]*platformIndependent[[:space:]]*=[[:space:]]*true' lakefile.toml; then
+    echo "lakefile.toml no longer sets platformIndependent = true" >&2
+    exit 1
+  fi
+  if grep -Eq '^[[:space:]]*(fixedToolchain|bootstrap)[[:space:]]*=[[:space:]]*true' lakefile.toml; then
+    echo "lakefile.toml changes the toolchain cache scope" >&2
+    exit 1
+  fi
+}
+
+partial_phase() {
+  # A queue staging build that failed (--fail-fast stops at the first broken module) wrote no output
+  # map, but every module it finished is built and packed. Map those (partial_outputs_map.py: each
+  # module whose trace and packed archive belong together), check every listed archive and output
+  # against its name, dropping and re-mapping any module that differs, and stage the result for the
+  # unaudited scope (pr-build.yml, publish-unaudited-candidate-cache). Nothing here executes candidate
+  # code. A failure only means nothing is published.
+  if [ "${STAGE_LAKE_CACHE:-}" != "1" ] || [ "${IS_BATCH:-}" != "true" ] || [ "$ATTESTED_BUILD" = "1" ]; then
+    echo "::error::the partial phase stages only a failed queue staging build" >&2
+    exit 2
+  fi
+  phase stage-partial
+  check_cache_layout
+  rm -rf .lake/publication-stage
+  rm -f .lake/outputs.jsonl
+  for map_round in 1 2 3; do
+    python3 "$TRUSTED_SCRIPTS/partial_outputs_map.py" . .lake/outputs.jsonl
+    check_status=0
+    python3 "$TRUSTED_SCRIPTS/lake_output_check.py" discard . || check_status=$?
+    case "$check_status" in
+      0) break ;;
+      3)
+        if [ "$map_round" = 3 ]; then
+          echo "::error::outputs still differ from their traces after two re-mappings; nothing is staged" >&2
+          exit 1
+        fi
+        ;;
+      *)
+        echo "::error::the built outputs could not be checked against their traces; nothing is staged" >&2
+        exit 1
+        ;;
+    esac
+  done
+  entries=$(( $(wc -l < .lake/outputs.jsonl) - 1 ))
+  if [ "$entries" -lt 1 ]; then
+    echo "the failed build finished no module whose outputs can be staged"
+    exit 1
+  fi
+  lake cache stage .lake/outputs.jsonl .lake/publication-stage
+  echo "root-package mapping entries of the failed build: $entries"
+  phase end
+}
+
 finish_phase() {
   # Declaration names the PR adds, read from the compiled headers (TauCeti
   # scripts/env-declaration-names.md). The merge queue uses the record to keep two batch-mates
@@ -254,14 +309,7 @@ finish_phase() {
   # map for a fresh, secret-isolated publisher job. Ordinary PRs and installations without upload endpoints leave this disabled.
   if [ "${STAGE_LAKE_CACHE:-}" = "1" ]; then
     phase stage-cache
-    if ! grep -Eq '^[[:space:]]*platformIndependent[[:space:]]*=[[:space:]]*true' lakefile.toml; then
-      echo "lakefile.toml no longer sets platformIndependent = true" >&2
-      exit 1
-    fi
-    if grep -Eq '^[[:space:]]*(fixedToolchain|bootstrap)[[:space:]]*=[[:space:]]*true' lakefile.toml; then
-      echo "lakefile.toml changes the toolchain cache scope" >&2
-      exit 1
-    fi
+    check_cache_layout
 
     lake cache stage .lake/outputs.jsonl .lake/publication-stage
     echo "root-package mapping entries: $(wc -l < .lake/outputs.jsonl)"
@@ -283,5 +331,6 @@ for selected_phase in "${selected[@]}"; do
     lint-env) lint_env_phase ;;
     lint-style) lint_style_phase ;;
     finish) finish_phase ;;
+    partial) partial_phase ;;
   esac
 done

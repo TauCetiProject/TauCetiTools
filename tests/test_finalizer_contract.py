@@ -86,6 +86,8 @@ class PublicationGate(unittest.TestCase):
         stage = next(step for step in steps if step.get("id") == "cache_stage")
         self.assertIn("steps.build.outcome == 'success' ||", stage["if"])
         self.assertIn("env.ATTESTED != 'true' && env.SOURCE_CANDIDATE != 'true' && steps.sandbox_build.outcome == 'success' && steps.sandbox_finish.outcome == 'success'", stage["if"])
+        # A failed build stages what it finished, through the `partial` phase, for the same scope.
+        self.assertIn("env.ATTESTED != 'true' && env.SOURCE_CANDIDATE != 'true' && steps.sandbox_partial.outcome == 'success'", stage["if"])
         self.assertEqual(stage["env"]["AUDITED"], "${{ steps.build.outcome == 'success' && 'true' || 'false' }}")
         self.assertIn('audited=%s', stage["run"])
         build = next(step for step in steps if step.get("id") == "build")
