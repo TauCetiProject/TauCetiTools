@@ -183,18 +183,26 @@ async function unchanged(f){
  const record=JSON.parse((await f.store.exec("SELECT data FROM resources WHERE kind='pr' AND id=?",n)).one().data);delete record.__tauceti_received_at;
  f.state.env={...f.state.env,INSTALLATIONS:{idFromName:id=>id,get:()=>({fetch:async()=>Response.json({data:record,api:'core'})})}};
  return async()=>{
-  const revision=await f.state.revision(),refreshed=await f.state.refreshPR({repository:'org/repo',number:50419,expected_head:newHead});
+  const revision=await f.state.revision(),before=(await f.store.exec("SELECT data FROM resources WHERE kind='pr' AND id=?",n)).one().data;
+  const refreshed=await f.state.refreshPR({repository:'org/repo',number:50419,expected_head:newHead});
   assert.equal(refreshed.outcome,'refreshed');assert.equal(await stored(f),newHead);assert.ok(await f.state.revision()>revision);
+  assert.equal((await f.store.exec("SELECT data FROM resources WHERE kind='pr' AND id=?",n)).one().data,before,'the PR record itself is unchanged');
  };
 }
 
 test('a refresh that leaves the PR record unchanged retires the cached survey response',async()=>{
- const f=await fixture();try{
-  await strand(f);const refresh=await unchanged(f);
-  assert.equal(await http(f),oldHead);age(f);assert.equal(await http(f),oldHead);
-  await refresh();
-  assert.equal(await http(f),newHead);
- }finally{await f.close();}
+ // A fresh entry is reusable within the ten-second aggregate grace even after
+ // the revision moves; an aged one only while the revision is unchanged.
+ for(const aged of [false,true]){
+  const f=await fixture();try{
+   await strand(f);const refresh=await unchanged(f);
+   const etag=async()=>(await f.state.fetch(new Request('https://internal/query',{method:'POST',body:JSON.stringify({repository:'org/repo',operation:'survey',args:{numbers:n}})}))).headers.get('etag');
+   assert.equal(await http(f),oldHead);if(aged){age(f);assert.equal(await http(f),oldHead);}const served=await etag();
+   await refresh();
+   assert.equal(await http(f),newHead,'aged: '+aged);
+   assert.notEqual(await etag(),served,'a conditional request must not keep the obsolete survey');
+  }finally{await f.close();}
+ }
 });
 
 test('a survey read in flight across the recovery cannot repopulate a reusable response',async()=>{

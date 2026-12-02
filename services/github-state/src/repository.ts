@@ -2514,9 +2514,8 @@ export class RepositoryState extends DurableObject<Env> {
         if(await this.meta('survey_recheck_version')!==1)await this.atomic(async state=>{
           if(await state.meta('survey_recheck_version')===1)return;
           const open=`FROM members m ${collectionJoin(state.store)} survey_state s ON s.number=m.id WHERE m.collection=?`,key=queryKey({operation:'open_prs'});
-          // These PRs stop serving their stored projection, without a new
-          // revision: retire cached survey responses once this commits.
-          // Advance the revision too, so conditional requests get the new body.
+          // These PRs stop serving their stored projection: advance the revision
+          // (the survey ETag) and retire cached survey responses once this commits.
           for(const row of (await state.store.exec<any>('SELECT m.id '+open,key)).toArray()){state.prQueriesChanged.add(String(row.id));await state.nextRevision('survey',String(row.id));}
           await state.store.exec('INSERT OR IGNORE INTO survey_dirty SELECT m.id '+open,key);
           await state.setMeta('survey_recheck_version',1);
