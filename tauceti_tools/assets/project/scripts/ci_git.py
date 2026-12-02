@@ -235,17 +235,26 @@ def run_process_group(command, env, timeout):
     try:
         output, error = process.communicate(timeout=timeout)
     except BaseException as interrupted:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        output, error = process.communicate()
+        output, error = stop_process_group(process)
         if isinstance(interrupted, subprocess.TimeoutExpired):
             raise subprocess.TimeoutExpired(command, timeout, output=output, stderr=error) from None
         raise
     if process.returncode:
         raise subprocess.CalledProcessError(process.returncode, command, output, error)
     return subprocess.CompletedProcess(command, 0, output, error)
+
+
+def stop_process_group(process):
+    """SIGTERM first, so Git's handlers remove its ref and shallow lock files before a retry."""
+    for stop, grace in ((signal.SIGTERM, 5), (signal.SIGKILL, None)):
+        try:
+            os.killpg(process.pid, stop)
+        except ProcessLookupError:
+            pass
+        try:
+            return process.communicate(timeout=grace)
+        except subprocess.TimeoutExpired:
+            continue
 
 
 @contextmanager

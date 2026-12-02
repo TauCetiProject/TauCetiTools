@@ -148,6 +148,27 @@ class CiGitTests(unittest.TestCase):
         self.assertEqual(transfer.call_count, 3)
         self.assertEqual(sleep.call_count, 2)
 
+    def test_failed_identity_fetch_is_retried_and_then_fails_closed(self):
+        real = ci_git.run_process_group
+        calls = []
+
+        def fail_once(command, env, timeout):
+            calls.append(command)
+            if len(calls) == 1:
+                raise subprocess.CalledProcessError(128, command, b"", b"HTTP 502")
+            return real(command, env, timeout)
+
+        with patch.object(ci_git, "run_process_group", side_effect=fail_once), \
+                patch.object(ci_git.time, "sleep"), patch("sys.stderr") as stderr:
+            self.assertEqual(self.resolve()["base_sha"], self.tip)
+        written = "".join(call.args[0] for call in stderr.write.call_args_list)
+        self.assertIn("fetch attempt 1/3 exited 128; retrying", written)
+        self.assertNotIn("HTTP 502", written)
+        with patch.object(ci_git.time, "sleep") as sleep, patch("sys.stderr"), \
+                self.assertRaises(subprocess.CalledProcessError):
+            self.resolve(head="0" * 39 + "1", store=self.root / "missing.git")
+        self.assertEqual(sleep.call_count, 2)
+
     def test_fetch_deadline_stops_the_whole_process_group(self):
         marker = self.root / "child.pid"
         script = ("import subprocess, sys\n"
@@ -155,16 +176,15 @@ class CiGitTests(unittest.TestCase):
                   f"open({str(marker)!r}, 'w').write(str(child.pid))\n"
                   "child.wait()\n")
         with self.assertRaises(subprocess.TimeoutExpired):
-            ci_git.run_process_group([sys.executable, "-c", script], dict(os.environ), 2)
+            ci_git.run_process_group([sys.executable, "-c", script], dict(os.environ), 5)
         child = int(marker.read_text())
-        for _ in range(50):
+        for _ in range(100):
             try:
                 os.kill(child, 0)
-            except ProcessLookupError:
-                break
-            # A killed child stays a zombie until init reaps it; that is not running.
-            status = Path(f"/proc/{child}/stat")
-            if status.exists() and status.read_text().split(")")[-1].split()[0] == "Z":
+                # A stopped child stays a zombie until init reaps it; that is not running.
+                if Path(f"/proc/{child}/stat").read_text().split(")")[-1].split()[0] == "Z":
+                    break
+            except (ProcessLookupError, FileNotFoundError):
                 break
             time.sleep(0.1)
         else:
