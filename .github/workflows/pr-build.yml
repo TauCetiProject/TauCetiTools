@@ -980,13 +980,27 @@ jobs:
 
       # Capture B once: both forward-bump policy and ordinary PR integration use this
       # immutable checkout. Main advancing later does not restart or invalidate this run.
+      #
+      # Both trusted checkouts are sparse: their working trees hold only the files read from
+      # them, and their .git (HEAD, index and objects, through the alternate to the job's source
+      # store) is complete. Readers of B's working tree: the bump validators and both
+      # attestations (the four Lake configuration files below), the pin comparison
+      # (lake-manifest.json, lean-toolchain) and the shim ratchet (the registry here, plus the
+      # sources it lists, which the shim step adds with `ci_checkout.py widen`). The dot-notation
+      # lint reads B's sources from Git objects (`--base-source-git`). The integration and the
+      # sandbox mounts use only base/.git. The merge base's working tree is read only by the
+      # attestation and the bump validators, for the four Lake configuration files. A file
+      # listed here that the commit lacks stays absent, exactly as in a complete checkout.
+      # Skipping the rest saves two full source trees (about 50,000 files each) per job.
       - name: Checkout current base policy input (trusted)
         if: ${{ env.INFRA != '1' }}
         env:
           SOURCE_COMMIT: ${{ steps.pr.outputs.base_sha }}
         run: |
           python3 gate/scripts/ci_checkout.py materialize --workspace "$GITHUB_WORKSPACE" \
-            --role base --commit "$SOURCE_COMMIT"
+            --role base --commit "$SOURCE_COMMIT" \
+            --path lakefile.toml --path lakefile.lean --path lake-manifest.json --path lean-toolchain \
+            --path "$LEAN_ROOT/mathlib-shims.json"
 
       - name: Checkout the PR merge base (trusted historical configuration)
         if: ${{ env.INFRA != '1' }}
@@ -994,7 +1008,8 @@ jobs:
           SOURCE_COMMIT: ${{ steps.pr.outputs.mergebase }}
         run: |
           python3 gate/scripts/ci_checkout.py materialize --workspace "$GITHUB_WORKSPACE" \
-            --role mergebase --commit "$SOURCE_COMMIT"
+            --role mergebase --commit "$SOURCE_COMMIT" \
+            --path lakefile.toml --path lakefile.lean --path lake-manifest.json --path lean-toolchain
 
       # `.lake` sits inside a checkout whose contents the candidate controls, and a symlink
       # committed there gets followed by everything that later writes to that path, each of
@@ -1279,6 +1294,18 @@ jobs:
           base_shims="$RUNNER_TEMP/base-mathlib-shims.json"
           if [ -f "base/$LEAN_ROOT/mathlib-shims.json" ]; then
             cp "base/$LEAN_ROOT/mathlib-shims.json" "$base_shims"
+            # The sparse B checkout holds the registry but not its sources. The ratchet reads
+            # B's copy of sources the registry lists (only those, all under the library), so add
+            # exactly those paths from B's commit; any path that is not plain adds all of
+            # $LEAN_ROOT/ instead. A listed path B lacks stays absent, as in a full checkout.
+            mapfile -d '' -t shim_sources < <(jq -j 'if type == "array" then .[] | objects
+              | .sources | arrays | .[] | strings | . + "\u0000" else empty end' "$base_shims")
+            if [ "${#shim_sources[@]}" -gt 0 ]; then
+              widen=()
+              for source in "${shim_sources[@]}"; do widen+=("--path=$source"); done
+              python3 gate/scripts/ci_checkout.py widen --workspace "$GITHUB_WORKSPACE" --role base \
+                --fallback "$LEAN_ROOT" "${widen[@]}"
+            fi
             echo "BASE_SHIM_REGISTRY=$base_shims" >> "$GITHUB_ENV"
             echo "BASE_SHIM_ROOT=$(realpath base)" >> "$GITHUB_ENV"
             echo "SHIM_CHECK=1" >> "$GITHUB_ENV"
@@ -1599,7 +1626,7 @@ jobs:
             --baseline gate/scripts/lint-dot-notation-baseline.txt \
             --mathlib-root pr/.lake/packages/mathlib/Mathlib \
             --source-root "pr/$LEAN_ROOT" \
-            ${DOT_ONLY_MODULES:+--only-modules "$DOT_ONLY_MODULES" --base-source-root "base/$LEAN_ROOT"} || rc=$?
+            ${DOT_ONLY_MODULES:+--only-modules "$DOT_ONLY_MODULES" --base-source-git base} || rc=$?
           # Exit 1 reports new findings; 2 means the lint could not run.
           if [ "$rc" = 1 ]; then echo "SOURCE_REJECTED=1" >> "$GITHUB_ENV"; fi
           exit "$rc"
