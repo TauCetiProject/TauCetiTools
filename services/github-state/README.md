@@ -110,6 +110,15 @@ Cron and repair selection do not await optional housekeeping. Stored reads can
 derive dirty survey projections from current fragments while the cache catches
 up. SQLite retains its foreground expiry path for local storage recovery.
 
+A survey cache write derives the projection again inside the transaction that
+clears the PR's dirty mark; it never stores a value a read derived earlier.
+Writers are serialized, so a comment that lands meanwhile is either in that
+projection or marks the PR dirty again after it. Earlier versions stored the
+read's value, which could predate a newer comment. Once per repository (meta key
+`survey_recheck_version`), maintenance therefore marks every open PR's stored
+projection dirty: one left stale that way is served from current fragments at
+once and rebuilt with the other dirty projections, 20 per pass.
+
 Cloudflare bills Durable Object SQLite per row read and written, counting each
 index entry an update touches even when the stored values do not change. On
 SQLite, re-enqueueing an existing job, repeating a webhook's repair request,
@@ -460,7 +469,8 @@ dispatch, including concurrent jobs with identical operation/page metadata.
 Authenticated consumers can report a selected-head contradiction with `POST /v1/refresh-pr`
 and `{repository, number, expected_head, observed_head?}`. The service coalesces concurrent
 requests for the same PR, performs one installation-owned full read, and commits the canonical
-PR, survey inventory and affected coverage before reporting `outcome: refreshed`. If the
+PR, survey inventory and affected coverage before reporting `outcome: refreshed`. The same
+transaction re-derives the PR's survey review facts from its stored comments. If the
 stored head already differs from the reported expectation, `outcome: already-changed` returns
 that committed record without claiming a new validation. Re-select work from current facts;
 a successful refresh does not prevent a later push.
