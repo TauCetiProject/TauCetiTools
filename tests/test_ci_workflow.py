@@ -750,6 +750,19 @@ class SetupFailureTests(unittest.TestCase):
         self.assertEqual((state, desc), ("failure", "build not run \u2014 runner setup failed (Mathlib fetch)"))
         self.assertFalse(desc.startswith(INFRASTRUCTURE_DESCRIPTIONS))
 
+    def test_a_candidate_rejected_before_the_setup_failure_keeps_its_verdict(self):
+        # The source guards and the shim metadata check run before the toolchain and cache downloads.
+        for failed in ("Lean toolchain install", "Mathlib fetch", "Lake cache fetch"):
+            with self.subTest(failed=failed):
+                self.assertEqual(self.verdict(1, SETUP_FAILED=failed, SHIM_COVERAGE_OUTCOME="failure"),
+                                 ("failure", "shim expiry metadata invalid \u2014 see failed checker step"))
+                self.assertEqual(self.verdict(1, SETUP_FAILED=failed, SHIM_COVERAGE_RC="1"),
+                                 ("failure", "shim expiry metadata invalid \u2014 see failed checker step"))
+                self.assertEqual(self.verdict(1, SETUP_FAILED=failed, SOURCE_REJECTED="1"),
+                                 ("failure", "a pre-build source check failed; see the failed guard step"))
+                self.assertEqual(self.verdict(1, SETUP_FAILED=failed, SOURCE_REJECTED="1", IS_BATCH="true"),
+                                 ("failure", "a pre-build source check failed; see the failed guard step"))
+
     def test_without_a_setup_failure_the_verdicts_are_unchanged(self):
         from tauceti_tools.self_tested import CUT_OFF_DESCRIPTION
         self.assertEqual(self.verdict(0), ("failure", CUT_OFF_DESCRIPTION))

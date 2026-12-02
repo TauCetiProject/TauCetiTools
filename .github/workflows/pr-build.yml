@@ -2342,6 +2342,14 @@ jobs:
           # even though the build was skipped. A guard that could not run stays infrastructure.
           source_check=success
           if [ "${SOURCE_REJECTED:-}" = 1 ]; then source_check=failure; fi
+          # The shim metadata check, like the source guards, runs before the toolchain and cache
+          # downloads, so its rejection is decided even when a later setup step fails.
+          shim_coverage_failed=0
+          if { [ -n "${SHIM_COVERAGE_RC:-}" ] && [ "${SHIM_COVERAGE_RC:-}" != "0" ]; } \
+             || [ "$SHIM_COVERAGE_OUTCOME" = "failure" ]; then shim_coverage_failed=1; fi
+          # A setup failure is the verdict only when no check that did run rejected the candidate.
+          setup_failed=
+          if [ "$source_check" != failure ] && [ "$shim_coverage_failed" != 1 ]; then setup_failed="${SETUP_FAILED:-}"; fi
 
           # build: the actionable exact-candidate verdict consumed by the autonomous bump/fix-ci
           # workers. It includes the sandboxed build plus shim metadata and exact-expiry failures,
@@ -2360,13 +2368,13 @@ jobs:
             state=failure; desc="build not run — see the scope check"
           elif [ "$SOURCE_FETCH_OUTCOME" = "failure" ]; then
             state=failure; desc="build not run — complete source fetch failed; re-run pr-build"
-          elif [ -n "${SETUP_FAILED:-}" ] && [ "${IS_BATCH:-}" != "true" ]; then
+          elif [ -n "$setup_failed" ] && [ "${IS_BATCH:-}" != "true" ]; then
             # ci_recovery.py and self_tested.py match this description word for word, like the thread
             # failure below. It precedes the identity check because elan and bwrap install before the
             # tested identity is recorded, so the identity branch would report a cut-off build.
             state=failure; desc="infrastructure failure: a runner setup step failed; CI recovery retries once"
-          elif [ -n "${SETUP_FAILED:-}" ]; then
-            state=failure; desc="build not run — runner setup failed ($SETUP_FAILED)"
+          elif [ -n "$setup_failed" ]; then
+            state=failure; desc="build not run — runner setup failed ($setup_failed)"
           elif [ "$identity_ok" != 1 ]; then
             state=failure; desc="build not run — tested H/B/T identity missing or invalid"
           elif [ "$IMPORT_HEADERS_OUTCOME" = "failure" ]; then
@@ -2387,9 +2395,7 @@ jobs:
             state=failure; desc="infrastructure failure: the build ran past the hosted runner time limit; CI recovery retries once"
           elif [ "$BUILD_OUTCOME" = "failure" ]; then
             state=failure; desc="sandboxed build, audit, or simp-NF lint failed"
-          elif { [ -n "${SHIM_COVERAGE_RC:-}" ] \
-                 && [ "${SHIM_COVERAGE_RC:-}" != "0" ]; } \
-               || [ "$SHIM_COVERAGE_OUTCOME" = "failure" ]; then
+          elif [ "$shim_coverage_failed" = 1 ]; then
             state=failure; desc="shim expiry metadata invalid — see failed checker step"
           elif [ "${SHIM_EXPIRY_RC:-}" = "3" ]; then
             state=failure; desc="Mathlib replacements landed — autonomous shim migration required"
