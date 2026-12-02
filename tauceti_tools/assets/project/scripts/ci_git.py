@@ -13,14 +13,22 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 
 PINS = ("lake-manifest.json", "lean-toolchain")
+GIT_TIMEOUT = 120
+# An identity fetch normally takes seconds, but a host's connection to GitHub can
+# stall with no output. Retry such a transfer like actions/checkout does: three
+# tries with 10-20 seconds of jitter, each with its own deadline.
+FETCH_ATTEMPTS = 3
 
 
 def sha(value):
@@ -134,7 +142,7 @@ class Git:
 
     def run(self, *args, check=True, input=None):
         return subprocess.run(self.command + list(args), env=self.env, check=check, input=input,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=GIT_TIMEOUT)
 
     def branch(self, value):
         # Branches must be full ordinary branch names, never revisions, refspecs,
@@ -146,9 +154,28 @@ class Git:
             raise ValueError("invalid branch name")
         return ref
 
-    def fetch(self, url, references):
-        self.run("fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--filter=tree:0",
-                 url, *(f"+{source}:{destination}" for source, destination in references))
+    def fetch(self, url, references, *, attempts=FETCH_ATTEMPTS):
+        """Fetch the named refs, retrying a failed or stalled transfer.
+
+        Each attempt requests the same refspecs into the same refs; callers read
+        and verify the refs only after one attempt succeeds, so a retry never
+        changes which identities are checked.
+        """
+        if attempts < 1:
+            raise ValueError("fetch attempts must be positive")
+        command = self.command + ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--filter=tree:0",
+                                  url, *(f"+{source}:{destination}" for source, destination in references)]
+        for attempt in range(1, attempts + 1):
+            try:
+                return run_process_group(command, self.env, GIT_TIMEOUT)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                if attempt == attempts:
+                    raise
+                # Never replay remote stderr: it could contain credentials.
+                reason = (f"exceeded its {GIT_TIMEOUT}-second deadline" if isinstance(error, subprocess.TimeoutExpired)
+                          else f"exited {error.returncode}")
+                print(f"ci-git: fetch attempt {attempt}/{attempts} {reason}; retrying", file=sys.stderr, flush=True)
+                time.sleep(random.randint(10, 20))
 
     def commit(self, value):
         sha(value)
@@ -201,6 +228,35 @@ def resolve(repository, head_repository, head, base_ref, store, *, staging_ref=N
                 "staging_sha": actual_head if staging_ref is not None else ""}
 
 
+def run_process_group(command, env, timeout):
+    """Run a network Git command; on its deadline, stop git-remote-https and index-pack too."""
+    process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               start_new_session=True)
+    try:
+        output, error = process.communicate(timeout=timeout)
+    except BaseException as interrupted:
+        output, error = stop_process_group(process)
+        if isinstance(interrupted, subprocess.TimeoutExpired):
+            raise subprocess.TimeoutExpired(command, timeout, output=output, stderr=error) from None
+        raise
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, command, output, error)
+    return subprocess.CompletedProcess(command, 0, output, error)
+
+
+def stop_process_group(process):
+    """SIGTERM first, so Git's handlers remove its ref and shallow lock files before a retry."""
+    for stop, grace in ((signal.SIGTERM, 5), (signal.SIGKILL, None)):
+        try:
+            os.killpg(process.pid, stop)
+        except ProcessLookupError:
+            pass
+        try:
+            return process.communicate(timeout=grace)
+        except subprocess.TimeoutExpired:
+            continue
+
+
 @contextmanager
 def object_reader(checkout):
     objects = (Path(checkout) / ".git/objects").resolve(strict=True)
@@ -217,7 +273,7 @@ def repository_reader(repository):
     """
     objects = subprocess.run(
         ["git", "-C", str(repository), "rev-parse", "--path-format=absolute", "--git-path", "objects"],
-        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120,
+        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=GIT_TIMEOUT,
     ).stdout.decode().strip()
     with tempfile.TemporaryDirectory(prefix="ci-git-read-") as directory:
         yield Git(Path(directory) / "repo.git", directory, objects=Path(objects).resolve(strict=True))
@@ -799,7 +855,7 @@ def main():
     except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         # Do not print network stderr or the environment: either could contain
         # credentials. Local identity diagnostics above are safe and actionable.
-        diagnostic = ("Git operation exceeded its 120-second deadline" if isinstance(error, subprocess.TimeoutExpired)
+        diagnostic = (f"Git operation exceeded its {GIT_TIMEOUT}-second deadline" if isinstance(error, subprocess.TimeoutExpired)
                       else f"Git operation exited {error.returncode}" if isinstance(error, subprocess.CalledProcessError) else str(error))
         parser.exit(1, f"ci-git: {diagnostic}\n")
 
