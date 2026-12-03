@@ -46,6 +46,21 @@ const PUBLICATION_ITEMS=8,PUBLICATION_BYTES=256*1024,PUBLICATION_ROWS=128;
 // count limit alone kept up to 16 such pages, most unreachable, in the one
 // object's 128 MB isolate. Discovery reuse lasts 10 s, so a few pages suffice.
 const QUERY_CACHE_BYTES=8*1024*1024;
+// Survey and open_prs first pages each decode the whole open-PR inventory, a
+// few tens of MB of live objects per build. At most this many run at once, in
+// arrival order; each variant (cache, query and coverage) has at most one
+// running build and one queued follow-up.
+const INVENTORY_BUILDS=2;
+// A request may join a running build of its variant that began up to this long
+// ago even if a webhook-driven PR epoch change happened since. Fenced changes
+// (survey projection replacements, a /refresh-pr reply) always force a build
+// that begins after them.
+const INVENTORY_SHARE_MS=10000;
+// Continuation pages stored as the exact response body, with their validation
+// fields in R2 custom metadata, are streamed without decoding.
+const PAGE_FORMAT='page-v2';
+const sha256Hex=async(text:string)=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text))),b=>b.toString(16).padStart(2,'0')).join('');
+interface InventoryFlight {promise:Promise<Result>;started?:number;epoch?:number}
 // Historical associations are retained in head_prs. An open PR keeps only its
 // current head active; unknown head data must never retire a status obligation.
 const statusHeadDormant=(state:unknown,head:unknown,sha:string):boolean=>state==='CLOSED' || state==='MERGED'
@@ -80,6 +95,10 @@ const activityGitFingerprint=(p:any)=>JSON.stringify([2,p.headRefOid,p.baseRefOi
 const ACTIVITY_LOC_CACHE_QUERY='SELECT data FROM activity_loc_cache WHERE number=? AND fingerprint IN (?,?)';
 const ACTIVITY_REVIEW_QUERY="SELECT f.data FROM survey_fragments f JOIN members m ON m.id=f.id AND m.collection=? WHERE f.kind='issue_comments' AND f.parent=?";
 const cursorKey=(repo:string,id:string,offset:number)=>`cursors/${repo}/${id}/${offset}.json`;
+// Continuation pages keep their snapshot's revision and timestamps; survey
+// pages carry no coordination markers on the wire.
+const continuationPage=(q:Query,result:Result):Result=>q.operation==='survey' && Array.isArray(result.data)
+  ? {...result,data:result.data.map(row=>({...row,review:{...row.review,markers:[]}}))}:result;
 function coordinationWindows(history:any,now:number):any {
   if(!history)return null;
   const windows:any={};
@@ -101,10 +120,16 @@ export class RepositoryState extends DurableObject<Env> {
   private [ACTIVITY_CLOCK]?:number;
   private inflightQueries=new Map<string,Promise<Result>>();
   private r2Counters=bucketCounters();
-  private publicCompletedQueries=new Map<string,{result:Result,expires:number,built:number,bytes?:number}>();
-  private completedQueries=new Map<string,{result:Result,expires:number,built:number,bytes?:number}>();
+  private publicCompletedQueries=new Map<string,{result:Result,expires:number,built:number,epoch?:number,bytes?:number}>();
+  private completedQueries=new Map<string,{result:Result,expires:number,built:number,epoch?:number,bytes?:number}>();
   private prQueryEpoch=0;
+  // The PR epoch of the latest fenced change; builds begun at an earlier epoch
+  // are never shared across epochs after it.
+  private prQueryFence=0;
   private prQueriesChanged=new Set<string>();
+  private prQueriesFenced=false;
+  private inventoryFlights=new Map<string,{current:InventoryFlight,next?:InventoryFlight}>();
+  private inventorySlots={active:0,waiting:[] as (()=>void)[]};
   private prQueryEpochs=new Map<string,number>();
   private prRefreshes=new Map<number,Promise<any>>();
   private alarmFlight?:Promise<void>;
@@ -421,7 +446,7 @@ export class RepositoryState extends DurableObject<Env> {
       const result=await this.store.transaction(async store=>{
         scoped=Object.create(this) as RepositoryState;
         const buffered=store.backend==='postgres'?new BufferedStore(store):undefined;
-        scoped!.store=buffered || store;scoped!.revisionState={};scoped!.readScope=false;scoped!.readRevision=undefined;scoped!.repositoryMemo=undefined;scoped!.pendingChanges=store.backend==='postgres'?[]:undefined;scoped!.prQueriesChanged=new Set();
+        scoped!.store=buffered || store;scoped!.revisionState={};scoped!.readScope=false;scoped!.readRevision=undefined;scoped!.repositoryMemo=undefined;scoped!.pendingChanges=store.backend==='postgres'?[]:undefined;scoped!.prQueriesChanged=new Set();scoped!.prQueriesFenced=false;
         const result=await apply(scoped!);
         if(purpose==='repair' || purpose==='publication')renewed=await scoped!.renewRepairLeases();
         await scoped!.flushChanges();await buffered?.flush();return result;
@@ -430,7 +455,7 @@ export class RepositoryState extends DurableObject<Env> {
       for(const row of renewed){const current=this.owner.repairCoordinator?.owned.get(row.key);if(current?.lease_id===row.lease_id)current.lease_until=row.lease_until;}
       this.owner.renewedLeases+=renewed.length;
       if(scoped?.repositoryMemo!==undefined)this.repositoryMemo=scoped.repositoryMemo;
-      if(scoped?.prQueriesChanged.size){this.owner.prQueryEpoch++;for(const id of scoped.prQueriesChanged)this.owner.prQueryEpochs.set(id,this.owner.prQueryEpoch);}
+      if(scoped?.prQueriesChanged.size){this.owner.prQueryEpoch++;for(const id of scoped.prQueriesChanged)this.owner.prQueryEpochs.set(id,this.owner.prQueryEpoch);if(scoped.prQueriesFenced)this.owner.prQueryFence=this.owner.prQueryEpoch;}
       return result;
     }catch(error){this.revisionState.value=undefined;throw error;}finally{this.mutationState.active--;}
   }
@@ -799,7 +824,7 @@ export class RepositoryState extends DurableObject<Env> {
     // Reads serve a clean PR's stored projection. Replacing it changes what
     // surveys serve: advance the revision (the survey ETag) and retire cached
     // survey responses once this commits.
-    if(clean && prior.toArray()[0]?.data!==data){this.prQueriesChanged.add(number);await this.nextRevision('survey',number);}
+    if(clean && prior.toArray()[0]?.data!==data){this.prQueriesChanged.add(number);this.prQueriesFenced=true;await this.nextRevision('survey',number);}
     await this.store.batch([
       {sql:'INSERT INTO survey_state VALUES(?,?,?) ON CONFLICT(number) DO UPDATE SET data=excluded.data,revision=excluded.revision',bindings:[number,data,await this.revision()]},
       {sql:'DELETE FROM survey_dirty WHERE number=?',bindings:[number]}
@@ -1413,11 +1438,14 @@ export class RepositoryState extends DurableObject<Env> {
         pages.push({offset,page});
         offset+=Array.isArray(page.data)?page.data.length:0;
       }
-      const pending=pages.slice(1);
+      const pending=pages.slice(1),keyHash=await sha256Hex(key);
+      // Each object is the exact continuation response body; the fields that
+      // validate it are metadata, so a continuation read streams it unparsed.
       const upload=async()=>{
         for (let next=pending.shift();next;next=pending.shift()) {
-          const body=JSON.stringify({repository:repo,key,allow_observed:Boolean(q.allow_observed),expires,result:next.page});
-          await this.env.ARCHIVE.put(cursorKey(repo,id,next.offset),body,{customMetadata:{kind:'cursor',expires:String(expires+60000)}});
+          const page=continuationPage(q,next.page);
+          await this.env.ARCHIVE.put(cursorKey(repo,id,next.offset),JSON.stringify(page),{customMetadata:{kind:'cursor',expires:String(expires+60000),
+            format:PAGE_FORMAT,repository:repo,key_sha256:keyHash,allow_observed:String(Boolean(q.allow_observed)),page_expires:String(expires),revision:String(page.revision),coverage:page.coverage || 'unknown'}});
         }
       };
       await this.repairAll(Array.from({length:Math.min(CURSOR_UPLOADS,pending.length)},upload));
@@ -1452,7 +1480,13 @@ export class RepositoryState extends DurableObject<Env> {
     const match=cursor.match(/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([1-9][0-9]{0,8})$/);
     const object=match?await this.env.ARCHIVE.get(cursorKey(repo,match[1],Number(match[2]))):null;
     let payload:any;
-    if(object) {
+    if(object?.customMetadata?.format===PAGE_FORMAT) {
+      const meta=object.customMetadata;
+      if(meta.repository!==repo || !(Number(meta.page_expires)>now)){await object.body?.cancel();return this.unavailable(q,'cursor_expired');}
+      if(meta.key_sha256!==await sha256Hex(key)){await object.body?.cancel();return this.unavailable(q,'cursor_query_mismatch');}
+      if(meta.allow_observed!==String(Boolean(q.allow_observed))){await object.body?.cancel();return this.unavailable(q,'cursor_coverage_mismatch');}
+      return await object.json() as Result;
+    }else if(object) {
       payload=await object.json();
       if(payload.repository!==repo || !(payload.expires>now))return this.unavailable(q,'cursor_expired');
     }else {
@@ -1466,14 +1500,61 @@ export class RepositoryState extends DurableObject<Env> {
     if (Boolean(payload.allow_observed)!==Boolean(q.allow_observed)) return (await this.unavailable(q,'cursor_coverage_mismatch'));
     // HTTP cursors and migration shadow reads share this path. Retained pages
     // keep their original revision/timestamps; only the wire DTO is normalized.
-    const compatible=(result:Result):Result=>q.operation==='survey' && Array.isArray(result.data)
-      ? {...result,data:result.data.map(row=>({...row,review:{...row.review,markers:[]}}))}:result;
+    const compatible=(result:Result):Result=>continuationPage(q,result);
     if (payload.result?.data!==undefined) return compatible(payload.result);
     // Existing ten-minute cursors survive a rolling deployment. Only an offset
     // inside the stored snapshot can continue it; never fabricate an empty page.
     const legacy=cursor.match(/^([^:]+):([1-9][0-9]{0,8})$/),offset=Number(legacy?.[2]),id=legacy?.[1] || '';
     if (!legacy || !Array.isArray(payload.rows) || offset>=payload.rows.length) return (await this.unavailable(q,'cursor_invalid'));
     return compatible(this.page(payload.result,payload.rows,id,offset));
+  }
+  // A valid stored continuation page streamed as its stored bytes. Anything
+  // else (older formats, SQL cursors, expiry or mismatch) takes continuation(),
+  // which parses and reports the precise reason.
+  async streamedContinuation(q:Query):Promise<{body:ReadableStream,revision:number,coverage:string}|undefined> {
+    const match=q.cursor!.match(/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([1-9][0-9]{0,8})$/);
+    if(!match)return undefined;
+    const repo=(await this.meta('repository'))?.id;
+    if(!repo)return undefined;
+    const object=await this.env.ARCHIVE.get(cursorKey(repo,match[1],Number(match[2])));
+    if(!object)return undefined;
+    const meta=object.customMetadata,revision=Number(meta?.revision);
+    if(meta?.format!==PAGE_FORMAT || meta.repository!==repo || !(Number(meta.page_expires)>Date.now()) || meta.key_sha256!==await sha256Hex(queryKey(q))
+      || meta.allow_observed!==String(Boolean(q.allow_observed)) || !Number.isSafeInteger(revision) || !object.body){await object.body?.cancel();return undefined;}
+    return {body:object.body,revision,coverage:meta.coverage || 'unknown'};
+  }
+  // One build per inventory variant at a time, shared by every request that
+  // may use it: a build not yet begun, or one begun at the current PR epoch,
+  // or one begun at most INVENTORY_SHARE_MS ago with no fenced change since.
+  // Other requests share one follow-up build that begins after the running
+  // one settles, so it reflects every change committed before they arrived.
+  inventoryFlight(variant:string,build:()=>Promise<Result>):InventoryFlight {
+    const owner=this.owner,flights=owner.inventoryFlights,entry=flights.get(variant),now=Date.now();
+    const shareable=(f:InventoryFlight)=>f.started===undefined || f.epoch===owner.prQueryEpoch
+      || f.epoch!>=owner.prQueryFence && now-f.started<=INVENTORY_SHARE_MS;
+    if(entry && shareable(entry.current))return entry.current;
+    if(entry?.next)return entry.next;
+    const flight:InventoryFlight={promise:undefined as any},after=entry?.current.promise;
+    flight.promise=(async()=>{
+      try {
+        if(after)await after.catch(()=>{});
+        const release=await owner.inventorySlot();
+        try {flight.started=Date.now();flight.epoch=owner.prQueryEpoch;return await build();}
+        finally {release();}
+      } finally {
+        const current=flights.get(variant);
+        if(current?.current===flight) {if(current.next)flights.set(variant,{current:current.next});else flights.delete(variant);}
+      }
+    })();
+    if(entry)entry.next=flight;else flights.set(variant,{current:flight});
+    return flight;
+  }
+  async inventorySlot():Promise<()=>void> {
+    const slots=this.owner.inventorySlots;
+    if(slots.active<INVENTORY_BUILDS)slots.active++;
+    else await new Promise<void>(resolve=>slots.waiting.push(resolve));
+    let released=false;
+    return ()=>{if(released)return;released=true;const next=slots.waiting.shift();if(next)next();else slots.active--;};
   }
   page(result:Result,rows:any[],id:string,offset:number): Result {
     // Keep the number of client round trips bounded as inventories grow.
@@ -2522,7 +2603,7 @@ export class RepositoryState extends DurableObject<Env> {
           const open=`FROM members m ${collectionJoin(state.store)} survey_state s ON s.number=m.id WHERE m.collection=?`,key=queryKey({operation:'open_prs'});
           // These PRs stop serving their stored projection: advance the revision
           // (the survey ETag) and retire cached survey responses once this commits.
-          for(const row of (await state.store.exec<any>('SELECT m.id '+open,key)).toArray()){state.prQueriesChanged.add(String(row.id));await state.nextRevision('survey',String(row.id));}
+          for(const row of (await state.store.exec<any>('SELECT m.id '+open,key)).toArray()){state.prQueriesChanged.add(String(row.id));state.prQueriesFenced=true;await state.nextRevision('survey',String(row.id));}
           await state.store.exec('INSERT OR IGNORE INTO survey_dirty SELECT m.id '+open,key);
           await state.setMeta('survey_recheck_version',1);
         });
@@ -3841,7 +3922,13 @@ export class RepositoryState extends DurableObject<Env> {
         // only once a complete archive reference index/release protocol exists.
         return json({retained:true,reason:'recovery_reference_index_required'});
       }
-      if(path==='/refresh-pr')return json(await this.refreshPR(await req.json() as any));
+      if(path==='/refresh-pr') {
+        const result=await this.refreshPR(await req.json() as any);
+        // The caller re-selects from current facts after this reply: no later
+        // inventory read may share a build begun at an earlier PR epoch.
+        this.owner.prQueryFence=this.owner.prQueryEpoch;
+        return json(result);
+      }
       if (path==='/activity') {
         const input:any=await req.json();
         const prs=[],missing=[],locBudget={remaining:32},state=await this.primeActivity(input.numbers);
@@ -3884,9 +3971,20 @@ export class RepositoryState extends DurableObject<Env> {
           if(!readOnly)this.backgroundDemand(q);
           return new Response(null,{status:304,headers:{ETag:etag,...headers}});
         }
-        const key=(readOnly?'public|':'authenticated|')+queryKey(q)+'|observed:'+Boolean(q.allow_observed)+'|'+(q.cursor || '')+'|pr-epoch:'+(['survey','open_prs'].includes(q.operation)?this.owner.prQueryEpoch:['pr','progress'].includes(q.operation)?this.owner.prQueryEpochs.get(String(q.args?.number)) || 0:0);
+        if(q.cursor) {
+          const streamed=await this.streamedContinuation(q);
+          if(streamed) {
+            requestCoverage=streamed.coverage;
+            return new Response(streamed.body,{status:200,headers:{'Content-Type':'application/json','Cache-Control':'private, no-cache',ETag:tag(streamed.revision),...headers}});
+          }
+        }
+        const inventory=!q.cursor && ['survey','open_prs'].includes(q.operation),epoch=this.owner.prQueryEpoch;
+        // Inventory variants keep one cache entry, valid only at the epoch it was
+        // built in; a newer build replaces it instead of leaving it unreachable.
+        const variant=(readOnly?'public|':'authenticated|')+queryKey(q)+'|observed:'+Boolean(q.allow_observed)+'|'+(q.cursor || '');
+        const key=variant+'|pr-epoch:'+(inventory?'variant':['pr','progress'].includes(q.operation)?this.owner.prQueryEpochs.get(String(q.args?.number)) || 0:0);
         const completed=readOnly?this.publicCompletedQueries:this.completedQueries;
-        const cached=completed.get(key);
+        const found=completed.get(key),cached=found && (!inventory || found.epoch===epoch)?found:undefined;
         const checkedRevision=!q.cursor && cached && cached.expires>Date.now()?await this.revision():undefined;
         if (!q.cursor && cached && cached.expires>Date.now() &&
           (cached.result.revision===checkedRevision || ['survey','open_prs','open_issues'].includes(q.operation) && Date.now()-cached.built<10000 || !await this.changedQuery(q,cached.result.revision))) {
@@ -3895,17 +3993,22 @@ export class RepositoryState extends DurableObject<Env> {
           return json(cached.result,200,{ETag:tag(cached.result.revision),
             ...(!['survey','open_prs','open_issues'].includes(q.operation)?{'X-TauCeti-Checked-Revision':String(checkedRevision)}:{}),...headers});
         }
-        let pending=this.inflightQueries.get(key);
-        if (!pending) {
-          pending=q.cursor?this.continuation(q,queryKey(q)):this.stableQuery(q,readOnly);
-          this.inflightQueries.set(key,pending);
+        let result:Result,builtEpoch=epoch;
+        if(inventory) {
+          const flight=this.inventoryFlight(variant,()=>this.stableQuery(q,readOnly));
+          result=await flight.promise;builtEpoch=flight.epoch!;
+        } else {
+          let pending=this.inflightQueries.get(key);
+          if (!pending) {
+            pending=q.cursor?this.continuation(q,queryKey(q)):this.stableQuery(q,readOnly);
+            this.inflightQueries.set(key,pending);
+          }
+          try { result=await pending; }
+          finally { if (this.inflightQueries.get(key)===pending) this.inflightQueries.delete(key); }
         }
-        let result:Result;
-        try { result=await pending; }
-        finally { if (this.inflightQueries.get(key)===pending) this.inflightQueries.delete(key); }
-        if (!q.cursor && result.status==='ok') {
+        if (!q.cursor && result.status==='ok' && (!inventory || builtEpoch>=(completed.get(key)?.epoch ?? -1))) {
           completed.delete(key);
-          completed.set(key,{result,expires:Date.now()+540000,built:Date.now(),bytes:new TextEncoder().encode(JSON.stringify(result)).length});
+          completed.set(key,{result,expires:Date.now()+540000,built:Date.now(),epoch:builtEpoch,bytes:new TextEncoder().encode(JSON.stringify(result)).length});
           while (completed.size>16 || [...completed.values()].reduce((n,e)=>n+(e.bytes || 0),0)>QUERY_CACHE_BYTES) completed.delete(completed.keys().next().value!);
         }
         requestUnavailable=result.status==='unavailable';
