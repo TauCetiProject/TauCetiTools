@@ -352,6 +352,7 @@ jobs:
       publication-required: ${{ steps.report.outputs.publication-required }}
       reported-toolchain: ${{ steps.cache_stage.outputs.toolchain }}
       cache-staged: ${{ steps.cache_stage.outputs.staged }}
+      cache-audited: ${{ steps.cache_stage.outputs.audited }}
       source-scope: ${{ steps.report.outputs.scope-state }}
       source-bump-guard: ${{ steps.report.outputs.bump-guard-state }}
       source-scope-complete: ${{ steps.report.outputs.source-scope-complete }}
@@ -723,8 +724,10 @@ jobs:
             echo "::warning::cannot determine the complete immutable scope — routing to human"
           fi
           # File names are candidate text: none of them can be read as a workflow command.
-          echo "changed files:"; bash gate/scripts/without-workflow-commands.sh printf '%s\n' "$files"
+          # The list goes to a file first: a large diff (a Mathlib bump touches thousands of files)
+          # exceeds the kernel's per-argument limit, so it cannot be an argument to the wrapper.
           printf '%s\n' "$files" > "$RUNNER_TEMP/scope-files"
+          echo "changed files:"; bash gate/scripts/without-workflow-commands.sh cat "$RUNNER_TEMP/scope-files"
           # The root $LEAN_ROOT.lean is allowed alongside $LEAN_ROOT/: it is the (intentionally
           # empty) library root, normally untouched, but a PR may edit it. Everything else
           # outside $LEAN_ROOT/ (scripts/, .github/, arbitrary Lake config) routes to a human.
@@ -978,13 +981,27 @@ jobs:
 
       # Capture B once: both forward-bump policy and ordinary PR integration use this
       # immutable checkout. Main advancing later does not restart or invalidate this run.
+      #
+      # Both trusted checkouts are sparse: their working trees hold only the files read from
+      # them, and their .git (HEAD, index and objects, through the alternate to the job's source
+      # store) is complete. Readers of B's working tree: the bump validators and both
+      # attestations (the four Lake configuration files below), the pin comparison
+      # (lake-manifest.json, lean-toolchain) and the shim ratchet (the registry here, plus the
+      # sources it lists, which the shim step adds with `ci_checkout.py widen`). The dot-notation
+      # lint reads B's sources from Git objects (`--base-source-git`). The integration and the
+      # sandbox mounts use only base/.git. The merge base's working tree is read only by the
+      # attestation and the bump validators, for the four Lake configuration files. A file
+      # listed here that the commit lacks stays absent, exactly as in a complete checkout.
+      # Skipping the rest saves two full source trees (about 50,000 files each) per job.
       - name: Checkout current base policy input (trusted)
         if: ${{ env.INFRA != '1' }}
         env:
           SOURCE_COMMIT: ${{ steps.pr.outputs.base_sha }}
         run: |
           python3 gate/scripts/ci_checkout.py materialize --workspace "$GITHUB_WORKSPACE" \
-            --role base --commit "$SOURCE_COMMIT"
+            --role base --commit "$SOURCE_COMMIT" \
+            --path lakefile.toml --path lakefile.lean --path lake-manifest.json --path lean-toolchain \
+            --path "$LEAN_ROOT/mathlib-shims.json"
 
       - name: Checkout the PR merge base (trusted historical configuration)
         if: ${{ env.INFRA != '1' }}
@@ -992,7 +1009,8 @@ jobs:
           SOURCE_COMMIT: ${{ steps.pr.outputs.mergebase }}
         run: |
           python3 gate/scripts/ci_checkout.py materialize --workspace "$GITHUB_WORKSPACE" \
-            --role mergebase --commit "$SOURCE_COMMIT"
+            --role mergebase --commit "$SOURCE_COMMIT" \
+            --path lakefile.toml --path lakefile.lean --path lake-manifest.json --path lean-toolchain
 
       # `.lake` sits inside a checkout whose contents the candidate controls, and a symlink
       # committed there gets followed by everything that later writes to that path, each of
@@ -1046,6 +1064,7 @@ jobs:
       # confines anything, so a substituted one would sit outside the sandbox by construction.
       # Same idiom as the bwrap pin below; scripts/test_elan_pin.py keeps the copies honest.
       - name: Install elan (trusted, pinned + checksum)
+        id: install_elan
         if: ${{ env.INFRA != '1' }}
         env:
           ELAN_SHA256: df0b2b3a439961ffcbb3985214365ffe40f49bc871df04dff268c7d8e21ca8b2
@@ -1063,6 +1082,7 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
       - name: Install bubblewrap (pinned + checksum) and self-test (fail closed)
+        id: install_bwrap
         if: ${{ env.INFRA != '1' }}
         run: |
           set -euo pipefail
@@ -1277,6 +1297,18 @@ jobs:
           base_shims="$RUNNER_TEMP/base-mathlib-shims.json"
           if [ -f "base/$LEAN_ROOT/mathlib-shims.json" ]; then
             cp "base/$LEAN_ROOT/mathlib-shims.json" "$base_shims"
+            # The sparse B checkout holds the registry but not its sources. The ratchet reads
+            # B's copy of sources the registry lists (only those, all under the library), so add
+            # exactly those paths from B's commit; any path that is not plain adds all of
+            # $LEAN_ROOT/ instead. A listed path B lacks stays absent, as in a full checkout.
+            mapfile -d '' -t shim_sources < <(jq -j 'if type == "array" then .[] | objects
+              | .sources | arrays | .[] | strings | . + "\u0000" else empty end' "$base_shims")
+            if [ "${#shim_sources[@]}" -gt 0 ]; then
+              widen=()
+              for source in "${shim_sources[@]}"; do widen+=("--path=$source"); done
+              python3 gate/scripts/ci_checkout.py widen --workspace "$GITHUB_WORKSPACE" --role base \
+                --fallback "$LEAN_ROOT" "${widen[@]}"
+            fi
             echo "BASE_SHIM_REGISTRY=$base_shims" >> "$GITHUB_ENV"
             echo "BASE_SHIM_ROOT=$(realpath base)" >> "$GITHUB_ENV"
             echo "SHIM_CHECK=1" >> "$GITHUB_ENV"
@@ -1368,6 +1400,7 @@ jobs:
       # Restore-only and after config/bump validation. The isolated main-defined warmer
       # writes official release snapshots; candidate code sees .elan only read-only below.
       - name: Restore or install the exact official Lean toolchain
+        id: lean_toolchain
         if: ${{ env.INFRA != '1' }}
         uses: ./.tauceti-tools/.github/actions/restore-lean-toolchain
         with:
@@ -1377,6 +1410,14 @@ jobs:
           # workspace, which differs on fleet. Use the existing official-install
           # fallback there; keep verified snapshot restoration on cloud runners.
           cold: ${{ startsWith(runner.name, 'fleet-') && 'true' || 'false' }}
+          # Ordinary Fleet PR builds first take the toolchain from the leased shared-tree entry,
+          # when it ships exactly this pin: Fleet's builder installed it the same way and
+          # verified the entry with it, and the entry's lake/ is already trusted below. It is
+          # bound read-only where elan and the sandbox's read-only ~/.elan expect it. A miss
+          # installs as before. The tree's own mount step and record follow.
+          shared-tree: >-
+            ${{ env.IS_BATCH != 'true' && env.BUMP != '1' && startsWith(runner.name, 'fleet-')
+            && vars.TAUCETI_SHARED_TREE != 'off' && 'true' || 'false' }}
 
       # Workflow-pinned driver, candidate data only: run before package/cache setup and
       # compilation. The complete exact source inventory is essential even on a one-file PR:
@@ -1394,6 +1435,7 @@ jobs:
 
       # Before the shared tree's key, which names this exact watchdog by content.
       - name: Prepare trusted read-only Lean watchdog toolchain
+        id: watchdog_toolchain
         if: ${{ env.INFRA != '1' }}
         run: |
           set -euo pipefail
@@ -1449,6 +1491,7 @@ jobs:
       # workflow-pinned local action credits the corresponding Mathlib design and owns the key
       # namespace shared with ci.yml. This is separate from the much larger `./.lake` cache.
       - name: Restore Mathlib's compressed download cache from main
+        id: mathlib_ltars
         if: ${{ env.INFRA != '1' }}
         uses: ./.tauceti-tools/.github/actions/restore-mathlib-ltars
         with:
@@ -1465,6 +1508,7 @@ jobs:
       # so the code run here is still trusted Mathlib master under the project's "track master"
       # policy; only the PR's ${{ inputs.lean_root }}/ code stays untrusted and runs solely under bwrap below.
       - name: Fetch Mathlib with the (bump-validated) config (network, no token; no PR code)
+        id: mathlib_fetch
         if: ${{ env.INFRA != '1' }}
         # `set -o pipefail` is not optional here. A `run:` step with no explicit `shell:`
         # gets the runner default `bash -e {0}`, which does NOT set pipefail, so piping
@@ -1589,7 +1633,7 @@ jobs:
             --baseline gate/scripts/lint-dot-notation-baseline.txt \
             --mathlib-root pr/.lake/packages/mathlib/Mathlib \
             --source-root "pr/$LEAN_ROOT" \
-            ${DOT_ONLY_MODULES:+--only-modules "$DOT_ONLY_MODULES" --base-source-root "base/$LEAN_ROOT"} || rc=$?
+            ${DOT_ONLY_MODULES:+--only-modules "$DOT_ONLY_MODULES" --base-source-git base} || rc=$?
           # Exit 1 reports new findings; 2 means the lint could not run.
           if [ "$rc" = 1 ]; then echo "SOURCE_REJECTED=1" >> "$GITHUB_ENV"; fi
           exit "$rc"
@@ -1646,6 +1690,7 @@ jobs:
       # downloads. If all attempts remain incomplete, it discards the partial cache and falls
       # back to no cache so ci.yml's post-merge build has the same final semantics.
       - name: Fetch ${{ inputs.lean_root }}'s own oleans from the Lake cache (network, no token; no PR code)
+        id: root_cache
         if: ${{ env.INFRA != '1' && env.TAUCETI_CACHE_ENABLED == '1' }}
         env:
           # Passed under non-LAKE_ names so Lake never sees the deprecated endpoint
@@ -1684,7 +1729,9 @@ jobs:
       # trace, never by commit, so the trusted script tries several candidate revisions in order:
       # the exact staging head, then the revisions the queue lists in the dispatch payload's
       # `repair_outputs_revs` (the batch's earlier published tips; absent means none), then the
-      # base, and fetches the outputs of each that has them, on top of the base cache, so the
+      # base, each from the repair cache, the public cache or (outside attested landings) the
+      # outputs a failed staging attempt published to the unaudited scope, and fetches the outputs
+      # of each that has them, on top of the base cache, so the
       # offline build below reuses them. Lake still checks every trace and recompiles what
       # differs, and the audits and lints run as for any build, so the verdict is this job's. No
       # outputs for any candidate is the normal case for an unrepaired head: the script logs it
@@ -1698,6 +1745,9 @@ jobs:
         env:
           STAGING_HEAD: ${{ steps.pr.outputs.sha }}
           REPAIR_OUTPUTS_REVS: ${{ format('{0} {1} {2}', steps.pr.outputs.sha, join(github.event.client_payload.repair_outputs_revs || fromJSON('[]'), ' '), steps.pr.outputs.base_sha) }}
+          # Also read the outputs failed staging attempts published to the unaudited scope
+          # (publish-unaudited-candidate-cache). Never for an attested landing, which runs no audits.
+          REPAIR_UNAUDITED_OUTPUTS: ${{ env.ATTESTED != 'true' && '1' || '0' }}
         run: bash gate/scripts/repair-cache-get.sh pr "$STAGING_HEAD"
 
       # Restore the repair worker's output records as well as main's. Both SHAs
@@ -1709,6 +1759,9 @@ jobs:
           REPAIR_BASE: ${{ steps.pr.outputs.base_sha }}
           PUBLIC_ARTIFACT_ENDPOINT: ${{ vars.LAKE_CACHE_ARTIFACT_ENDPOINT_PUBLIC }}
           PUBLIC_REVISION_ENDPOINT: ${{ vars.LAKE_CACHE_REVISION_ENDPOINT_PUBLIC }}
+          # A staging candidate (it stages its own outputs) also reads what a failed attempt published to
+          # the unaudited scope; a per-PR source request, which does not, never does.
+          REPAIR_UNAUDITED_OUTPUTS: ${{ env.STAGE_LAKE_CACHE == '1' && '1' || '0' }}
         run: bash gate/scripts/repair-cache-get.sh pr "$REPAIR_HEAD" "$REPAIR_BASE"
 
       # The environment lint and governance audit drivers, built on the host from workflow-pinned
@@ -1736,6 +1789,26 @@ jobs:
           fi
           echo "LINT_DRIVER_DIR=$out" >> "$GITHUB_ENV"
           echo "LINT_ENV_INPUTS=$inputs" >> "$GITHUB_ENV"
+
+      # A failed install or download says nothing about the candidate. The report posts it as an
+      # infrastructure failure, and the shim probe, which needs elan and bwrap, is skipped.
+      - name: Name the runner setup step that failed, if any
+        if: ${{ always() && env.INFRA != '1' }}
+        env:
+          FAILED_SETUP: >-
+            ${{ steps.install_elan.outcome == 'failure' && 'elan install'
+            || steps.install_bwrap.outcome == 'failure' && 'bubblewrap install'
+            || steps.lean_toolchain.outcome == 'failure' && 'Lean toolchain install'
+            || steps.watchdog_toolchain.outcome == 'failure' && 'watchdog toolchain'
+            || steps.mathlib_ltars.outcome == 'failure' && 'Mathlib cache restore'
+            || steps.mathlib_fetch.outcome == 'failure' && 'Mathlib fetch'
+            || steps.root_cache.outcome == 'failure' && 'Lake cache fetch'
+            || '' }}
+        run: |
+          if [ -n "$FAILED_SETUP" ]; then
+            echo "SETUP_FAILED=$FAILED_SETUP" >> "$GITHUB_ENV"
+            echo "::warning::runner setup failed ($FAILED_SETUP); the candidate was not built"
+          fi
 
       # Environment lint checks changed modules in PR CI; every staging batch, and full-lint and
       # repair PRs, select all modules (scripts/lint-scope.sh). Docstrings and style
@@ -1975,6 +2048,29 @@ jobs:
           CI_RESOURCE_DEPENDENCY_BUMP: ${{ env.PINS_KNOWN == '1' && (env.BUMP == '1' && '1' || '0') || 'unknown' }}
         run: *sandboxed-phase
 
+      # A bors staging build that failed wrote no output map, but every module it finished is built and
+      # packed. The `partial` phase maps those, checks them against their traces and stages them, so the
+      # failed attempt's work reaches the unaudited scope (publish-unaudited-candidate-cache) for the
+      # repair worker and the next attempt. It runs no candidate code and never changes the verdict: a
+      # failure here only means nothing is published.
+      - name: Stage what the failed build made under bwrap
+        id: sandbox_partial
+        if: ${{ !cancelled() && env.INFRA != '1' && env.IS_BATCH == 'true' && env.STAGE_LAKE_CACHE == '1' && env.ATTESTED != 'true' && steps.sandbox_build.outcome == 'failure' }}
+        continue-on-error: true
+        env:
+          SANDBOX_PHASE: partial
+          # Read only by the build phase; every phase step shares one environment.
+          HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '180' }}
+          CI_RESOURCE_EXPERIMENT: ${{ vars.CI_RESOURCE_EXPERIMENT }}
+          LAKE_NO_CACHE: "true"
+          CI_RESOURCE_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          CI_RESOURCE_TESTED_HEAD: ${{ steps.pr.outputs.status_sha }}
+          CI_RESOURCE_TESTED_BASE: ${{ steps.pr.outputs.base_sha }}
+          CI_RESOURCE_TESTED_COMMIT: ${{ steps.integration.outputs.tested_sha }}
+          CI_RESOURCE_TESTED_TREE: ${{ steps.integration.outputs.tested_tree }}
+          CI_RESOURCE_DEPENDENCY_BUMP: ${{ env.PINS_KNOWN == '1' && (env.BUMP == '1' && '1' || '0') || 'unknown' }}
+        run: *sandboxed-phase
+
       # The sandboxed build's single outcome, as when one step ran every phase: success when every
       # phase passed and failure when one failed (outside queue batches, the later phases are then
       # skipped), even if the
@@ -1999,13 +2095,30 @@ jobs:
             [ "$outcome" = success ] || exit 1
           done
 
-      # Only a batch whose every sandboxed phase passed stages outputs for publication. A failed audit
-      # or lint can mean the tree itself is bad (a truncated restored output crashes the audit driver
-      # while Lake still trusts its trace), so its outputs never reach the public cache. Batch 506's
-      # attempt 339 published two corrupt archives that way on 24 Nov 2026.
+      # A batch whose every sandboxed phase passed stages its outputs for the public cache. A failed
+      # audit or lint can mean the tree itself is bad (a truncated restored output crashes the audit
+      # driver while Lake still trusts its trace), so its outputs never reach the public cache. Batch
+      # 506's attempt 339 published two corrupt archives that way on 24 Nov 2026.
+      #
+      # A bors staging run whose build phase passed (which now checks every output against its trace,
+      # lake_output_check.py) but whose audits or lints failed still stages its outputs, for the
+      # unaudited scope (`<repository>-unaudited`) only: publish-unaudited-candidate-cache below. That
+      # scope has the repair cache's trust: outputs of a sandboxed build of candidate code, read only
+      # by the queue's repair worker and by later staging runs, whose own audits and lints decide their
+      # verdict (repair-cache-get.sh). Without it, a run that built the whole library and failed a lint
+      # left the repair and the next attempt to rebuild everything (batch 1492 attempt 517, 2 Dec 2026).
+      # A failed build stages what it finished the same way (the `partial` step above). Staging
+      # through verified source CI (a source candidate whose trusted bootstrap stages the cache,
+      # STAGE_LAKE_CACHE) does the same; a per-PR source request stages nothing at all, and an
+      # attested landing never stages unaudited outputs.
       - name: Prepare merge-group cache artifact metadata
         id: cache_stage
-        if: ${{ !cancelled() && env.IS_BATCH == 'true' && env.STAGE_LAKE_CACHE == '1' && steps.build.outcome == 'success' }}
+        if: >-
+          ${{ !cancelled() && env.IS_BATCH == 'true' && env.STAGE_LAKE_CACHE == '1' && (steps.build.outcome == 'success' ||
+          (env.ATTESTED != 'true' && steps.sandbox_build.outcome == 'success' && steps.sandbox_finish.outcome == 'success') ||
+          (env.ATTESTED != 'true' && steps.sandbox_partial.outcome == 'success')) }}
+        env:
+          AUDITED: ${{ steps.build.outcome == 'success' && 'true' || 'false' }}
         run: |
           set -euo pipefail
           # The staged tree was written inside the sandbox, so what these print about it is candidate
@@ -2021,7 +2134,11 @@ jobs:
             *) echo "::error::invalid toolchain pin '$TOOLCHAIN'"; exit 1 ;;
           esac
           printf 'toolchain=%s\n' "$TOOLCHAIN" >> "$GITHUB_OUTPUT"
+          printf 'audited=%s\n' "$AUDITED" >> "$GITHUB_OUTPUT"
           echo 'staged=true' >> "$GITHUB_OUTPUT"
+          if [ "$AUDITED" != true ]; then
+            echo "::notice::the audits or lints failed; the built outputs are staged for the unaudited scope only"
+          fi
 
       # The publisher merges the parts and checks the merged files against the map exactly
       # (publish-lake-cache.yml, `artifact-parts`): a missing or extra file fails publication.
@@ -2083,7 +2200,7 @@ jobs:
       # path first. Only concrete replacements block; broader sentinels remain audit warnings.
       - name: Migrate shims whose exact replacements exist in pinned Mathlib
         id: shim_expiry
-        if: ${{ always() && env.INFRA != '1' && env.SHIM_CHECK == '1' }}
+        if: ${{ always() && env.INFRA != '1' && env.SHIM_CHECK == '1' && !env.SETUP_FAILED }}
         continue-on-error: true
         run: |
           set +e
@@ -2278,6 +2395,14 @@ jobs:
           # even though the build was skipped. A guard that could not run stays infrastructure.
           source_check=success
           if [ "${SOURCE_REJECTED:-}" = 1 ]; then source_check=failure; fi
+          # The shim metadata check, like the source guards, runs before the toolchain and cache
+          # downloads, so its rejection is decided even when a later setup step fails.
+          shim_coverage_failed=0
+          if { [ -n "${SHIM_COVERAGE_RC:-}" ] && [ "${SHIM_COVERAGE_RC:-}" != "0" ]; } \
+             || [ "$SHIM_COVERAGE_OUTCOME" = "failure" ]; then shim_coverage_failed=1; fi
+          # A setup failure is the verdict only when no check that did run rejected the candidate.
+          setup_failed=
+          if [ "$source_check" != failure ] && [ "$shim_coverage_failed" != 1 ]; then setup_failed="${SETUP_FAILED:-}"; fi
 
           # build: the actionable exact-candidate verdict consumed by the autonomous bump/fix-ci
           # workers. It includes the sandboxed build plus shim metadata and exact-expiry failures,
@@ -2296,6 +2421,13 @@ jobs:
             state=failure; desc="build not run — see the scope check"
           elif [ "$SOURCE_FETCH_OUTCOME" = "failure" ]; then
             state=failure; desc="build not run — complete source fetch failed; re-run pr-build"
+          elif [ -n "$setup_failed" ] && [ "${IS_BATCH:-}" != "true" ]; then
+            # ci_recovery.py and self_tested.py match this description word for word, like the thread
+            # failure below. It precedes the identity check because elan and bwrap install before the
+            # tested identity is recorded, so the identity branch would report a cut-off build.
+            state=failure; desc="infrastructure failure: a runner setup step failed; CI recovery retries once"
+          elif [ -n "$setup_failed" ]; then
+            state=failure; desc="build not run — runner setup failed ($setup_failed)"
           elif [ "$identity_ok" != 1 ]; then
             state=failure; desc="build not run — tested H/B/T identity missing or invalid"
           elif [ "$IMPORT_HEADERS_OUTCOME" = "failure" ]; then
@@ -2316,9 +2448,7 @@ jobs:
             state=failure; desc="infrastructure failure: the build ran past the hosted runner time limit; CI recovery retries once"
           elif [ "$BUILD_OUTCOME" = "failure" ]; then
             state=failure; desc="sandboxed build, audit, or simp-NF lint failed"
-          elif { [ -n "${SHIM_COVERAGE_RC:-}" ] \
-                 && [ "${SHIM_COVERAGE_RC:-}" != "0" ]; } \
-               || [ "$SHIM_COVERAGE_OUTCOME" = "failure" ]; then
+          elif [ "$shim_coverage_failed" = 1 ]; then
             state=failure; desc="shim expiry metadata invalid — see failed checker step"
           elif [ "${SHIM_EXPIRY_RC:-}" = "3" ]; then
             state=failure; desc="Mathlib replacements landed — autonomous shim migration required"
@@ -2579,15 +2709,15 @@ jobs:
         if: ${{ always() && failure() && env.TAUCETI_CI_QUOTA_UNAVAILABLE == '1' }}
         run: exit 1
 
-  # A queue batch publishes only when its sandboxed build, audits and lints all passed (the
-  # `cache_stage` step above stages nothing otherwise); status reporting failures do not stop it.
+  # A queue batch publishes to the public cache only when its sandboxed build, audits and lints all
+  # passed (`cache-audited`); status reporting failures do not stop it.
   # A failed attempt's next try restores from the base and repair caches. The reusable workflow runs on a
   # fresh runner, sparsely checks out that commit's toolchain pin and key-free confirmation
   # helper, and is the sole holder of the key. The helper runs only after the key-bearing step.
   publish-merge-group-cache:
     needs: sandboxed-build
     # The trusted audit verdict is independent of subsequent status-delivery failures.
-    if: ${{ !cancelled() && needs.sandboxed-build.outputs.cache-staged == 'true' && needs.sandboxed-build.outputs.publication-required == 'true' }}
+    if: ${{ !cancelled() && needs.sandboxed-build.outputs.cache-staged == 'true' && needs.sandboxed-build.outputs.cache-audited == 'true' && needs.sandboxed-build.outputs.publication-required == 'true' }}
     permissions:
       contents: read
     uses: ./.github/workflows/publish-lake-cache.yml
@@ -2598,6 +2728,34 @@ jobs:
       artifact-parts: 5
       reported-toolchain: ${{ needs.sandboxed-build.outputs.reported-toolchain }}
       publication-required: true
+      project_ref: ${{ inputs.project_ref }}
+      source_candidate_enabled: ${{ github.event_name == 'repository_dispatch' && github.event.action == 'tauceti-source-candidate-v2' && inputs.source_candidate_enabled }}
+      source_candidate_control_runner: ${{ inputs.source_candidate_control_runner }}
+      fleet_routing: ${{ inputs.fleet_routing }}
+      control_runner: ${{ inputs.control_runner }}
+    secrets:
+      LAKE_CACHE_KEY: ${{ secrets.LAKE_CACHE_KEY }}
+      CI_SOURCE_READ_TOKEN: ${{ secrets.CI_SOURCE_READ_TOKEN }}
+
+  # A staging run (bors or verified source CI) whose build failed, or passed with failing audits or
+  # lints, publishes the outputs it built to the unaudited scope (`cache_stage` above), so the repair
+  # worker and the batch's next attempt rebuild only what the fix changes. The verdict is already
+  # failure and neither finalizer waits for this job (the source finalizer reads only
+  # publish-merge-group-cache); a failed publication changes nothing but the next build's warmth.
+  publish-unaudited-candidate-cache:
+    needs: sandboxed-build
+    if: ${{ !cancelled() && needs.sandboxed-build.outputs.cache-staged == 'true' && needs.sandboxed-build.outputs.cache-audited == 'false' && needs.sandboxed-build.outputs.publication-required == 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/publish-lake-cache.yml
+    with:
+      tools_repository: ${{ inputs.tools_repository }}
+      revision: ${{ needs.sandboxed-build.outputs.status-sha }}
+      artifact-name: lake-cache-staging-${{ needs.sandboxed-build.outputs.status-sha }}
+      artifact-parts: 5
+      reported-toolchain: ${{ needs.sandboxed-build.outputs.reported-toolchain }}
+      publication-required: false
+      unaudited: true
       project_ref: ${{ inputs.project_ref }}
       source_candidate_enabled: ${{ github.event_name == 'repository_dispatch' && github.event.action == 'tauceti-source-candidate-v2' && inputs.source_candidate_enabled }}
       source_candidate_control_runner: ${{ inputs.source_candidate_control_runner }}

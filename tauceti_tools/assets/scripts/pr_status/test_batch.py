@@ -139,6 +139,117 @@ class ResumeTests(unittest.TestCase):
         service.changes.assert_called_once_with(100)
 
 
+    def test_shared_direct_activity_overtakes_retained_main_invalidation(self):
+        service = SimpleNamespace(repository=batch.REPO, stats={}, _get=Mock(return_value={'revision': 100}),
+                                  query=Mock(return_value={'data': [dict(number=n, headRefOid=str(n)*40)
+                                                                   for n in (1, 2, 3, 4)]}),
+                                  changes=Mock(return_value=(101, [dict(kind='refs', id='refs/heads/main')])))
+        inventory = service.query.return_value
+        service.query.side_effect = lambda operation, **args: (inventory if operation == 'open_prs' else
+            dict(revision=100, data=[dict(ref='refs/heads/main', object={'sha': 'b'*40})]))
+        with patch.dict(os.environ, TAUCETI_PR_STATUS_SHARED_EVIDENCE='true'), \
+             patch('shared.State', return_value=service):
+            # The seeding batch runs out of time after one PR, retaining 2, 3 and 4.
+            self.labels.side_effect = lambda n: (_ for _ in ()).throw(core.RateLimited('quota')) if n == '2' else None
+            self.assertEqual(batch.main(self.args), 75)
+            self.assertEqual(self.read()['active']['pending'], [2, 3, 4])
+            # Main moves again (broad) and PR 4's scoreboard changes (direct).
+            service.changes.return_value = (102, [dict(kind='refs', id='refs/heads/main'),
+                                                  dict(kind='issue_comments', id='42', parent='4')])
+            self.labels.side_effect = None
+            self.labels.reset_mock()
+            self.assertEqual(batch.main(self.args), 0)
+        self.assertEqual([c.args[0] for c in self.labels.call_args_list], ['4', '2', '3', '1'])
+
+    def test_shared_batches_drop_retained_numbers_that_are_not_open_prs(self):
+        from tauceti_tools.github_state import Unavailable
+        service = self.shared_service((1, 2))
+        service.query.return_value.update(revision=100, checked_revision=100)
+        # Comments on issue 802 and on closed PR 900 name them as changed parents.
+        service.changes.return_value = (101, [dict(kind='issue_comments', id='1', parent='802'),
+                                              dict(kind='issue_comments', id='2', parent='900')])
+        self.labels.side_effect = lambda n: (_ for _ in ()).throw(Unavailable('coverage_pr')) if int(n) > 2 else None
+        with patch.dict(os.environ, TAUCETI_PR_STATUS_SHARED_EVIDENCE='true'), \
+             patch('shared.State', return_value=service):
+            self.assertEqual(batch.main(self.args), 0)  # Seeds the boundary at 100.
+            self.assertEqual(batch.main(self.args), 75)
+            saved = self.read()
+            self.assertEqual(saved['active']['pending'], [802, 900])
+            self.assertEqual(set(saved['first_pending']), {'802', '900'})
+            service.changes.return_value = (102, [])
+            service.query.return_value.update(revision=102, checked_revision=102)
+            self.labels.reset_mock()
+            self.assertEqual(batch.main(self.args), 0)
+        self.assertEqual(sorted(c.args[0] for c in self.labels.call_args_list), ['1', '2'])
+        saved = self.read()
+        self.assertIsNone(saved['active'])
+        self.assertEqual(saved['first_pending'], {})
+        self.assertEqual(set(saved['shared_discovery']['heads']), {'1', '2'})
+
+    def test_shared_batches_keep_retained_numbers_with_new_activity(self):
+        from tauceti_tools.github_state import Unavailable
+        service = self.shared_service((1,))
+        service.query.return_value.update(revision=100, checked_revision=100)
+        service.changes.return_value = (101, [dict(kind='pr', id='9')])
+        self.labels.side_effect = lambda n: (_ for _ in ()).throw(Unavailable('coverage_pr')) if n == '9' else None
+        with patch.dict(os.environ, TAUCETI_PR_STATUS_SHARED_EVIDENCE='true'), \
+             patch('shared.State', return_value=service):
+            self.assertEqual(batch.main(self.args), 0)
+            self.assertEqual(batch.main(self.args), 75)
+            # PR 9 reopens after the inventory the next batch reads (still at 101).
+            service.changes.return_value = (102, [dict(kind='pr', id='9')])
+            service.query.return_value.update(revision=101, checked_revision=101)
+            self.assertEqual(batch.main(self.args), 75)
+        self.assertEqual(self.read()['active']['pending'], [9])
+
+    def shared_service(self, numbers):
+        service = SimpleNamespace(repository=batch.REPO, stats={}, transport_hold=0,
+                                  _get=Mock(return_value={'revision': 100}),
+                                  query=Mock(return_value={'data': [dict(number=n, headRefOid=str(n)*40)
+                                                                   for n in numbers]}),
+                                  changes=Mock(return_value=(101, [])))
+        inventory = service.query.return_value
+        service.query.side_effect = lambda operation, **args: (inventory if operation == 'open_prs' else
+            dict(revision=100, data=[dict(ref='refs/heads/main', object={'sha': 'b'*40})]))
+        return service
+
+    def test_shared_transport_hold_pauses_the_batch_instead_of_deferring_every_pr(self):
+        from tauceti_tools.github_state import Unavailable
+        service, failed = self.shared_service((1, 2, 3)), []
+        def assess(number):
+            if number == '1' and not failed:
+                failed.append(number)
+                service.transport_hold = batch.time.monotonic() + 30
+                raise Unavailable('transport_HTTPError')
+            if service.transport_hold > batch.time.monotonic():
+                raise Unavailable('transport_hold')
+        self.labels.side_effect = assess
+        sleeps = []
+        def sleep(seconds):
+            sleeps.append(seconds)
+            service.transport_hold = 0
+        with patch.dict(os.environ, TAUCETI_PR_STATUS_SHARED_EVIDENCE='true'), \
+             patch('shared.State', return_value=service), patch.object(batch.time, 'sleep', side_effect=sleep):
+            self.assertEqual(batch.main(self.args), 0)
+        self.assertEqual(len(sleeps), 1)
+        self.assertGreater(sleeps[0], 25)
+        self.assertEqual([c.args[0] for c in self.labels.call_args_list], ['1', '1', '2', '3'])
+        self.assertIsNone(self.read()['active'])
+
+    def test_shared_transport_hold_past_the_budget_stops_with_work_retained(self):
+        from tauceti_tools.github_state import Unavailable
+        service = self.shared_service((1, 2, 3))
+        def assess(number):
+            service.transport_hold = batch.time.monotonic() + 3600
+            raise Unavailable('transport_HTTPError')
+        self.labels.side_effect = assess
+        with patch.dict(os.environ, TAUCETI_PR_STATUS_SHARED_EVIDENCE='true'), \
+             patch('shared.State', return_value=service), \
+             patch.object(batch.time, 'sleep', side_effect=AssertionError('must not sleep past the budget')):
+            self.assertEqual(batch.main(self.args + ['--budget-seconds', '600']), 75)
+        self.labels.assert_called_once_with('1')
+        self.assertEqual(self.read()['active']['pending'], [1, 2, 3])
+
     def test_four_inflight_refusals_stop_dispatch_and_restore_bucket_until_reset(self):
         barrier = threading.Barrier(4)
         self.updated.return_value = list(range(1, 101))

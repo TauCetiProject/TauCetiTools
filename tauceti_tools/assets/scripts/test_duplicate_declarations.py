@@ -303,9 +303,11 @@ class DuplicateDeclarationsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         lines = [line for line in result.stderr.splitlines()
                  if line.startswith("duplicate-declarations: ")]
+        # The driver names the two modules in the order its directory listing met them.
         for name in ("Clash", "Hidden"):
-            self.assertIn(f"duplicate-declarations: {name} is declared in both TauCeti.A and TauCeti.B",
-                          lines)
+            both = f"duplicate-declarations: {name} is declared in both "
+            self.assertTrue({both + "TauCeti.A and TauCeti.B", both + "TauCeti.B and TauCeti.A"}
+                            & set(lines), lines)
 
     def test_dependency_only_collision_is_out_of_scope(self):
         result = self.fixture({

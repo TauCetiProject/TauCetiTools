@@ -265,6 +265,10 @@ jobs:
           DOCGEN_LOCAL_MODULE_ROOTS: ${{ inputs.lean_root }}
           LEAN_ROOT: ${{ inputs.lean_root }}
           DOCGEN_DEPS_DOCS_URL: https://leanprover-community.github.io/mathlib4_docs
+          # Render Verso docstrings (modules with `set_option doc.verso true`) to HTML directly, with
+          # exact links for {name} and {lean} references, instead of through their Markdown export.
+          # Markdown docstrings are unaffected, and doc-gen4 revisions without this mode ignore it.
+          DOCGEN_VERSO_RENDER: native
           # The restore above placed what this needs, so do not reach for a remote cache.
           LAKE_NO_CACHE: "true"
           # Lake restores each cached module with its own leantar, about one per CPU at once;
