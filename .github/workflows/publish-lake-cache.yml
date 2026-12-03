@@ -62,6 +62,15 @@ on:
         required: false
         default: false
         type: boolean
+      unaudited:
+        description: >-
+          Publish under the unaudited cache scope (`<repository>-unaudited`) instead of the
+          repository's own: the outputs of a failed staging build (bors or verified source CI). Only the
+          queue's repair worker and later staging runs read that scope, and they audit what they build
+          from it. Never with trusted.
+        required: false
+        default: false
+        type: boolean
       tag:
         description: >-
           With trusted, the toolchain tag whose commit `revision` is; empty when `revision` is the
@@ -93,6 +102,8 @@ jobs:
       published: ${{ steps.result.outputs.published }}
     env:
       TAUCETI_REPO: ${{ github.repository }}
+      # The Lake `--repo` scope the artifacts and the revision map are published under.
+      CACHE_SCOPE: ${{ inputs.unaudited && format('{0}-unaudited', github.repository) || github.repository }}
       SOURCE_CANDIDATE: ${{ inputs.source_candidate_enabled }}
       TRUSTED_CHANNEL: ${{ inputs.trusted }}
       # The channel's endpoints. `&&` binds tighter than `||`, so an empty trusted variable yields
@@ -102,6 +113,20 @@ jobs:
       CACHE_ARTIFACT_ENDPOINT_PUBLIC: ${{ inputs.trusted && vars.LAKE_CACHE_TRUSTED_ARTIFACT_ENDPOINT_PUBLIC || !inputs.trusted && vars.LAKE_CACHE_ARTIFACT_ENDPOINT_PUBLIC || '' }}
       CACHE_REVISION_ENDPOINT_PUBLIC: ${{ inputs.trusted && vars.LAKE_CACHE_TRUSTED_REVISION_ENDPOINT_PUBLIC || !inputs.trusted && vars.LAKE_CACHE_REVISION_ENDPOINT_PUBLIC || '' }}
     steps:
+      - name: Admit unaudited-scope publication
+        if: ${{ inputs.unaudited }}
+        env:
+          UNAUDITED_TRUSTED: ${{ inputs.trusted }}
+        run: |
+          if [ "$UNAUDITED_TRUSTED" = true ]; then
+            echo '::error::unaudited outputs are never published to the trusted channel'
+            exit 1
+          fi
+          case "$CACHE_SCOPE" in
+            "$TAUCETI_REPO"-unaudited) ;;
+            *) echo "::error::unexpected unaudited cache scope '$CACHE_SCOPE'"; exit 1 ;;
+          esac
+
       # Only a scheduled or manual run on main reaches the trusted channel, and never with a
       # source candidate. It publishes either that run's own head of main, or the commit of a
       # toolchain tag, read here from the repository itself rather than taken from the caller.
@@ -300,7 +325,7 @@ jobs:
             "$STAGING" "$RUNNER_TEMP/lake-publication-plan"
           python3 publisher-tools/tauceti_tools/assets/scripts/lake_cache_publish.py check \
             "$RUNNER_TEMP/lake-publication-plan" "$RUNNER_TEMP/lake-publication-upload" \
-            --repo "$GITHUB_REPOSITORY"
+            --repo "$CACHE_SCOPE"
 
       # Signed HEADs against the bucket itself, not the CDN, so a deleted or overwritten object is
       # seen as it is now. Any failure here only means more artifacts are uploaded.
@@ -339,7 +364,7 @@ jobs:
         run: |
           python3 publisher-tools/tauceti_tools/assets/scripts/lake_cache_publish.py select \
             "$RUNNER_TEMP/lake-publication-plan" "$RUNNER_TEMP/lake-publication-upload" \
-            --repo "$GITHUB_REPOSITORY" --toolchain "$TOOLCHAIN" --revision "$REVISION"
+            --repo "$CACHE_SCOPE" --toolchain "$TOOLCHAIN" --revision "$REVISION"
 
       - name: Publish the staged Lake cache
         id: upload
@@ -412,7 +437,7 @@ jobs:
           echo "Lake publication upload seconds: $((SECONDS - started))"
 
           echo 'uploaded=true' >> "$GITHUB_OUTPUT"
-          echo "::notice::uploaded the Lake cache for $REVISION"
+          echo "::notice::uploaded the Lake cache for $REVISION under $CACHE_SCOPE"
 
       # This separate, key-free step uses the workflow-pinned public-map helper;
       # --expected confirms that the FULL map, not the upload subset, is public.
@@ -427,7 +452,7 @@ jobs:
           set -euo pipefail
           observed=0
           for attempt in 1 2 3 4 5 6; do
-            if python3 publisher-tools/tauceti_tools/assets/scripts/lake_cache_probe.py --repo "$GITHUB_REPOSITORY" \
+            if python3 publisher-tools/tauceti_tools/assets/scripts/lake_cache_probe.py --repo "$CACHE_SCOPE" \
                 --expected "$RUNNER_TEMP/lake-publication-plan/outputs.jsonl" \
                 "$PUBLIC_REVISION_ENDPOINT" "$ELAN_TOOLCHAIN" "$REVISION"; then
               observed=1

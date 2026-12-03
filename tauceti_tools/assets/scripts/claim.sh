@@ -20,6 +20,7 @@
 #   claim.sh release <key>                 # 0 released (or wasn't mine / already gone)
 #   claim.sh holds   <key>                 # 0 I hold it and it's unexpired · 1 otherwise
 #   claim.sh read    <key>                 # print the lease JSON (empty if unclaimed)
+#   claim.sh observe <key>                 # validated lease JSON, empty if unclaimed · 1 changed · 2 bad
 #   claim.sh list    [--full]              # list live claim refs (--full fetches each lease)
 #   claim.sh gc                            # CAS-delete expired claims
 #
@@ -128,7 +129,11 @@ push_cas() {
     grep -qiE 'stale info|cannot lock ref.*(expected|reference already exists)' <<<"$out" && return 1
     echo "claim: unexpected push error on $1: $out" >&2; return 2
 }
-push_delete() { g push --force-with-lease="$1:$2" origin ":$1" >/dev/null 2>&1; }
+push_delete() {
+    local out
+    out=$(g push --force-with-lease="$1:$2" origin ":$1" 2>&1) && return 0
+    echo "claim: delete push failed on $1: $out" >&2; return 1
+}
 
 cmd_acquire() {
     local key="$1" ttl="${2:-$DEFAULT_TTL}" ref cur js owner n
@@ -193,6 +198,15 @@ cmd_read() {
     lease_json "$cur" "$ref"
 }
 
+# observe KEY — the validated lease (printed) or nothing if absent: 0. 1 if it changed while being
+# read (a holder renewing), 2 if unreadable or malformed. Read-only.
+cmd_observe() {
+    local ref cur js; ref=$(ref_of "$1"); ensure_repo || return 2
+    cur=$(remote_oid "$ref") || return 2; [[ -z "$cur" ]] && return 0
+    js=$(observed_lease "$cur" "$ref" "$1") || return "$?"
+    printf '%s\n' "$js"
+}
+
 cmd_list() {
     ensure_repo || return 2
     g ls-remote origin "$NS/*" 2>/dev/null | while read -r oid ref; do
@@ -231,7 +245,8 @@ case "$cmd" in
     release) cmd_release "$@";;
     holds)   cmd_holds "$@";;
     read)    cmd_read "$@";;
+    observe) cmd_observe "$@";;
     list)    cmd_list "$@";;
     gc)      cmd_gc "$@";;
-    *) echo "usage: claim.sh {acquire|renew|release|holds|read|list|gc} <key> [ttl]" >&2; exit 64;;
+    *) echo "usage: claim.sh {acquire|renew|release|holds|read|observe|list|gc} <key> [ttl]" >&2; exit 64;;
 esac

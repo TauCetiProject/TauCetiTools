@@ -202,6 +202,11 @@ class GitHubReviewSource:
 
 class ForgejoReviewSource:
     claim_required = True
+    # Seconds a review lease's Git exchange may take. On 3 Dec 2026 a single ref read of
+    # TauCetiProject/TauCeti took 4 to 29 s, so leases cut off at the claims' usual 30 s were mostly
+    # slow successes (decision 316). Workers limit concurrent lease attempts per host, so a slower
+    # lease does not multiply into a herd. Renewals and releases keep the usual limit.
+    lease_acquire_timeout = 90
 
     def __init__(self, identity, api, *, expected_actor=None):
         self.identity, self.repository, self.api = identity, identity.repository, api
@@ -217,18 +222,19 @@ class ForgejoReviewSource:
             raise Incomplete("review source actor changed")
 
     def claim(self, number, head, owner, ttl, cache_base=None):
-        from .claims import ForgejoGitClaim
+        from .claims import forgejo_lease
 
-        return ForgejoGitClaim(
+        # In the shared lease repository (decision 308); an unresolvable one is an unavailable lease.
+        return forgejo_lease(
             self.identity,
             f"review/{number}/{head}",
             owner,
             ttl,
-            source=self.identity,
             client=self.api,
             token=self.api._token,
             credential_origin=self.repository.forge,
             cache_base=cache_base,
+            acquire_timeout=self.lease_acquire_timeout,
         )
 
     def publisher_key(self):

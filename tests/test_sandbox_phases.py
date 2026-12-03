@@ -73,6 +73,12 @@ class SandboxPhases(unittest.TestCase):
                 'n = int(counter.read_text()) if counter.exists() else 0\ncounter.write_text(str(n + 1))\n'
                 'statuses = [s for s in os.environ.get("OUTPUT_CHECK_STATUSES", "").split(",") if s]\n'
                 'sys.exit(int(statuses[n]) if n < len(statuses) else 0)\n')
+            # Writes a map of PARTIAL_ENTRIES modules (default 2) to its second argument.
+            (root / 'trusted/partial_outputs_map.py').write_text(
+                'import json, os, sys\n'
+                'with open(os.environ["CALLS"], "a") as f: f.write(json.dumps(["partial_outputs_map", *sys.argv[1:]]) + "\\n")\n'
+                'n = int(os.environ.get("PARTIAL_ENTRIES", "2"))\n'
+                'open(sys.argv[2], "w").write("\\n".join([json.dumps("2026-03-17")] + [json.dumps([f"{i:016x}", f"{i:016x}.ltar"]) for i in range(n)]) + "\\n")\n')
             for name in ('bin/lake', 'drivers/audit-driver', 'drivers/local-axioms',
                          'drivers/lint-env-driver', 'watchdog/bin/lean'):
                 path = root / name
@@ -168,6 +174,28 @@ class SandboxPhases(unittest.TestCase):
         _, calls, _ = self.run_sandbox([['build']], cache=True)
         self.assertNotIn('lake_output_check', [call[0] for call in calls])
 
+    def test_a_failed_staging_build_stages_what_it_finished(self):
+        # The `partial` phase maps the modules the failed build finished, checks them against their
+        # traces (re-mapping after any it drops) and stages them for the unaudited scope.
+        def run(statuses="", **scenario):
+            scenario = {'staging': True, 'batch': True, **scenario}
+            status, calls, names = self.run_sandbox([['partial']], OUTPUT_CHECK_STATUSES=statuses, **scenario)
+            interesting = ('partial_outputs_map', 'lake_output_check', 'lake')
+            return status, [call[:3] if call[0] == 'lake' else call[:2] for call in calls if call[0] in interesting], names
+
+        mapped, check = ['partial_outputs_map', '.'], ['lake_output_check', 'discard']
+        stage = ['lake', 'cache', 'stage']
+        self.assertEqual(run(), (0, [mapped, check, stage], ['stage-partial', 'end']))
+        self.assertEqual(run('3')[:2], (0, [mapped, check, mapped, check, stage]))
+        self.assertEqual(run('3,3')[:2], (0, [mapped, check, mapped, check, mapped, check, stage]))
+        self.assertEqual(run('3,3,3')[:2], (1, [mapped, check, mapped, check, mapped, check]))
+        self.assertEqual(run('2')[:2], (1, [mapped, check]))
+        self.assertEqual(run(PARTIAL_ENTRIES=0)[:2], (1, [mapped, check]))
+        # Only a queue staging build: never an ordinary PR, nor an attested landing.
+        self.assertEqual(run(batch=False)[:2], (2, []))
+        self.assertEqual(run(staging=False)[:2], (2, []))
+        self.assertNotIn('partial', phases(), 'never part of the default sequence')
+
     def test_only_the_build_caps_leantar_threads(self):
         # Stock Lake runs one leantar per cached module, about one per CPU at once; each one's
         # rayon pool is capped so a large guest does not start thousands of threads.
@@ -232,8 +260,27 @@ class SandboxPhases(unittest.TestCase):
 class WorkflowPhaseSteps(unittest.TestCase):
     def setUp(self):
         self.steps = yaml.safe_load(WORKFLOW.read_text())['jobs']['sandboxed-build']['steps']
-        self.indices = [i for i, step in enumerate(self.steps) if 'SANDBOX_PHASE' in step.get('env', {})]
+        # The `partial` phase runs only after a failed build and is not part of the verdict.
+        self.indices = [i for i, step in enumerate(self.steps)
+                        if step.get('env', {}).get('SANDBOX_PHASE') not in (None, 'partial')]
         self.phase_steps = [self.steps[i] for i in self.indices]
+
+    def test_the_partial_step_follows_a_failed_staging_build_and_never_fails_the_job(self):
+        partial = [step for step in self.steps if step.get('env', {}).get('SANDBOX_PHASE') == 'partial']
+        self.assertEqual(len(partial), 1)
+        step, first = partial[0], self.phase_steps[0]
+        self.assertEqual(step['run'], first['run'])
+        self.assertEqual({k: v for k, v in step['env'].items() if k != 'SANDBOX_PHASE'},
+                         {k: v for k, v in first['env'].items() if k != 'SANDBOX_PHASE'})
+        self.assertIs(step['continue-on-error'], True)
+        self.assertEqual(step['if'], "${{ !cancelled() && env.INFRA != '1' && env.IS_BATCH == 'true' && "
+                         "env.STAGE_LAKE_CACHE == '1' && env.ATTESTED != 'true' && "
+                         "steps.sandbox_build.outcome == 'failure' }}")
+        self.assertNotIn('secrets.', json.dumps(step))
+        # After every verdict phase and before the combined outcome, which does not read it.
+        index = self.steps.index(step)
+        self.assertEqual(index, self.indices[-1] + 1)
+        self.assertEqual(self.steps[index + 1]['id'], 'build')
 
     def test_one_contiguous_step_per_phase_in_order(self):
         self.assertEqual([step['env']['SANDBOX_PHASE'] for step in self.phase_steps], phases())
@@ -261,7 +308,7 @@ class WorkflowPhaseSteps(unittest.TestCase):
                 self.assertNotIn('continue-on-error', step)
 
     def test_build_step_combines_the_phase_outcomes(self):
-        build = self.steps[self.indices[-1] + 1]
+        build = self.steps[self.indices[-1] + 2]
         self.assertEqual(build['id'], 'build')
         ids = [step['id'] for step in self.phase_steps]
         self.assertEqual(re.findall(r'\$\{\{ steps\.(\w+)\.outcome \}\}', build['env']['OUTCOMES']), ids)

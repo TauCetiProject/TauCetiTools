@@ -20,8 +20,17 @@ Everything else is Lake's ordinary job: the later restore steps fetch only what 
 and the build checks every trace and restores or rebuilds what differs, exactly as when the
 restored base is older than the merge base.
 
+    shared_tree.py toolchain --project DIR [--github-env FILE] [--github-output FILE]
     shared_tree.py mount --project DIR --watchdog DIR --overlay DIR --record FILE
     shared_tree.py record --overlay DIR --record FILE [--field NAME=VALUE ...]
+
+`toolchain`, run before the toolchain restore, binds the entry's copy of the official Lean
+toolchain (`toolchain/<name>/`, which Fleet ships with `ready.json`'s `toolchain` record)
+read-only at `~/.elan/toolchains/<name>` when the record's pin is exactly this job's
+`lean-toolchain`, so the job need not install it. Elan, the key, the watchdog and the sandbox's
+read-only `~/.elan` then see the same path the builder used. Anything else is a miss, and the
+restore installs the toolchain as before. It exits nonzero only if it cannot undo a bind it
+made.
 
 `mount` exits 0 on a hit or a miss, and nonzero only when it cannot leave `pr/.lake` as either
 a verified overlay or the plain empty directory it found. `record` adds the upper layer's size
@@ -47,6 +56,8 @@ OUTPUT_DIRECTORIES = ("build/lib/lean", "build/ir")
 KEY_TIMEOUT = 300
 # Characters that would end or split an overlay mount option.
 UNSAFE_OPTION = re.compile(r"[,:\\=\s]")
+# Official release pins and elan's directory name for them (toolchain_snapshot.py's rule).
+OFFICIAL_PIN = re.compile(r"leanprover/lean4:(v[0-9][A-Za-z0-9.\-]*)")
 
 
 class Miss(Exception):
@@ -109,6 +120,16 @@ def is_mount(path):
     return os.path.ismount(path)
 
 
+def bound(path):
+    """Whether path is a mount point, from the mount table: unlike os.path.ismount, this also
+    sees a bind mount whose source is on the same filesystem as its target."""
+    try:
+        return subprocess.run(["findmnt", "-n", "--mountpoint", str(path)], capture_output=True,
+                              timeout=60).returncode == 0
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
 def mount_type(path):
     try:
         return run(["findmnt", "-n", "-o", "FSTYPE", "--mountpoint", str(path)]).stdout.strip()
@@ -166,12 +187,86 @@ def prune(project, lake):
     return removed
 
 
+def toolchain(project, *, tree=TREE, toolchains=None, sudo=("sudo", "-n"), github_env=None, github_output=None):
+    """Bind the entry's copy of this job's exact toolchain where elan looks for it, or decline."""
+    toolchains = Path(toolchains) if toolchains is not None else Path.home() / ".elan/toolchains"
+    target = None
+    made = mounted = False
+    try:
+        if not tree.is_dir():
+            raise Miss("unavailable")
+        ready = read_ready(tree)
+        offered = ready.get("toolchain")
+        if not isinstance(offered, dict):
+            raise Miss("no-toolchain")
+        pin = (Path(project) / "lean-toolchain").read_text().strip()
+        match = OFFICIAL_PIN.fullmatch(pin)
+        if not match:
+            raise Miss("unofficial-pin")
+        name = "leanprover--lean4---" + match[1]
+        if offered.get("pin") != pin or offered.get("name") != name:
+            raise Miss("toolchain")
+        source = tree / "toolchain" / name
+        if source.is_symlink() or not source.is_dir():
+            raise Miss("no-toolchain-tree")
+        if not read_only(tree) or not read_only(source):
+            raise Miss("not-read-only")
+        for executable in ("bin/lean", "bin/lake"):
+            if not (source / executable).is_file() or not os.access(source / executable, os.X_OK):
+                raise Miss("incomplete-toolchain")
+        target = toolchains / name
+        if target.exists() or target.is_symlink():
+            raise Miss("already-installed")
+        toolchains.mkdir(parents=True, exist_ok=True)
+        target.mkdir()
+        made = True
+        # From here on the bind may exist whatever the command reports: exits inspect it.
+        mounted = True
+        try:
+            run([*sudo, "mount", "--bind", "-o", "ro,nosuid,nodev", str(source), str(target)])
+        except (subprocess.SubprocessError, OSError):
+            raise Miss("mount-failed") from None
+        if not bound(target) or not read_only(target) or not (target / "bin/lean").is_file():
+            raise RuntimeError("the toolchain bind is not a read-only copy of the entry's")
+        verdict = "hit"
+        print(f"Shared CI tree toolchain: hit; {name} from entry {ready['id']}, read-only")
+    except Miss as miss:
+        verdict = "miss:" + str(miss)
+    except Exception as error:  # noqa: BLE001 - any doubt takes today's path
+        verdict = "miss:error:" + type(error).__name__
+        print(f"::warning::shared CI tree toolchain failed ({type(error).__name__}: {error}); installing it")
+    if verdict != "hit" and made:
+        # Back to no toolchain at all, so the restore installs it; a stuck bind stops the job.
+        if mounted and bound(target):
+            try:
+                run([*sudo, "umount", str(target)])
+            except (subprocess.SubprocessError, OSError):
+                pass
+        try:
+            if bound(target):
+                raise OSError("still mounted")
+            target.rmdir()
+        except OSError:
+            print(f"::error::the shared CI tree toolchain bind could not be removed from {target}")
+            return 1
+    if verdict != "hit":
+        print(f"Shared CI tree toolchain: {verdict}; installing it")
+    for path, line in ((github_env, f"SHARED_TREE_TOOLCHAIN={verdict}\n"),
+                       (github_output, f"hit={'true' if verdict == 'hit' else 'false'}\n")):
+        if path:
+            with open(path, "a") as stream:
+                stream.write(line)
+    return 0
+
+
 def mount(project, watchdog, overlay, record, *, tree=TREE, key_tool=KEY_TOOL, sudo=("sudo", "-n"), github_env=None):
     started = time.monotonic()
     project = Path(project).absolute()
     lake = project / ".lake"
     overlay = Path(overlay).absolute()
     value = dict(version=1, shared_tree="unavailable", at=time.time())
+    if re.fullmatch(r"hit|miss:[a-z:A-Z-]+", os.environ.get("SHARED_TREE_TOOLCHAIN", "")):
+        value["toolchain"] = os.environ["SHARED_TREE_TOOLCHAIN"]
     if not tree.is_dir():
         # No lease in this slot: the control group, or a host with the tree off.
         write_json(record, value)
@@ -278,6 +373,10 @@ def record(overlay, path, fields):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="action", required=True)
+    t = sub.add_parser("toolchain")
+    t.add_argument("--project", required=True)
+    t.add_argument("--github-env", help="append SHARED_TREE_TOOLCHAIN=<verdict> here")
+    t.add_argument("--github-output", help="append hit=true or hit=false here")
     m = sub.add_parser("mount")
     m.add_argument("--project", required=True)
     m.add_argument("--watchdog", required=True)
@@ -289,6 +388,8 @@ def main(argv=None):
     r.add_argument("--record", required=True)
     r.add_argument("--field", action="append", default=[], help="NAME=VALUE to add to the record")
     args = parser.parse_args(argv)
+    if args.action == "toolchain":
+        return toolchain(args.project, github_env=args.github_env, github_output=args.github_output)
     if args.action == "mount":
         return mount(args.project, args.watchdog, args.overlay, args.record, github_env=args.github_env)
     fields = {}

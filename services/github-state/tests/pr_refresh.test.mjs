@@ -341,3 +341,21 @@ test('batched PR reads publish independent members and cannot overwrite a newer 
   assert.equal((await f.store.exec('SELECT dirty FROM jobs WHERE key=?',key)).one().dirty,1);
  }finally{await f.close();}
 });
+
+test('a committed refresh re-derives survey review facts that a stale projection hides',async()=>{
+ const f=await fixture();try{
+  await seed(f);
+  const board=(id,at,sha)=>({id,updated_at:at,created_at:at,user:{login:'reviewer'},body:'<!--tauceti-scoreboard-->\n<!--tauceti-meta:v1 '+JSON.stringify({head_sha:sha,mode:'commit',states:{placement:'blocking_request'}})+'-->'});
+  const comment=async(id,at,sha)=>{await f.state.put('issue_comments',id,board(Number(id),at,sha),Date.now(),false,'7');await f.state.membership('issue_comments:{"number":7}',id,true);};
+  const stored=async()=>JSON.parse((await f.store.exec("SELECT data FROM survey_state WHERE number='7'")).one().data).meta.head_sha;
+  await comment('1','2026-11-01T09:00:00Z',old);await f.state.hydrateSurvey('7');const stale=await f.state.projectedSurvey('7');
+  await comment('2','2026-11-01T10:00:00Z',head);
+  // An obsolete projection marked clean, as a lost invalidation left it.
+  await f.store.exec("UPDATE survey_state SET data=? WHERE number='7'",stale);await f.store.exec("DELETE FROM survey_dirty WHERE number='7'");
+  assert.equal(await stored(),old);
+  upstream(f,async()=>({data:record(),api:'core'}));
+  assert.equal((await f.state.refreshPR({repository:'org/repo',number:7,expected_head:old})).outcome,'refreshed');
+  assert.equal(await stored(),head);
+  assert.equal((await f.store.exec("SELECT number FROM survey_dirty WHERE number='7'")).toArray().length,0);
+ }finally{await f.close();}
+});

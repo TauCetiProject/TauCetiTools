@@ -108,6 +108,12 @@ build ran past the hosted runner time limit; CI recovery retries once". The retr
 picker again, so it builds on Fleet when Fleet has room. Candidate code cannot claim the retry without
 spending the full limit on a hosted runner. Queue batches and source candidates have no such limit.
 
+A build that never started because a runner setup step failed (the elan, bubblewrap, Lean toolchain
+or watchdog install, or the Mathlib or Lake cache download) is handled the same way. PR CI skips the
+shim probe, which needs elan and bubblewrap, and posts the `build` description "infrastructure
+failure: a runner setup step failed; CI recovery retries once"; the run's warning names the step. A
+queue batch gets a terminal failure naming the step instead.
+
 Each pass also reports stuck heads: open, non-draft, non-`self-tested` heads that, three hours after
 their last push, have no `build` status and no live pr-build, or whose build and its one retry were
 both interrupted, and that carry none of the final-state labels (`awaiting-author`,

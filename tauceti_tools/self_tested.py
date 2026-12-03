@@ -31,8 +31,11 @@ THREADS_DESCRIPTION = "infrastructure failure: the CI host ran out of threads; C
 # PR CI's `build` description for a build on a GitHub-hosted runner stopped at the hosted build time
 # limit (pr-build.yml): infrastructure, which ci_recovery retries once, like the thread failure.
 HOSTED_TIMEOUT_DESCRIPTION = "infrastructure failure: the build ran past the hosted runner time limit; CI recovery retries once"
+# PR CI's `build` description for a build never started because a runner setup step (elan,
+# bubblewrap, toolchain or cache download) failed (pr-build.yml): infrastructure, retried once.
+SETUP_DESCRIPTION = "infrastructure failure: a runner setup step failed; CI recovery retries once"
 # Every infrastructure failure that is owed one retry and is not a verdict on the head.
-INFRASTRUCTURE_DESCRIPTIONS = (THREADS_DESCRIPTION, HOSTED_TIMEOUT_DESCRIPTION)
+INFRASTRUCTURE_DESCRIPTIONS = (THREADS_DESCRIPTION, HOSTED_TIMEOUT_DESCRIPTION, SETUP_DESCRIPTION)
 
 
 def context(number):
@@ -71,8 +74,9 @@ def red_build(state, description=""):
 
     Such a build removes the label from that head's PR, whoever the author: the label
     skips PR CI, it does not overrule PR CI that ran and failed. A cut-off build, or one
-    that failed only because the CI host ran out of threads or because a hosted build ran past
-    its time limit, is infrastructure, not a verdict, and leaves the label in place.
+    that failed only because the CI host ran out of threads, a hosted build ran past its time
+    limit or a runner setup step failed, is infrastructure, not a verdict, and leaves the label
+    in place.
     """
     return (str(state or "").lower() in {"failure", "error"}
             and not str(description or "").startswith((CUT_OFF_DESCRIPTION, *INFRASTRUCTURE_DESCRIPTIONS)))

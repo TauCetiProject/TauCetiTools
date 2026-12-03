@@ -350,7 +350,8 @@ class StockLakePublication(unittest.TestCase):
                     step_env = {name: values[name] for name in step.get("env", {})}
                     result = subprocess.run(
                         ["bash", "-c", step["run"]], cwd=workspace, capture_output=True, text=True, timeout=120,
-                        env={**env, **step_env, "RUNNER_TEMP": str(temp), "GITHUB_REPOSITORY": REPO,
+                        # CACHE_SCOPE is the publisher job's own env (the repository unless `unaudited`).
+                        env={**env, **step_env, "RUNNER_TEMP": str(temp), "GITHUB_REPOSITORY": REPO, "CACHE_SCOPE": REPO,
                              "GITHUB_OUTPUT": str(temp / "output")},
                     )
                     shown = [line for line in (result.stdout + result.stderr).splitlines()

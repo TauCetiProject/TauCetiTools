@@ -196,9 +196,29 @@
 #   scripts/lint-env.sh                # check against the baseline
 #   scripts/lint-env.sh --update       # rewrite the baseline from the current state
 #   scripts/lint-env.sh --prepare DIR  # only write the sealed inputs (see SECURITY MODEL) to DIR
+#   scripts/lint-env.sh --docscan-only # only the docstring scan and the nolint ratchet (step 1)
 #
 # With LINT_ENV_INPUTS=DIR a check reads its inputs from a directory --prepare wrote with the same
 # LINT_ONLY_MODULES and LINT_CHANGED_ONLY, instead of generating them under $TMPDIR.
+#
+# Splitting the docstring scan from the `#lint` pass: a caller that runs other checks in parallel
+# before this one (the queue worker's first stage) can run `--docscan-only` among them, so a new
+# docString violation or nolint application is reported with their findings, and the full run that
+# follows does not spend the scan's minutes again. Both runs need the same sealed LINT_ENV_INPUTS:
+#   * `--docscan-only` with LINT_DOCSCAN_SAVE=FILE writes the scan's raw output to FILE when the
+#     scan passed, after the same validation as a full run, and then prints one line
+#     `LINT-ENV-DOCSCAN-SHA256 <digest>`, the SHA-256 of the output it validated;
+#   * a full run with LINT_DOCSCAN_RESULT=FILE reads that output instead of running the scan. FILE
+#     must be a regular file in a directory, both read-only here. The output is validated again as
+#     if the scan had just printed it: its summary, linter-set line and counts carry the sealed
+#     inputs' nonce, so an output from other inputs fails. Every failure of that validation says
+#     `driver failure: the saved docstring scan was rejected`, so the caller can scan afresh.
+# Validation cannot authenticate the saved file, though: candidate code the scan started can outlive
+# it and rewrite FILE after this script saved it, in a way that keeps every tally (say, naming a
+# smaller approved linter set). So the caller must take FILE's bytes only when their SHA-256 equals
+# the digest line, read from this script's stdout through a pipe (candidate code can add to a pipe,
+# never rewrite it, and a digest line is one short write), and only when exactly one such line was
+# printed; then copy them to a file candidate code never could write, and pass that file.
 set -euo pipefail
 
 PROJECT_ROOT="${TAUCETI_PROJECT_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
@@ -209,11 +229,15 @@ ROOT='TauCeti'
 ALLOWLIST="$TRUSTED_SCRIPTS/lint-nolints-allowlist.txt"
 UPDATE=0
 PREPARE=
+DOCSCAN_ONLY=0
 [ "${1:-}" = "--update" ] && UPDATE=1
+[ "${1:-}" = "--docscan-only" ] && DOCSCAN_ONLY=1
 if [ "${1:-}" = "--prepare" ]; then
   PREPARE="${2:?lint-env: --prepare needs a directory}"
 fi
 INPUTS_DIR="${LINT_ENV_INPUTS:-}"
+DOCSCAN_SAVE="${LINT_DOCSCAN_SAVE:-}"
+DOCSCAN_RESULT="${LINT_DOCSCAN_RESULT:-}"
 # Full runs retain the coverage floors, sentinels and baseline-visibility guards below.
 # Changed-only PR runs instead calibrate imported documentation independently and
 # verify every selected module was loaded, without claiming global inventory coverage.
@@ -272,7 +296,8 @@ run_driver() {
   fi
 }
 
-fail() { echo "::error::lint-env: $*"; echo "LINT-ENV: FAIL — $*"; exit 1; }
+FAIL_CONTEXT=  # while a saved docstring scan is validated: says the saved scan was rejected
+fail() { echo "::error::lint-env: $FAIL_CONTEXT$*"; echo "LINT-ENV: FAIL — $FAIL_CONTEXT$*"; exit 1; }
 
 if [ -n "$ONLY_MODULES" ]; then
   [ "$UPDATE" != 1 ] || fail "--update needs the whole library; unset LINT_ONLY_MODULES"
@@ -281,6 +306,23 @@ fi
 
 [ -z "$PREPARE" ] || [ -z "$INPUTS_DIR" ] || fail "--prepare and LINT_ENV_INPUTS are exclusive"
 [ -z "$PREPARE" ] || [ "$UPDATE" != 1 ] || fail "--prepare and --update are exclusive"
+# The scan's output is only reusable under the sealed inputs whose nonce it carries.
+if [ -n "$DOCSCAN_SAVE" ]; then
+  [ "$DOCSCAN_ONLY" = 1 ] || fail "LINT_DOCSCAN_SAVE needs --docscan-only"
+  [ -n "$INPUTS_DIR" ] || fail "LINT_DOCSCAN_SAVE needs sealed LINT_ENV_INPUTS"
+fi
+if [ -n "$DOCSCAN_RESULT" ]; then
+  FAIL_CONTEXT="driver failure: the saved docstring scan was rejected: "
+  [ "$DOCSCAN_ONLY" != 1 ] && [ -z "$PREPARE" ] && [ "$UPDATE" != 1 ] \
+    || fail "LINT_DOCSCAN_RESULT is for a full check only (not --docscan-only, --prepare or --update)"
+  [ -n "$INPUTS_DIR" ] || fail "LINT_DOCSCAN_RESULT needs sealed LINT_ENV_INPUTS"
+  # Sealed means unwritable here, the file and its directory alike, as for LINT_ENV_INPUTS.
+  [ -f "$DOCSCAN_RESULT" ] && [ ! -L "$DOCSCAN_RESULT" ] \
+    || fail "LINT_DOCSCAN_RESULT names $DOCSCAN_RESULT, which is not a regular file"
+  [ ! -w "$DOCSCAN_RESULT" ] && [ ! -w "$(dirname "$DOCSCAN_RESULT")" ] \
+    || fail "LINT_DOCSCAN_RESULT must be read-only, but $DOCSCAN_RESULT or its directory is writable"
+  FAIL_CONTEXT=
+fi
 
 TMP="$(mktemp -d)" || fail "mktemp failed"
 trap 'rm -rf "$TMP"' EXIT
@@ -522,9 +564,20 @@ if [ -n "$PREPARE" ]; then
 fi
 
 docscan_started=$SECONDS
-if ! run_lean "$DOCDRIVER" > "$TMP/docscan.txt" 2>&1; then
+if [ -n "$DOCSCAN_RESULT" ]; then
+  # Copied before any candidate code runs in this process; validated below like a fresh scan, and
+  # any failure until the scan's checks are done names the saved scan (see the header).
+  FAIL_CONTEXT="driver failure: the saved docstring scan was rejected: "
+  cp "$DOCSCAN_RESULT" "$TMP/docscan.txt" || fail "could not read LINT_DOCSCAN_RESULT $DOCSCAN_RESULT"
+  echo "lint-env: reusing the docstring scan in $DOCSCAN_RESULT"
+elif ! run_lean "$DOCDRIVER" > "$TMP/docscan.txt" 2>&1; then
   cat "$TMP/docscan.txt"
   fail "driver failure: the docstring-scan driver did not elaborate cleanly — see output above"
+fi
+# The digest of the output validated below, for a --docscan-only run that saves it.
+scan_digest=
+if [ -n "$DOCSCAN_SAVE" ]; then
+  scan_digest=$(sha256sum < "$TMP/docscan.txt" | cut -d' ' -f1)
 fi
 echo "lint-env: timing docscan_seconds=$((SECONDS - docscan_started))"
 nsets=$(grep -cE "^LINTERSET (base|tacticAlt|noDefaultCheckType) $LINTERSETMARKER\$" "$TMP/docscan.txt" || true)
@@ -622,6 +675,49 @@ if [ "$CHANGED_ONLY" != 1 ] && [ -s "$TMP/nolints-fixed.txt" ]; then
   echo "lint-env: RATCHET — allowlist entr(y/ies) in $ALLOWLIST no longer correspond to a"
   echo "@[nolint] application; please delete these lines (a follow-up PR is fine):"
   sed 's/^/  /' "$TMP/nolints-fixed.txt"
+fi
+FAIL_CONTEXT=
+
+# --- 1c. --docscan-only: the scan's verdict against the baseline, and its output ---------
+# The docString half of step 5: the same baseline comparison and report, for the scan alone. The
+# `#lint` linters' entries are left to the full run, which judges them (and ratchets them).
+if [ "$DOCSCAN_ONLY" = 1 ]; then
+  LC_ALL=C sort -u "$TMP/violations-docscan.txt" > "$TMP/violations-docscan-sorted.txt"
+  { grep '^docString ' "$BASELINE" || true; } > "$TMP/baseline-doc.txt"
+  LC_ALL=C comm -23 "$TMP/violations-docscan-sorted.txt" "$TMP/baseline-doc.txt" > "$TMP/new.txt"
+  if [ -s "$TMP/new.txt" ]; then
+    # No `#lint` report: the locations helper finds no records and reports each one as unknown.
+    : > "$TMP/out-none.txt"
+    python3 "$TRUSTED_SCRIPTS/lint_env_locations.py" "$TMP/out-none.txt" "$TMP/new.txt" \
+      "$MODULE_IMPORT_LIST" "$PROJECT_ROOT" 0 || true
+    echo
+    echo "lint-env: NEW violation(s) not in the grandfathered baseline (as '<linter> <declaration>'):"
+    awk 'NR==FNR { want[$0]=1; next }
+         /^DOCSCAN / {
+           name = $2
+           if (("docString " name) in want) {
+             if (!h) { print "  [docString]"; h = 1 }
+             sub(/^DOCSCAN /, "#check ")
+             print "  " $0
+           }
+         }' "$TMP/new.txt" "$TMP/docscan.txt"
+    echo
+    echo "Add a docstring to each declaration above, or, as a deliberate exception, add a"
+    echo "'docString <declName>' line to $BASELINE (the scan ignores @[nolint])."
+    fail "$(wc -l < "$TMP/new.txt") new violation(s); see the list above"
+  fi
+  if [ -n "$DOCSCAN_SAVE" ]; then
+    rm -f "$DOCSCAN_SAVE" && cp "$TMP/docscan.txt" "$DOCSCAN_SAVE" \
+      || fail "could not write LINT_DOCSCAN_SAVE $DOCSCAN_SAVE"
+    # The output validated above, unchanged since: else candidate code rewrote it meanwhile.
+    [ "$(sha256sum < "$TMP/docscan.txt" | cut -d' ' -f1)" = "$scan_digest" ] \
+      && [ "$(sha256sum < "$DOCSCAN_SAVE" | cut -d' ' -f1)" = "$scan_digest" ] \
+      || fail "driver failure: the docstring scan's output changed while it was validated"
+    echo "lint-env: saved the docstring scan to $DOCSCAN_SAVE"
+    printf 'LINT-ENV-DOCSCAN-SHA256 %s\n' "$scan_digest"
+  fi
+  echo "LINT-ENV: DOCSCAN PASS: no new docString violations or nolint applications."
+  exit 0
 fi
 
 # --- 2. obtain the compiled #lint driver -----------------------------------------

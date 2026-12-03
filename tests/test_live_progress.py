@@ -22,7 +22,7 @@ class WorkflowIsolation(unittest.TestCase):
         caller = yaml.safe_load((ROOT / "tauceti_tools/assets/project/.github/workflows/pr-build.yml").read_text())
         self.assertEqual(caller["permissions"]["id-token"], "write")
         phases = [s for s in job["steps"] if "SANDBOX_PHASE" in s.get("env", {})]
-        self.assertEqual(len(phases), 6)
+        self.assertEqual(len(phases), 7)  # six verdict phases and the failed build's partial staging
         for step in phases:
             build = step["run"]
             self.assertIn('"${progress_observer[@]}" "${resource_observer[@]}" env -i /usr/bin/bwrap', build)
