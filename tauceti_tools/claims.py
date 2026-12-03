@@ -467,7 +467,7 @@ class ForgejoGitClaim(GitClaim):
 
     def _run(self, verb, env=None):
         args = ["bash", self.script, verb, self.key]
-        if verb not in {"release", "read"}:
+        if verb not in {"release", "observe"}:
             args.append(str(self.ttl))
         process = subprocess.Popen(
             args,
@@ -508,26 +508,19 @@ class ForgejoGitClaim(GitClaim):
     def _legacy_lease(self):
         """0 if the legacy repository holds no live lease on this key, 1 if it does, 2 if unknown."""
         self._prepare(self.legacy_directory, self.legacy_env)
-        if self._run("read", self.legacy_env) != 0:
-            return 2
+        # `observe` validates the lease as the protocol does: unreadable or malformed is 2, and a
+        # lease that changed while being read (a holder renewing) is 1.
+        result = self._run("observe", self.legacy_env)
+        if result != 0:
+            return 1 if result == 1 else 2
         text = (self._output or b"").decode("utf-8", "replace").strip()
         if not text:
             return 0
         try:
-            lease = json.loads(text)
-        except ValueError:
+            expires = json.loads(text)["expires_at"]
+        except (ValueError, KeyError, TypeError):
             return 2
-        # Unreadable or foreign leases are unavailable, never absent (as in claim.sh).
-        if (
-            not isinstance(lease, dict)
-            or lease.get("schema") != "tauceti-claim/v1"
-            or lease.get("resource") != self.key
-            or not isinstance(lease.get("owner"), str)
-            or not lease["owner"]
-            or type(lease.get("expires_at")) is not int
-        ):
-            return 2
-        return 1 if lease["expires_at"] > time.time() else 0
+        return 1 if expires > time.time() else 0
 
     def _command(self, verb):
         self.last_error = None
