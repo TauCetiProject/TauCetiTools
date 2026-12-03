@@ -128,8 +128,9 @@ projection with a different value (a refresh, or hydration) change what surveys
 serve. Both advance the revision, which is the survey ETag, so a conditional
 request gets the new body rather than a 304, and advance the PR-query epoch
 after they commit, so cached authenticated and public survey responses are not
-reused. A survey read still in flight across that commit stores its response
-under the previous epoch, which later requests do not use. Rebuilding a dirty
+reused. These are fenced epoch changes: a survey read still in flight across that
+commit is not shared with later requests, and its response stays cached under the
+previous epoch, which later requests do not use. Rebuilding a dirty
 projection needs neither: while the PR was dirty, reads already derived it from
 the same fragments.
 
@@ -145,8 +146,36 @@ installation accounting expiry reads only the expired prefix of the ledger.
 Snapshots paginate at 500 rows or approximately 1.49 MB per page. Continuation
 pages are written to private R2 (at most four uploads at a time), never to
 SQLite; continuation reads individual pages rather than repeatedly decoding the
-entire inventory.
+entire inventory. Each page object is the exact response body, with the fields
+that validate it (repository, a SHA-256 of the query key, observed coverage,
+read expiry, revision and coverage) in R2 custom metadata, so a valid page is
+streamed as stored without being parsed. Pages in the older format (a JSON
+envelope around the page), and any page that fails validation, take the parsing
+path, which reports the precise `cursor_*` reason. The ETag of a continuation
+page is its snapshot's revision either way.
 Concurrent queries at the same revision share a snapshot.
+
+Survey and `open_prs` first pages decode the whole open-PR inventory. Builds of
+them are shared and limited:
+- Each variant (public or authenticated, query arguments, observed coverage)
+  has at most one running build and one queued follow-up. At most two inventory
+  builds run at once across all variants; the rest wait in arrival order.
+- A request joins the variant's running build if it began at the current PR
+  epoch, or began at most 10 seconds ago with no fenced change since. Otherwise
+  it joins the queued follow-up, which begins after the running build settles
+  and so reflects every change committed before the request arrived.
+- Fenced changes are survey projection replacements and the one-time recheck
+  (above), and every `/v1/refresh-pr` reply. A client that re-reads after a
+  refresh reply never receives a build begun at an earlier PR epoch.
+- The staleness bound is therefore: a shared survey or `open_prs` first page
+  misses a PR head, state or projection change committed before the request
+  arrived only if that change was webhook-driven (or a reconciliation write) and
+  the build began at most 10 seconds before the request. It never misses a
+  fenced change. Within one PR epoch sharing is unchanged. Before this, every
+  PR epoch change forced a new build. Responses carry the revision their build
+  read, so ETags and 304s are unchanged.
+- Cached first pages are kept per variant, one entry each, and reused only at
+  the PR epoch their build began in, as before.
 
 Comment, `pull_request` and `status` webhooks also start the existing idempotent
 repository application immediately after durable archival, parking and queue submission.
