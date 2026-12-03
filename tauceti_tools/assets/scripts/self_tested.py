@@ -13,6 +13,7 @@ from pathlib import Path
 
 from github_api import APIError, Deferred, GitHub
 
+from tauceti_tools.project import CANONICAL
 from tauceti_tools.self_tested import PIN_FILES
 
 # Only these files feed check-bump.sh; candidate code is never fetched or run.
@@ -93,10 +94,11 @@ def check_bump(api, repo, head):
                 dirs.append(str(directory))
             command = ["bash", str(Path(__file__).resolve().with_name("check-bump.sh")), *dirs]
             # The alternate multi-upstream resolver owns its transport. Preserve
-            # that separate path; this adapter covers the Mathlib-only guard.
+            # that separate path; this adapter covers the Mathlib-only guard. CANONICAL comes from
+            # the package because materialize rewrites repository literals in this file.
             delegated = env.get('TAUCETI_CONF_SNAPSHOT') and (
                 env.get('TAUCETI_SOURCE_CANDIDATE') == 'true'
-                or env.get('TAUCETI_REPO', 'TauCetiProject/TauCeti') != 'TauCetiProject/TauCeti')
+                or env.get('TAUCETI_REPO', CANONICAL) != CANONICAL)
             if delegated:
                 result = subprocess.run(command, cwd=tmp, env=env, capture_output=True, text=True, timeout=120)
             else:
