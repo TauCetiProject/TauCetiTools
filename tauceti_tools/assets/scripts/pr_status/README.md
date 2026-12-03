@@ -66,7 +66,12 @@ age is a lower bound on request latency, not the PR's update age. A failed read 
 quota hold reports retained, unverified inventory rather than a zero backlog.
 
 `--budget-seconds` stops new assessments before the workflow's token expires;
-the existing checkpoint retains the remaining work. Scheduled sweeps use
+the existing checkpoint retains the remaining work. With shared evidence, a batch
+also stops starting background rechecks (PRs dirtied only by a main move, an
+expired decision or the rotating repair) `--background-seconds` after its PRs
+with their own activity are done (default `BACKGROUND_SECONDS` in `batch.py`,
+180), so the next batch, and the next fresh label, comes sooner; the retained
+background work resumes there. Scheduled sweeps use
 `--all-open`, which resumes their complete PR inventory without rereading workflow
 history or restarting the completed prefix. A resumed sweep finishes its captured
 inventory; the next fresh sweep also includes PRs opened in the meantime.
