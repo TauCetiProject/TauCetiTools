@@ -48,6 +48,39 @@ class ReviewSources(unittest.TestCase):
             source.claim(12, "a" * 40, "worker-nonce", 1800)
         self.assertEqual(claim.call_args.kwargs["acquire_timeout"], 90)
 
+    def test_review_leases_use_the_configured_lease_repository(self):
+        from tauceti_tools import claims
+
+        self.addCleanup(claims._lease_repository_ids.clear)
+        claims._lease_repository_ids.clear()
+        source = ForgejoReviewSource(self.identity, self.api)
+        with patch("tauceti_tools.claims.ForgejoGitClaim") as claim, patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TAUCETI_FORGEJO_CLAIM_REPO", None)
+            source.claim(12, "a" * 40, "worker-nonce", 1800)
+            self.assertEqual(claim.call_args.args[0], self.identity, "unset keeps leases in the PR's repository")
+            self.api.repository.side_effect = lambda ref: dict(id=99, full_name=ref.name)
+            os.environ["TAUCETI_FORGEJO_CLAIM_REPO"] = "team/leases"
+            source.claim(12, "a" * 40, "worker-nonce", 1800)
+            source.claim(13, "b" * 40, "worker-nonce", 1800)
+        lease = claim.call_args.args[0]
+        self.assertEqual((lease.repository, lease.native_id), (RepositoryRef(self.repo.forge, "team/leases"), 99))
+        self.assertEqual(claim.call_args.kwargs["source"], self.identity, "keys stay qualified by the PR's repository")
+        lookups = [c for c in self.api.repository.call_args_list if c.args[0].name == "team/leases"]
+        self.assertEqual(len(lookups), 1, "the lease repository's ID is read once per process")
+
+    def test_an_unreadable_or_malformed_lease_repository_is_an_unavailable_lease(self):
+        from tauceti_tools import claims
+
+        self.addCleanup(claims._lease_repository_ids.clear)
+        claims._lease_repository_ids.clear()
+        source = ForgejoReviewSource(self.identity, self.api)
+        self.api.repository.side_effect = Incomplete("down")
+        with patch("tauceti_tools.claims.ForgejoGitClaim") as claim:
+            for value in ("team/leases", "https://git.example.org/team/leases", "leases"):
+                with patch.dict(os.environ, {"TAUCETI_FORGEJO_CLAIM_REPO": value}):
+                    self.assertIsNone(source.claim(12, "a" * 40, "worker-nonce", 1800))
+        claim.assert_not_called()
+
     def test_status_observations_do_not_supply_execution_authority(self):
         self.api.pull.return_value = dict(head=dict(sha="a" * 40))
         source = ForgejoReviewSource(self.identity, self.api)

@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 
 from .ci_candidate import RepositoryIdentity, canonical
-from .forge import ForgeError, Incomplete
+from .forge import ForgeError, Incomplete, RepositoryRef
 from .git_credentials import scoped_git_environment
 
 
@@ -146,6 +146,50 @@ def qualified_claim_key(source, resource):
         "resource": resource,
     }
     return "v2/" + hashlib.sha256(canonical(value)).hexdigest()
+
+
+# Names (`owner/name`) a small repository, on the same Forgejo as the PRs, that holds every native
+# Forgejo lease (review and branch) instead of the PR's own repository. A lease is a push, and a push
+# first receives the target's full ref advertisement: on a content repository with tens of thousands
+# of refs each lease cost seconds and loaded the forge (decision 308). Unset keeps leases in the PR's
+# repository. Every fleet sharing a source must agree on this value, or their leases do not see each
+# other and a head may be reviewed twice.
+FORGEJO_CLAIM_REPO_ENV = "TAUCETI_FORGEJO_CLAIM_REPO"
+_lease_repository_ids: dict[tuple[str, str], int] = {}
+_lease_repository_lock = threading.Lock()
+
+
+def forgejo_lease_repository(source, client, environment=None):
+    """The repository identity that holds native leases on `source`'s pull requests.
+
+    The lease keys stay qualified by the source's server, native repository ID and resource
+    (`qualified_claim_key`), so leases for several sources share one repository without colliding,
+    and a key is the same whichever repository holds it. The configured repository's native ID is
+    read once per process; `ForgejoGitClaim` re-checks it (and Actions off, not archived, not a
+    mirror) before every lease command. Raises ForgeError or Incomplete if it cannot be read, and
+    ValueError for a malformed setting, so a misconfiguration is unavailable, never a silent
+    fallback to the content repository.
+    """
+    env = os.environ if environment is None else environment
+    name = (env.get(FORGEJO_CLAIM_REPO_ENV) or "").strip()
+    if not name:
+        return source
+    if not isinstance(source, RepositoryIdentity):
+        raise ValueError("native leases require a source identity")
+    repository = RepositoryRef(source.repository.forge, name)
+    if repository.key == source.repository.key:
+        return source
+    cache = (repository.forge.key, repository.name.casefold())
+    with _lease_repository_lock:
+        native_id = _lease_repository_ids.get(cache)
+    if native_id is None:
+        row = client.repository(repository)
+        native_id = row.get("id") if isinstance(row, dict) else None
+        if type(native_id) is not int or native_id < 1:
+            raise Incomplete("Forgejo lease repository returned no native ID")
+        with _lease_repository_lock:
+            _lease_repository_ids[cache] = native_id
+    return RepositoryIdentity(repository, native_id)
 
 
 class ForgejoGitClaim(GitClaim):

@@ -29,6 +29,17 @@ case aliases and renames retain the same source key. Existing GitHub leases keep
 their current names. Native TTLs must be positive integers at most 86400 seconds;
 each concurrent run must have a different owner nonce.
 
+Native review leases (`ForgejoReviewSource.claim`) and TauCetiWorker's native branch
+leases use `forgejo_lease_repository` to choose the claims repository. Unset,
+`TAUCETI_FORGEJO_CLAIM_REPO` keeps leases in the pull request's own repository. Set
+to `owner/name`, it names a small repository on the same Forgejo that holds every
+lease, so a lease push no longer receives the content repository's full ref
+advertisement. Keys stay qualified by the source, so they are the same in either
+repository and several sources can share one claims repository. Every fleet working
+on a source must use the same value; leases in different repositories do not see
+each other. A claims repository that cannot be read, or a malformed value, makes the
+lease unavailable (exit 2) rather than falling back to the content repository.
+
 The claims repository must have Actions disabled. Every native command checks its
 name, native ID, archive/mirror flags and Actions setting before and after Git.
 Administrative repository rename/deletion must not overlap an operation. Token

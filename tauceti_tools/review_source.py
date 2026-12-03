@@ -14,7 +14,7 @@ import re
 import subprocess
 
 from .ci_candidate import RepositoryIdentity
-from .forge import GITHUB, Forgejo, Incomplete, RepositoryRef
+from .forge import GITHUB, ForgeError, Forgejo, Incomplete, RepositoryRef
 from .forge_read import ForgejoReader
 from .git_credentials import read_private_token, scoped_git_environment
 
@@ -222,10 +222,14 @@ class ForgejoReviewSource:
             raise Incomplete("review source actor changed")
 
     def claim(self, number, head, owner, ttl, cache_base=None):
-        from .claims import ForgejoGitClaim
+        from .claims import ForgejoGitClaim, forgejo_lease_repository
 
+        try:
+            lease_repository = forgejo_lease_repository(self.identity, self.api)
+        except (ForgeError, Incomplete, ValueError):
+            return None  # the engine treats a missing claim as an unavailable lease
         return ForgejoGitClaim(
-            self.identity,
+            lease_repository,
             f"review/{number}/{head}",
             owner,
             ttl,

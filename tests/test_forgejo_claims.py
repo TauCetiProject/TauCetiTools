@@ -57,6 +57,34 @@ class NativeClaims(unittest.TestCase):
         ]:
             self.assertNotEqual(key, qualified_claim_key(source, "review/7/" + "a" * 40))
 
+    def test_configured_lease_repository_holds_the_same_qualified_key(self):
+        from tauceti_tools import claims
+
+        self.addCleanup(claims._lease_repository_ids.clear)
+        claims._lease_repository_ids.clear()
+        self.assertIs(claims.forgejo_lease_repository(self.source, self.client, {}), self.source)
+        self.assertIs(
+            claims.forgejo_lease_repository(self.source, self.client, {"TAUCETI_FORGEJO_CLAIM_REPO": "TEAM/Content"}),
+            self.source,
+            "naming the content repository itself keeps today's leases",
+        )
+        lease = claims.forgejo_lease_repository(self.source, self.client, {"TAUCETI_FORGEJO_CLAIM_REPO": " team/claims "})
+        self.assertEqual(lease, self.identity)
+        in_content = ForgejoGitClaim(
+            self.source, "review/7/" + "a" * 40, "worker-nonce", source=self.source, client=self.client,
+            token="native-token", credential_origin=self.forge, cache_base=self.root / "claims",
+        )
+        moved = self.claim()
+        self.assertEqual(moved.key, in_content.key)
+        self.assertEqual(moved.env["CLAIM_GIT_URL"], "https://source.example/team/claims.git")
+        self.assertNotEqual(moved.directory, in_content.directory, "each repository keeps its own private cache")
+        self.client.repository.side_effect = ForgeError("down")
+        claims._lease_repository_ids.clear()
+        with self.assertRaises(ForgeError):
+            claims.forgejo_lease_repository(self.source, self.client, {"TAUCETI_FORGEJO_CLAIM_REPO": "team/claims"})
+        with self.assertRaises(ValueError):
+            claims.forgejo_lease_repository(self.source, self.client, {"TAUCETI_FORGEJO_CLAIM_REPO": "claims"})
+
     def test_origin_mismatch_fails_before_cache_or_api_work(self):
         with self.assertRaises(ValueError):
             self.claim(credential_origin=Forge("forgejo", "https://other.example"))
