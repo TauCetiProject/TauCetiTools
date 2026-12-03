@@ -192,6 +192,25 @@ class ResumeTests(unittest.TestCase):
         # Retained PR 3 goes first; the rotating repair then rechecks every open PR.
         self.assertEqual([c.args[0] for c in self.labels.call_args_list], ['3', '1', '2', '4'])
 
+    def test_shared_fresh_prs_left_by_a_stopped_batch_stay_exempt_from_the_cap(self):
+        service = self.shared_service((1, 2, 3, 4, 5))
+        with patch.dict(os.environ, TAUCETI_PR_STATUS_SHARED_EVIDENCE='true'), \
+             patch('shared.State', return_value=service):
+            self.assertEqual(batch.main(self.args), 0)
+            service.changes.return_value = (101, [dict(kind='pr', id=str(n)) for n in (2, 3, 4)])
+            self.labels.side_effect = core.RateLimited('quota')
+            self.assertEqual(batch.main(self.args), 75)
+            self.assertEqual(self.read()['active']['fresh'], [2, 3, 4])
+            service.changes.return_value = (102, [])
+            self.labels.reset_mock()
+            with self.clocked(60):
+                self.assertEqual(batch.main(self.args + ['--background-seconds', '50']), 75)
+        # The retained fresh PRs all run; then the cap admits one background recheck.
+        self.assertEqual([c.args[0] for c in self.labels.call_args_list], ['2', '3', '4', '1'])
+        saved = self.read()
+        self.assertEqual(saved['active']['fresh'], [])
+        self.assertEqual(saved['last_outcome']['reason'], 'background recheck budget reached')
+
     def test_shared_background_cap_starts_at_dispatch_without_fresh_prs(self):
         service = self.shared_service((1, 2, 3))
         service.changes.return_value = (101, [dict(kind='refs', id='refs/heads/main')])

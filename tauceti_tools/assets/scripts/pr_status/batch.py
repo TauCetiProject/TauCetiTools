@@ -320,6 +320,10 @@ def load_progress(path, since):
                 raise ValueError('Invalid pending PRs')
             for number in numbers:
                 state['first_pending'].setdefault(str(number), active['started_at'])
+        # Pending PRs found by their own activity; only exempts them from the background cap.
+        fresh = active.get('fresh', [])
+        active['fresh'] = [n for n in dict.fromkeys(fresh) if n in set(active['pending'])] \
+            if isinstance(fresh, list) and all(type(n) is int for n in fresh) else []
     return state
 
 
@@ -447,7 +451,8 @@ def main(argv=None):
             active['started_at'] = discovered
             state['active'] = active
             if not args.all_open:
-                fresh = set(args.pr) | set(direct)
+                # Fresh PRs a stopped batch left unassessed stay fresh.
+                fresh = set(args.pr) | set(direct) | set(active.get('fresh', []))
             # A number with new activity in this boundary stays: the inventory may predate it.
             dropped = discovery.stale(core.transport.shared_evidence.state, state,
                                       retained - set(direct) - set(args.pr), observed)
@@ -457,6 +462,8 @@ def main(argv=None):
                 for key in map(str, dropped):
                     for field in ('retry', 'first_pending', 'decisions', 'comparisons'):
                         state[field].pop(key, None)
+            if fresh is not None:
+                active['fresh'] = [n for n in active['pending'] if n in fresh]
         elif state['active'] is None:
             started = iso(dt.datetime.now(dt.timezone.utc))
             since = iso(dt.datetime.fromisoformat(state['watermark'].replace('Z', '+00:00')) - dt.timedelta(minutes=2))
@@ -586,6 +593,8 @@ def main(argv=None):
                                 state['comparisons'].pop(key, None)
                 active['completed'][key] = checked_from
                 active['pending'].remove(number)
+                if number in active.get('fresh', ()):
+                    active['fresh'].remove(number)
                 save_progress(output, state)
 
         with ThreadPoolExecutor(max_workers=PARALLEL) as pool:
