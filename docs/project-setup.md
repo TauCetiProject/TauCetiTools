@@ -118,6 +118,12 @@ the App manifest and setup instructions include it. The setting reaches every to
 `TAUCETI_SCOREBOARD_SIGNERS`; a project that leaves it out exports nothing, so a value a
 worker host sets for itself stands, and a project that sets it replaces that value.
 
+A project that brings signers in after reviews have accumulated can keep them: a team or a
+login list followed by `since <instant>`, as in
+`signers = "@ExampleOrg/reviewers since 2026-12-15T00:00:00Z"` (ISO-8601 with its offset),
+begins the rule at that instant, and a scoreboard last edited before it counts whoever
+posted it. Every scoreboard posted or edited from then on needs a signer.
+
 Commands select configuration in this order: explicit `--conf PATH_OR_HTTPS_URL`,
 `TAUCETI_CONF`, `./tauceti.toml`, then `tauceti.toml` at the current Git checkout's root.
 For example, `tauceti doctor` works from the content checkout or any of its subdirectories.

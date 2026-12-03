@@ -33,9 +33,12 @@ DOCS = "https://github.com/TauCetiProject/TauCetiTools/blob/main/docs/project-se
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 REF_RE = re.compile(r"[0-9a-f]{40}\Z")
 _LOGIN = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[bot\])?"
-# The review engine's grammar for scoreboard signers: a team, every account, or named logins.
+# The review engine's grammar for scoreboard signers: a team, every account, or named logins. A
+# team or logins may end in `since <instant>`, which counts the boards last edited before it.
+_INSTANT = r"\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)"
 SIGNERS_RE = re.compile(
-    rf"@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+|\*|{_LOGIN}(?:\s*,\s*{_LOGIN})*"
+    rf"(?:@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+|{_LOGIN}(?:\s*,\s*{_LOGIN})*)"
+    rf"(?:\s+since\s+{_INSTANT})?|\*"
 )
 QUALIFIED_ONLY = "qualified-only:unavailable"
 QUALIFIED_CONTEXT_VARIABLES = (
@@ -462,7 +465,8 @@ def _validate(raw: dict, source: str) -> Project:
     if "rubrics_ref" in review and not REF_RE.fullmatch(str(review["rubrics_ref"])):
         raise ConfigError("review.rubrics_ref must be an immutable full commit SHA")
     if "signers" in review and not (isinstance(review["signers"], str) and SIGNERS_RE.fullmatch(review["signers"])):
-        raise ConfigError('review.signers must be "@org/team", a comma-separated list of logins, or "*"')
+        raise ConfigError('review.signers must be "@org/team" or a comma-separated list of logins, either '
+                          'optionally followed by "since <ISO-8601 instant with its offset>", or "*"')
     for name, value in _table(raw, "features").items():
         if not isinstance(value, bool):
             raise ConfigError(f"features.{name} must be true or false")

@@ -160,12 +160,14 @@ class ProjectTests(unittest.TestCase):
     def test_scoreboard_signers_reach_the_review_engine_as_written(self):
         text = initial_configuration("one/Project", "human")
         self.assertNotIn("TAUCETI_SCOREBOARD_SIGNERS", parse(text.encode()).environment())
-        for value in ("@one/reviewers", "*", "alice, bob_2, review-app[bot]"):
+        for value in ("@one/reviewers", "*", "alice, bob_2, review-app[bot]",
+                      "@one/reviewers since 2026-12-15T00:00:00Z", "alice, bob since 2026-12-15T01:00:00+01:00"):
             with self.subTest(value=value):
                 project = parse((text + f'\n[review]\nsigners = "{value}"\n').encode())
                 self.assertEqual(project.environment()["TAUCETI_SCOREBOARD_SIGNERS"], value)
                 self.assertEqual(project._local_environment()["TAUCETI_SCOREBOARD_SIGNERS"], value)
-        for bad in ('""', '"@reviewers"', '"@one/team/extra"', '"alice; bob"', '"alice,,bob"', '["alice"]'):
+        for bad in ('""', '"@reviewers"', '"@one/team/extra"', '"alice; bob"', '"alice,,bob"', '["alice"]',
+                    '"* since 2026-12-15T00:00:00Z"', '"alice since 2026-12-15T00:00:00"', '"alice since noon"'):
             with self.subTest(bad=bad), self.assertRaises(ConfigError):
                 parse((text + f"\n[review]\nsigners = {bad}\n").encode())
 
