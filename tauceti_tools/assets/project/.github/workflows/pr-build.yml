@@ -1,6 +1,6 @@
 name: pr-build
 # GitHub evaluates the caller title; recovery associates dispatches on main with their PR.
-run-name: ${{ github.event_name == 'repository_dispatch' && github.event.action == 'tauceti-bors-staging' && format('bors branch={0} batch={1} head={2} base={3}', github.event.client_payload.base_ref || 'unknown', github.event.client_payload.batch_id, github.event.client_payload.head_sha, github.event.client_payload.base_sha) || format('pr-build {0}', github.event.pull_request.number || inputs.pr || github.event.client_payload.pr || github.event.merge_group.head_sha || github.run_id) }}
+run-name: ${{ github.event_name == 'repository_dispatch' && github.event.action == 'tauceti-source-candidate-v2' && format('source request={0}', github.event.client_payload.request.request_id) || github.event_name == 'repository_dispatch' && (github.event.action == 'tauceti-bors-staging' || github.event.action == 'tauceti-bors-attested') && format('bors branch={0} batch={1} head={2} base={3}', github.event.client_payload.base_ref || 'unknown', github.event.client_payload.batch_id, github.event.client_payload.head_sha, github.event.client_payload.base_sha) || format('pr-build {0}', github.event.pull_request.number || inputs.pr || github.event.client_payload.pr || github.event.merge_group.head_sha || github.run_id) }}
 on:
   pull_request_target:
     types: [opened, synchronize, reopened]
@@ -15,16 +15,20 @@ on:
   # default-branch workflow definition, not a candidate's .github/ files. A human
   # approval also requests ordinary PR CI; that dispatch carries no authority.
   repository_dispatch:
-    types: [tauceti-bors-staging, tauceti-bors-pr-approved]
+    # `tauceti-bors-attested`: the queue lands a batch its trusted repair worker already verified, without
+    # rebuilding it (decision 200); the callee confirms the attestation with the queue first.
+    types: [tauceti-bors-staging, tauceti-bors-attested, tauceti-bors-pr-approved, tauceti-source-candidate-v2]
   workflow_dispatch:
     inputs:
       pr: { description: "PR number to build", required: true, type: string }
+      maintenance: { description: "Prioritized maintenance recovery build", type: boolean, default: false }
 
 permissions:
   contents: read
   pull-requests: read
   statuses: write
   actions: read
+  id-token: write  # reusable build job uses a telemetry-only OIDC audience
 jobs:
   validate:
     uses: __TOOLS_REPO__/.github/workflows/pr-build.yml@__TOOLS_REF__
@@ -35,7 +39,10 @@ jobs:
       project_ref: ${{ github.workflow_sha }}
       lean_root: TauCeti
       roadmap_dir: TauCetiRoadmap
+      source_candidate_enabled: ${{ vars.FORGEJO_SOURCE_CI_ENABLED == 'true' }}
+      repair_bot_login: tauceti-review-bot[bot]
     secrets:
+      CI_SOURCE_READ_TOKEN: ${{ secrets.CI_SOURCE_READ_TOKEN }}
       APP_ID: ${{ secrets.APP_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
       FLEET_READ_TOKEN: ${{ secrets.FLEET_READ_TOKEN }}

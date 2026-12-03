@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {postgresFixture,PostgresStore,postgresSQL,rawReceiptLookup} from './postgres_runtime.mjs';
+import {postgresFixture,PostgresStore,postgresSQL,rawReceiptLookup,SURVEY_INDEX_VERSION} from './postgres_runtime.mjs';
 const enabled=Boolean(process.env.TEST_POSTGRES_URL && process.env.TEST_POSTGRES_MIGRATION_URL);
 const pg=(name,fn)=>test(name,{skip:!enabled},fn);
 function requireDirectCleanup(){const host=new URL(process.env.TEST_POSTGRES_URL).hostname;assert.ok(host.endsWith('.neon.tech')&&!host.split('.')[0].endsWith('-pooler'),'Session termination fault tests require a direct, unpooled Neon test endpoint');}
@@ -165,6 +165,47 @@ pg('stored survey hydration batches large histories without GitHub calls',async(
   await f.state.hydrateSurvey('7');assert.ok(calls<60,'SQL statements must be batched, not per comment: '+calls);
   const facts=JSON.parse(await f.state.projectedSurvey('7'));assert.equal(facts.contest.id,'1100');assert.equal(facts.contest.rubric,'reuse');
   assert.equal((await f.store.exec('SELECT COUNT(*) n FROM survey_fragments')).one().n,1100);
+ }finally{await f.close();}
+});
+pg('global surveys batch dirty projections without per-PR SQL and retain exact membership',async()=>{
+ const f=await postgresFixture();try {
+  const count=300;
+  const resources=[],collections=[{key:'open_prs:{}',operation:'open_prs',args:'{}'}],fragments=[],members=[];
+  for(let number=1;number<=count;number++) {
+   const n=String(number),sha=number.toString(16).padStart(40,'0');
+   resources.push({kind:'pr',id:n,parent:null,data:JSON.stringify({number,headRefOid:sha,state:'OPEN',isDraft:false,labels:[],author:{login:'fixture'}})});
+   resources.push({kind:'statuses',id:'statuses:'+JSON.stringify({sha}),parent:null,data:JSON.stringify([{context:'build',state:'SUCCESS'}])});
+   members.push({collection:'open_prs:{}',id:n});
+   collections.push({key:'statuses:'+JSON.stringify({sha}),operation:'statuses',args:JSON.stringify({sha})});
+   for(const kind of ['issue_comments','review_comments'])collections.push({key:kind+':'+JSON.stringify({number}),operation:kind,args:JSON.stringify({number})});
+   const issue=String(9007199254741000n+BigInt(number)*10n),root=String(9007199254741001n+BigInt(number)*10n),reply=String(9007199254741002n+BigInt(number)*10n);
+   fragments.push({kind:'issue_comments',id:issue,parent:n,data:JSON.stringify({id:issue,updated:'2026-10-30',meta:{head_sha:sha,states:{reuse:'green'}},rebase_heads:[]})});
+   fragments.push({kind:'review_comments',id:root,parent:n,data:JSON.stringify({id:root,parent:null,root:'reuse',reply:false})});
+   fragments.push({kind:'review_comments',id:reply,parent:n,data:JSON.stringify({id:reply,parent:root,root:null,reply:true,created_at:'2026-10-30'})});
+   for(const [kind,id] of [['issue_comments',issue],['review_comments',root],['review_comments',reply]])members.push({collection:kind+':'+JSON.stringify({number}),id});
+  }
+  // Removed fragments and membership belonging to a different parent must never leak.
+  fragments.push({kind:'issue_comments',id:'1',parent:'1',data:JSON.stringify({id:'1',updated:'9999',meta:{head_sha:'orphan'},rebase_heads:[]})});
+  fragments.push({kind:'issue_comments',id:'2',parent:'1',data:JSON.stringify({id:'2',updated:'9999',meta:{head_sha:'wrong-parent'},rebase_heads:[]})});
+  members.push({collection:'issue_comments:{"number":2}',id:'2'});
+  await f.admin.query(`INSERT INTO ${f.schema}.resources(kind,id,parent,data,updated,observed,revision,tombstone) SELECT kind,id,parent,data,'',0,0,0 FROM jsonb_to_recordset($1::jsonb) AS r(kind text,id text,parent text,data text)`,[JSON.stringify(resources)]);
+  await f.admin.query(`INSERT INTO ${f.schema}.collections(key,operation,args,complete,verified,revision) SELECT key,operation,args,1,0,0 FROM jsonb_to_recordset($1::jsonb) AS r(key text,operation text,args text)`,[JSON.stringify(collections)]);
+  await f.admin.query(`INSERT INTO ${f.schema}.members(collection,id) SELECT collection,id FROM jsonb_to_recordset($1::jsonb) AS r(collection text,id text)`,[JSON.stringify(members)]);
+  await f.admin.query(`INSERT INTO ${f.schema}.survey_fragments(kind,id,parent,data) SELECT kind,id,parent,data FROM jsonb_to_recordset($1::jsonb) AS r(kind text,id text,parent text,data text)`,[JSON.stringify(fragments)]);
+  await f.admin.query(`INSERT INTO ${f.schema}.survey_hydrated(number,contract) SELECT id,$1 FROM ${f.schema}.resources WHERE kind='pr'`,[SURVEY_INDEX_VERSION]);
+  await f.admin.query(`INSERT INTO ${f.schema}.survey_state(number,data,revision) SELECT id,'{"meta":null,"contest":null,"rebase_heads":[]}',0 FROM ${f.schema}.resources WHERE kind='pr'`);
+  await f.admin.query(`INSERT INTO ${f.schema}.survey_dirty(number) SELECT id FROM ${f.schema}.resources WHERE kind='pr'`);
+  const reference=JSON.parse(await f.state.projectedSurvey('1'));
+  let reads=0,pointReads=0,writes=0;
+  f.state.store=intercept(f.store,sql=>{reads++;if(!/^SELECT\b/.test(sql))writes++;if(/f\.parent=\?/.test(sql))pointReads++;});
+  f.env.INSTALLATIONS=new Proxy({},{get(){throw Error('Discovery attempted GitHub access');}});
+  const result=await f.state.query({repository:repo.name,operation:'survey',args:{roadmap:'auto',stages:'rebase,review'}},true);
+  assert.equal(result.status,'ok');assert.equal(result.complete,true);assert.equal(result.data.length,count);
+  assert.equal(pointReads,0,'dirty projections must not perform one remote scan per history per PR');
+  assert.ok(reads<40,'SQL work must scale with parent batches, not dirty PRs: '+reads);assert.equal(writes,0);
+  console.info(JSON.stringify({fixture:'global-dirty-survey',prs:count,sql_statements:reads,per_pr_fragment_reads:pointReads,writes}));
+  for(const item of result.data){assert.equal(item.review.meta.head_sha,item.pr.headRefOid);assert.equal(item.review.contest.rubric,'reuse');assert.equal(item.review.issue_complete,true);assert.equal(item.review.review_complete,true);}
+  assert.deepEqual({...result.data[0].review,markers:undefined,issue_complete:undefined,review_complete:undefined},{...reference,markers:undefined,issue_complete:undefined,review_complete:undefined});
  }finally{await f.close();}
 });
 pg('long file paths retain exact identity, update and membership uniqueness beyond B-tree tuple limits',async()=>{
@@ -360,7 +401,8 @@ pg('grouped publication packs mixed old bodies and preserves duplicate, tombston
   const newer=JSON.parse((await f.store.exec("SELECT data FROM resources WHERE kind='pr' AND id='260'")).one().data);
   assert.equal(newer.body.endsWith('\u0000tail'),true);
   assert.equal((await f.store.exec("SELECT tombstone FROM resources WHERE kind='pr' AND id='261'")).one().tombstone,1);
-  assert.equal(JSON.parse((await f.store.exec("SELECT data FROM resources WHERE kind='pr' AND id=?",'pr:{"number":1}')).one().data).state,'CLOSED');
+  assert.equal(JSON.parse((await f.store.exec("SELECT data FROM resources WHERE kind='pr' AND id='1'")).one().data).state,'CLOSED');
+  assert.equal((await f.store.exec("SELECT COUNT(*) n FROM resources WHERE kind='pr' AND id=?",'pr:{"number":1}')).one().n,0,'canonical PR replaces the legacy alias');
   const delta={repository:repo.name,operation:'pr_delta'};await f.state.enqueue(delta,0);
   const deltaJob=await f.state.claim((await f.store.exec('SELECT * FROM jobs WHERE key=?','pr_delta:{}')).one());
   const changed=rows.slice(0,180).map(row=>({...row,state:row.number===1?'OPEN':'CLOSED',updatedAt:new Date(fixed+2).toISOString()}));
@@ -571,6 +613,8 @@ pg('concurrent raw receipt checks use one PostgreSQL read batch without entering
   const group=lookup.runGroup(ids.map((id,i)=>async()=>{if(i===ids.length-1)await lastBody;return lookup.known(repo,id);}));
   await new Promise(resolve=>setTimeout(resolve,30));assert.equal(requests,0,'a slow original body must not split the group at the old20ms window');release();
   const results=await group;assert.deepEqual(results,ids.map(id=>known.includes(id)));assert.equal(requests,1);assert.equal(readBatches,1);assert.equal(lookup.summary().known_lookups,known.length);
+  // Standalone reads are single-statement read-only batches; count only the lookup.
+  f.store.http.transaction=transaction;
   assert.equal((await f.store.exec('SELECT COUNT(*) n FROM deliveries')).one().n,known.length);for(const table of['changes','jobs','resources'])assert.equal((await f.store.exec('SELECT COUNT(*) n FROM '+table)).one().n,0);
  }finally{await f.close();}
 });
@@ -591,4 +635,26 @@ pg('transactional spill decoding and commit survive a saturated maintenance budg
   assert.equal(decoded.length,8);assert.ok(decoded.every(v=>v.id==='90071992547409931234'&&v.observed===123&&v.verified===456));
   assert.equal((await f.store.exec('SELECT at FROM demand WHERE key=?','independent-spill-read')).one().at,123);
  }finally{for(const done of release)done();await f.close();}
+});
+
+pg('authenticated survey uses observed builds without awaiting missing-history writes',async()=>{
+ const f=await postgresFixture();try{
+  const {state}=f,sha='a'.repeat(40),other='b'.repeat(40);
+  await complete(state,{operation:'open_prs'});
+  await state.put('pr','7',{number:7,state:'OPEN',headRefOid:sha,isDraft:false,labels:[{name:'awaiting-review'}]});await state.membership('open_prs:{}','7',true);
+  await state.put('status_context',sha+':build',{context:'build',state:'SUCCESS',startedAt:'2026-10-30T20:00:00Z'},Date.now(),false,sha,true);
+  await state.put('status_context',other+':build',{context:'build',state:'FAILURE',startedAt:'2026-10-30T21:00:00Z'},Date.now(),false,other,true);
+  let reads=0,writes=0;state.store=intercept(f.store,sql=>{reads++;if(!/^SELECT\b/.test(sql))writes++;});
+  f.env.INSTALLATIONS=new Proxy({},{get(){throw Error('Public survey called GitHub');}});
+  state.backgroundDemand=()=>{}; // Inventory renewal is already an independent background task.
+  const q={repository:repo.name,operation:'survey',args:{roadmap:'auto',stages:'rebase,review'}};
+  const result=await state.query(q);assert.equal(result.status,'ok');const row=result.data[0];
+  assert.equal(row.pr.statusCheckRollupCoverage,'webhook_observed');assert.deepEqual(row.pr.statusCheckRollup,[{context:'build',state:'SUCCESS',startedAt:'2026-10-30T20:00:00Z'}]);
+  assert.equal(row.review.issue_complete,false);assert.equal(row.review.review_complete,false);assert.equal(writes,0);
+  assert.ok(reads<25,'prefetched statuses must not add one remote SQL read per missing status collection: '+reads);
+  state.store=f.store;assert.equal(await state.complete({operation:'statuses',args:{sha}}),false);assert.equal(await state.rows({repository:repo.name,operation:'statuses',args:{sha}}),null);
+  await state.requestOpenCoverage();
+  const jobs=(await state.store.exec('SELECT key,lane,requested_at FROM jobs')).toArray();assert.equal(jobs.length,5);assert.ok(jobs.some(j=>j.key==='pr:{"number":7}'));assert.ok(jobs.every(j=>j.lane==='requested' && j.requested_at===null));
+  await state.requestOpenCoverage();assert.equal((await state.store.exec('SELECT COUNT(*) n FROM jobs')).one().n,5);
+ }finally{await f.close();}
 });

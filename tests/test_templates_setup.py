@@ -34,6 +34,11 @@ class SetupFixture(unittest.TestCase):
 
 
 class SetupTemplateTests(SetupFixture):
+    def test_runtime_environment_exports_the_configured_merge_backend(self):
+        self.assertEqual(self.project.environment()["TAUCETI_MERGE_BACKEND"], "github-queue")
+        self.project.raw["merge"] = {"backend": "bors"}
+        self.assertEqual(self.project.environment()["TAUCETI_MERGE_BACKEND"], "bors")
+
     def test_generated_content_and_roadmap_ignore_lake_without_replacing_rules(self):
         for role in ("content", "roadmap"):
             with self.subTest(role=role):
@@ -89,6 +94,19 @@ class SetupTemplateTests(SetupFixture):
             self.assertNotRegex(text, r"uses:\s+actions/[^@\s]+@v\d")
         self.assertTrue((self.root / "content/.github/workflows/claims-access.yml").is_file())
         self.assertTrue((self.root / "content/.github/workflows/pick-runner.yml").is_file())
+
+    def test_pr_status_has_no_zulip_sink_with_announcements_enabled_or_disabled(self):
+        for enabled in (False, True):
+            with self.subTest(zulip=enabled):
+                self.project.raw["features"]["zulip"] = enabled
+                checkout = self.root / f"posting-{enabled}"
+                checkout.mkdir()
+                write_project(self.project, checkout)
+                workflow = (checkout / ".github/workflows/pr-status.yml").read_text()
+                self.assertNotIn("ZULIP_", workflow)
+                self.assertNotIn("--labels-only", workflow)
+                self.assertIn("scripts/pr_status/batch.py", workflow)
+                self.assertFalse((checkout / ".github/workflows/zulip-healthcheck.yml").exists())
 
     def test_app_permission_prerequisite_precedes_registration(self):
         _, steps = app_setup(self.project, "automation", organization=True)

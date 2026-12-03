@@ -231,7 +231,10 @@ def diagnose(project: Project, *, extras=True, github=None) -> list[Finding]:
         status, summary = "failed", "No version selected"
         if pin.get("ref"):
             resolved, pin_error = gh.read(f"repos/{pin['repo']}/commits/{pin['ref']}")
-            status = "unknown" if pin_error else "ready" if resolved.get("sha") == pin["ref"] else "failed"
+            # Only TauCetiTools may follow its protected main branch; every other tool is pinned.
+            follows_main = tool == "tools" and pin["ref"] == "main" and re.fullmatch(r"[0-9a-f]{40}", str(resolved.get("sha")))
+            exact = resolved.get("sha") == pin["ref"] or follows_main
+            status = "unknown" if pin_error else "ready" if exact else "failed"
             summary = pin_error or pin["ref"]
         default_repo = "leanprover/doc-gen4" if tool == "docgen" else (
             "TauCetiProject/"
@@ -291,7 +294,7 @@ def diagnose(project: Project, *, extras=True, github=None) -> list[Finding]:
             ".github/workflows/auto-merge.yml",
             ".github/workflows/pr-status.yml",
         ]
-        if not project.legacy and any(u.get("update") for u in project.raw.get("upstreams", [])):
+        if not project.legacy and any(u.get("update") for u in project.upstreams):
             required_files.append(".github/workflows/update-upstreams.yml")
         for path in required_files:
             value, error = gh.read(f"repos/{repo}/contents/{path}?ref={project.branch}")
@@ -861,7 +864,7 @@ def dependency_findings(project, gh, again):
             raise ValueError(f"Cannot read {repo}@{revision}/{name}: {error}")
         return base64.b64decode(value["content"]).decode().strip()
 
-    policy = project.raw.get("upstreams", [])
+    policy = project.upstreams
     if not any(u.get("update") for u in policy):
         return []
     problems = []
@@ -912,6 +915,13 @@ def extra_findings(project, gh, again):
     owner = project.content.split("/")[0]
     for name in ("github_state", "bors", "cache"):
         service = project.service(name)
+        if name == "github_state" and project.environment()["TAUCETI_GITHUB_STATE_URL"] == "https://github-state.taucetiproject.org" and project.content == "TauCetiProject/TauCeti":
+            results.append(Finding(
+                "services.github_state", "ready", "Public Tau Ceti mirror selected; no client token required",
+                "Ordinary workers use the public mirror automatically. Private health and administration remain operator-only.",
+                urls=["https://github-state.taucetiproject.org"], verify=again, section="github-state",
+            ))
+            continue
         mode = service.get("mode", "off")
         results.append(
             Finding(
@@ -1126,7 +1136,7 @@ def extra_findings(project, gh, again):
         "claims": ("content", ["claims-access.yml"]),
         "docs": ("content", ["api-docs.yml", "pages.yml"] if project.legacy else ["api-docs.yml"]),
         "progress": ("roadmap", ["ci.yml", "progress-merge.yml"]),
-        "zulip": ("content", ["zulip-healthcheck.yml"]),
+        "zulip": ("roadmap", ["progress-announce.yml"]),
         "fleet": ("content", ["pick-runner.yml"]),
         "security_audit": ("content", ["nightly-verify.yml"]),
     }
@@ -1134,6 +1144,10 @@ def extra_findings(project, gh, again):
         enabled = project.feature(name)
         if not enabled:
             results.append(Finding("features." + name, "disabled", name + ": off", "Optional feature disabled"))
+            continue
+        if name == "zulip" and not project.feature("progress"):
+            results.append(Finding("features." + name, "disabled", name + ": inactive without progress",
+                                   "Zulip announcements come from the roadmap's progress-announce.yml, which needs features.progress"))
             continue
         repository = project.repos.get(role)
         missing, inaccessible = [], []
@@ -1167,7 +1181,7 @@ def extra_findings(project, gh, again):
         if name == "zulip":
             steps += [
                 "Set publication.zulip_site, zulip_channel and zulip_topic to the intended destination. At the site's /#settings/your-bots create a Generic bot, subscribe it to that channel, and store its email and API key as ZULIP_EMAIL and ZULIP_API_KEY in the content and roadmap repositories that publish announcements.",
-                "Run the existing zulip-healthcheck.yml workflow from Actions → Run workflow. Inspect its credential-consuming step; it must succeed without skipping.",
+                "Inspect a recent progress-announce.yml run in the roadmap repository. Its Zulip post must succeed without skipping.",
             ]
         if name == "fleet":
             steps += [

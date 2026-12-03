@@ -43,19 +43,49 @@ It requires an authenticated `gh` CLI. In GitHub Actions, set `GH_TOKEN` to
   login also authors a merged PR in the fetched snapshot. This excludes arbitrary external
   commenters without requiring the read-only Actions token to enumerate collaborators; a
   contributor who has authored a merged PR is inside this statistics trust boundary.
-- **Merge time** is GitHub's `mergedAt` for ordinary merges. Bors squash merges
-  leave a closed PR with no `mergedAt`; these use the creation time of the installed
-  `tau-ceti-bors[bot]` app's “Pull request successfully merged into main.” receipt.
-  An editable title prefix, queued approval, staging success, or another account's
-  comment is not evidence of a merge. Native merge timestamps take precedence and
-  each PR counts once. This normalization feeds throughput, latency, contributor
-  totals, the category grids, and pipeline health. Roadmap activity uses it when
-  reading the shared snapshot. The per-roadmap
+- **Merge time** is GitHub's `mergedAt` for ordinary merges. Bors squash merges and
+  TauCeti queue landings leave a closed PR with no `mergedAt`. When the installed
+  `tau-ceti-bors` or `tauceti-queue` app renamed the PR to `[Merged by Bors] - …`, which it
+  does as it closes a PR it landed, the merge time is that rename, read with the PR page
+  query. Any other closed PR is checked for that app's “Pull request successfully merged
+  into main.” receipt among its own comments, and uses the receipt's time: a PR someone
+  closed while its batch was building still lands, without the rename.
+  The title itself, a close by the app (it also closes PRs it rejects), a queued approval,
+  staging success, or another account's comment is not evidence of a merge. Native merge
+  timestamps take precedence and each PR counts once. This normalization feeds throughput,
+  latency, contributor totals, the category grids, and pipeline health. Roadmap activity
+  uses it when reading the shared snapshot. The per-roadmap
   line chart reads the same snapshot, including PR titles and diff sizes.
-  The first run with an old cached snapshot scans the whole comment archive to
-  backfill historical receipts and reconsider scoreboards from bors-only contributors.
-  Later runs carry the receipts forward and scan incrementally with an hour overlap;
-  unchanged cached label timelines do not prevent historical merge repair.
+  A landing, once recorded, is kept: neither a rename nor a receipt can be undone, so a later
+  page query that misses the rename does not lose it. Receipt checks cost one request per PR,
+  so a verdict of none is kept until the PR's `updatedAt` moves, and at most 500 PRs are
+  checked a run, newest closures first; a first run works through the backlog over several
+  runs. Only a run that keeps its snapshot (`--dump-data`) is capped; every other fetch,
+  including `pipeline_health.py` and the per-roadmap chart's live path, checks every
+  candidate at once.
+  Scoreboards are read by the cursor walk described under Scaling below, which reaches the
+  whole history, and their verdicts are derived every run, so a contributor whose merge a
+  receipt reveals is trusted without a rescan.
+- **Forgejo pull requests** count in the seven-day series (merges, active authors, merge
+  latency) where the project has a Forgejo repository: `--forgejo-repo https://HOST/OWNER/REPO`
+  with `--forgejo-merge-login` for each login the queue posts as there, by default the entry
+  `FORGEJO_REPOS` pairs with `--repo` (TauCeti's is
+  `https://git.taucetiproject.org/TauCetiProject/TauCeti`, whose queue posts as `kim-em`);
+  `--forgejo-repo ''` leaves it out. An author is the same contributor on both forges under the
+  same login. Every other chart and figure, and every other reader of the snapshot, still
+  describes the GitHub repository alone, because Forgejo numbers overlap GitHub's and Forgejo
+  logins need not name GitHub accounts. A Forgejo pull request has landed when one of those
+  logins posted the queue's "Pull request successfully merged into main." receipt on it, at the
+  first such receipt, or when Forgejo records its own merge; the `[Merged by Bors] - …` title is
+  only a hint, because its author can edit it. On 2026-11-23 the receipts named exactly the
+  2,525 pull requests the queue's database records as landed. A landing, once found, is kept.
+  Pull requests come from Forgejo's issue listing (`type=pulls`) and receipts from the
+  repository's comment listing, both kept in the snapshot under `forgejo`. A later run asks each
+  listing only for what was updated since ten minutes before the previous walk began, a few
+  pages; a closed pull request with the merged title and no known receipt has its own comments
+  read once per `updated_at`. Both listings page by offset, so a deletion mid-walk can shift a row
+  past the reader; a cold start, and a run a week after the last full walk, therefore read both
+  whole (about 75 and 190 pages in 2026-11).
 - Seven-day metrics use complete UTC calendar days. Merge latency is PR creation to
   merge time among PRs merged in that trailing window. Every chart is PLOTTED through the
   last complete UTC day: regenerated every three hours, a final point holding only part of
@@ -101,7 +131,18 @@ for its state clock. PRs closed before the lifecycle-label workflow landed on
 about 1,000 of GitHub's 5,000-point hourly GraphQL budget per run. Excessive missing
 state transitions stop generation rather than publishing a mislabelled clock. Issue
 comments and their v1 metadata are filtered and parsed by `gh` before reaching Python,
-so full scoreboard bodies do not accumulate in memory.
+so full scoreboard bodies do not accumulate in memory. The comment listing serves at most
+300 pages from any starting point, so it is read as a cursor walk in `updated_at` order,
+each request starting `since` the last comment of the one before. A run resumes an hour
+before the previous one's end, and the snapshot keeps every marker comment it has
+observed, so verdicts are derived again each run as trust and the set of PRs change. A
+full walk from the beginning, which is what drops deleted comments, starts weekly and is
+built beside the published set over several runs, sharing 300 requests a run with the
+walk that keeps up, before it replaces that set. Until a first full walk has finished there is no
+history to publish: with `--dump-data` the script saves the snapshot to resume from and
+exits 3 without writing assets, so the previous ones stay, and replaying such a snapshot
+with `--data` exits 3 too. Without `--dump-data` no later run could resume, so the walk
+runs to the end.
 
 All eight outputs are rendered in a staging directory and promoted only after every
 chart and the JSON payload succeeds. A failed scheduled fetch therefore keeps the

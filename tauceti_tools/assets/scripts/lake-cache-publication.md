@@ -1,64 +1,11 @@
-# Incremental Lake publication
+# Native Lake publication
 
-Only the existing audited main and merge-group producers publish. Ordinary PRs
-never stage compiled files for the shared cache. Exact builds, audits, eligibility
-and map availability gates are unchanged. Hashes check byte integrity; the audits
-establish proof correctness.
+The producer's final build writes the native map with `lake build --iofail --rehash -o .lake/outputs.jsonl` when artifact caching is enabled. This is one build, with no subsequent whole-graph output scan. Native `lake cache stage` copies the full map and artifacts after the required checks. Lake already preserves restored archives for publication.
 
-The producer keeps a toolchain-scoped snapshot of downloaded archive associations
-and SHA-256 digests outside the candidate's writable checkout. After all audits,
-stock Lake validates current traces and writes the **full** map using
-`--no-build --rehash`; candidate-written hash sidecars cannot select reused bytes.
-After the sandbox exits, workflow-pinned tooling reads archive bytes without
-following symlinks, stages changed objects, and omits only objects matching the
-snapshot and a public HEAD's size/MD5 ETag. HEAD is an optimization filter, not the
-final integrity check. Unknown ETags, missing/corrupt objects, changed toolchains
-and stale snapshots fall back to staging built bytes. Public reads share curl
-connections in batches of at most 128 objects with 64 active transfers. No new
-availability batch starts after 60 seconds or 32 observed misses; outstanding
-HEAD requests have a 15-second timeout.
+Until the pinned stock Lake includes faster process spawning or bulk restoration, `bulk-unpack-cache.py` prepares a fresh private staging cache in one native `leantar` invocation inside the offline sandbox. It validates the supported layout before atomically installing the expanded tree, removes only the satisfied private mappings, and retains each original archive beside its module. The final Lake build still verifies current inputs and reuses those archives in its native output map; changed sources rebuild normally. Unsupported layouts, existing builds and extraction failures use ordinary Lake restoration. This temporary extraction workaround adds no publication index or reconnect pass; remove it once the stock toolchain supplies the upstream fix.
 
-The isolated publisher rejects unrecognized map schemas, unsafe names, nested
-paths, symlinks, nonregular entries, extra files and inconsistent manifests. It
-GETs every omitted object and checks SHA-256, size and MD5 against the expected
-record, with three attempts of at most 30 seconds per transfer. Verified objects
-are retained within each batch, so retries fetch only missing/corrupt objects.
-A failed batch stops further verification and prevents publication. The publisher freezes the
-validated upload files and URL plan outside the hostile staging directory. Only
-inline workflow shell and curl receive credentials: artifacts upload first with
-bounded retries, then the full map uploads and is confirmed byte for byte using
-workflow-pinned, key-free tooling. Partial artifact uploads are safe to retry;
-they do not install a partial revision map. A staging tree without
-`publication.json` is treated as full staging: every mapped object is hashed and
-uploaded.
+After candidate processes exit, `lake_cache_publish.py stage` accepts only a complete flat map and ordinary archive files, copying them into a fresh host-owned directory. The isolated publisher repeats this small data boundary before receiving the upload key. Neither copy invokes candidate code or performs network requests. There is no additional publication manifest, omission protocol, inherited-object probe or digest database.
 
-If an inherited object disappears after producer staging, publication fails
-closed. Set repository variable `LAKE_CACHE_FULL_PUBLICATION=1` and launch a
-**new producer run** to transfer every built archive and repair missing objects.
-Clearing the variable restores incremental staging. Re-running only the publisher
-cannot recover bytes absent from its artifact; a new producer run is required.
-No credentials are given to that producer.
+The publisher uploads only the artifacts the bucket lacks. Re-uploading all of them (about 45,000 R2 PutObject operations, Class A) on every publication was nearly all of the bucket's cost, although consecutive publications differ in under a thousand artifacts. The key-free `lake_cache_publish.py check` records the MD5 of each frozen archive and writes a curl configuration of signed HEAD requests (Class B, a twelfth of the price) against the upload endpoint, not the CDN. An inline key-bearing step sends them. The key-free `select` skips an archive only when the bucket answered 200 with an ETag equal to that MD5, so the object in the bucket has exactly the publisher's bytes. A missing, corrupt or differing object, an error, a timeout, or no answer at all uploads the archive, so a failed check costs only the uploads it would have saved. The upload step then PUTs the selected archives with curl, to the URLs and content types `lake cache put-staged` uses, and PUTs the full map only after every archive upload succeeded. A failed upload is retryable from the complete staged artifact; no producer rerun or full-publication switch is required. The finalizer still requires the exact map to be publicly readable before landing.
 
-Staging logs report full/staged archive bytes, reused and fallback object counts,
-and seconds. Publisher logs report upload bytes, SHA verification download bytes
-and elapsed verification/upload time. Map/manifest and protocol overhead are not
-included in archive-byte totals. Inherited SHA verification consumes downloads;
-repeated IDs alone do not establish net byte or elapsed savings. Compare complete
-staging, artifact transfer, verification and upload phases when measuring savings.
-A workflow rerun uses the same pinned tooling as its original run; create a new
-run to exercise an updated workflow.
-
-Run regression checks with:
-
-```bash
-python3 scripts/test_lake_cache_publish.py --integration
-python3 scripts/test_lake_cache_reuse.py --integration
-python3 scripts/test_lake_cache_probe.py
-python3 scripts/test_lake_cache_get.py
-```
-
-The publication integration test uses stock Lake and a temporary HTTPS cache with
-a local certificate. It exercises actual upload workflow shell, omission, changed
-objects, missing/corrupt inheritance, interrupted/retried uploads, full fallback,
-fresh-checkout restoration and stale-source rejection. It uses only dummy keys
-and never contacts the production write endpoint.
+Run `python3 scripts/test_lake_cache_publish.py --integration` with stock Lean/Lake, curl and openssl. It runs the publisher workflow's own steps against a local TLS fixture with dummy credentials only, and checks failed upload ordering, retry, fresh restoration with stock `lake cache get`, skipping of identical objects, re-upload of missing or differing objects and of everything when the existence check fails, changed-source rebuilding and corrupt-download rejection.

@@ -169,7 +169,7 @@ if stable and old:
         self.write('TauCeti/Common.lean', 'author change\n')
         head = self.commit('conflict')
         candidate, policy = self.checkouts(head)
-        with self.assertRaisesRegex(integration.IntegrationConflict, 'not stacking evidence'):
+        with self.assertRaisesRegex(integration.IntegrationConflict, r'needs a rebase onto main \(not stacking evidence'):
             integration.prepare(candidate, policy, head, self.base, 'pr-integration')
         self.assertEqual(self.git('rev-parse', 'HEAD', cwd=candidate), head)
 
@@ -276,6 +276,32 @@ else:
         _, candidate = self.prepare(base=base)
         self.assertEqual((candidate / 'lakefile.toml').read_text(), 'trusted new main config\n')
 
+    def test_enabling_tactic_linter_survives_integration_and_attestation(self):
+        config = ('name = "TauCeti"\n[[lean_lib]]\nname = "TauCeti"\n'
+                  'leanOptions = { warningAsError = true }\n')
+        self.write('lakefile.toml', config)
+        base = self.commit('trusted library configuration')
+        self.write('lakefile.toml', config.replace('warningAsError = true',
+                   'warningAsError = true, weak.linter.unusedVariables.analyzeTactics = true'))
+        head = self.commit('enable tactic linting')
+        record, candidate = self.prepare(head=head, base=base)
+        self.assertIn('analyzeTactics = true', (candidate / 'lakefile.toml').read_text())
+        attested = subprocess.run(['bash', str(ROOT / 'scripts/attest-pr-config.sh'),
+                                  str(self.root / 'base'), str(candidate), record['tested_sha'],
+                                  'pull_request_target', '1', '0'], capture_output=True, text=True)
+        self.assertEqual(attested.returncode, 0, attested.stderr)
+
+    def test_linter_cannot_smuggle_other_config_changes_into_integration(self):
+        config = ('name = "TauCeti"\n[[lean_lib]]\nname = "TauCeti"\n'
+                  'leanOptions = { warningAsError = true }\n')
+        self.write('lakefile.toml', config)
+        base = self.commit('trusted library configuration')
+        self.write('lakefile.toml', config.replace('warningAsError = true',
+                   'warningAsError = false, weak.linter.unusedVariables.analyzeTactics = true'))
+        head = self.commit('also disable warning errors')
+        with self.assertRaisesRegex(ValueError, 'lakefile.toml'):
+            self.prepare(head=head, base=base)
+
     def test_git_config_hooks_filters_and_replacements_cannot_run(self):
         self.git('checkout', '-q', 'author')
         self.write('.gitattributes', '* filter=evil\n')
@@ -353,7 +379,7 @@ elif path.endswith('/actions/runs/9'):
                 'run_started_at': '2026-10-21T00:00:00Z'}
 elif path.endswith('/pulls/42'):
     head, base = os.environ['CURRENT'].split()
-    response = {'head': {'sha': head}, 'base': {'ref': base}}
+    response = {'state': 'open', 'head': {'sha': head}, 'base': {'ref': base}}
 elif '/commits/' in path and '/statuses?' in path:
     response = []
 else:
@@ -362,16 +388,22 @@ print('HTTP/2 200 OK\nContent-Type: application/json\n')
 print(json.dumps(response))
 """)
             gh.chmod(0o755)
-            report = next(s['run'] for s in STEPS if s.get('id') == 'report')
+            step = next(s for s in STEPS if s.get('id') == 'report')
+            report = step['run']
             values = {'env.IS_BATCH': 'false', 'env.PINS_KNOWN': '1', 'env.SCOPE_OK': '1',
                       'steps.pr.outputs.sha': head, 'steps.pr.outputs.status_sha': head,
                       'steps.pr.outputs.base_ref': 'main', 'steps.pr.outputs.num': '42',
                       'steps.build.outcome': 'success', 'github.repository': 'o/r',
                       'github.server_url': 'https://github.invalid', 'github.run_id': '9'}
             values.update({'env.' + key: value for key, value in (guards or {}).items()})
-            script = re.sub(r'\$\{\{ (.*?) \}\}', lambda m: values.get(m[1], ''), report)
-            script = script.replace('CI_STATUS_MAX_WAIT=600', 'CI_STATUS_MAX_WAIT=0')
-            env = dict(os.environ, PATH=str(fake) + os.pathsep + os.environ['PATH'],
+            self.assertNotIn('${{', report)
+            script = report.replace('CI_STATUS_MAX_WAIT=600', 'CI_STATUS_MAX_WAIT=0')
+            # The step's own environment, each expression taken from `values` (unset is empty).
+            step_env = {key: values.get(m[1], '') if (m := re.fullmatch(r'\$\{\{\s*(.*?)\s*\}\}', str(value)))
+                        else str(value) for key, value in step.get('env', {}).items()}
+            step_env.update({key[4:]: value for key, value in values.items() if key.startswith('env.')})
+            step_env.update(LEAN_ROOT='TauCeti')
+            env = dict({**os.environ, **step_env}, PATH=str(fake) + os.pathsep + os.environ['PATH'],
                        RUNNER_TEMP=str(root), RAW_HEAD=head, CAPTURED_BASE=base,
                        CANDIDATE_MODE='pr-integration', TESTED_SHA='f' * 40 if wrong_output else tested,
                        TESTED_TREE=tree, CURRENT=current, POSTS=str(root / 'posts'),
@@ -402,7 +434,7 @@ print(json.dumps(response))
             (dict(CONFIG_BAD='1', INFRA='1'), 'Lake configuration failed'),
             (dict(BUMP_BAD='1', INFRA='1'), 'see the scope check'),
             (dict(INTEGRATION_BAD='1', INFRA='1'), 'integration preparation failed'),
-            (dict(INTEGRATION_CONFLICT='1', INTEGRATION_BAD='1', INFRA='1'), 'conflicts')):
+            (dict(INTEGRATION_CONFLICT='1', INTEGRATION_BAD='1', INFRA='1'), 'the PR needs a rebase onto main')):
             with self.subTest(guards=guards):
                 result, posts = self.report(missing=True, guards=guards)
                 self.assertNotEqual(result.returncode, 0)
@@ -410,6 +442,7 @@ print(json.dumps(response))
                 self.assertIn(diagnostic, posts['build']['description'])
                 if guards.get('INTEGRATION_CONFLICT'):
                     self.assertEqual(posts['scope']['state'], 'success')
+                    self.assertNotIn('human', posts['build']['description'])
 
     def test_head_changes_and_retarget_cannot_publish_obsolete_results(self):
         for options in (dict(moved=True), dict(retarget=True)):
@@ -442,7 +475,8 @@ class WorkflowContract(unittest.TestCase):
         report = next(s for s in STEPS if s.get('id') == 'report')
         self.assertIn('prepare_pr_integration.py verify', report['run'])
         self.assertIn('[ "$identity_ok" != 1 ]', report['run'])
-        self.assertIn("--sha '${{ steps.pr.outputs.status_sha }}'", report['run'])
+        self.assertIn('--sha "$STATUS_SHA"', report['run'])
+        self.assertEqual(report['env']['STATUS_SHA'], '${{ steps.pr.outputs.status_sha }}')
         self.assertIn('python3 gate/scripts/ci_status.py', report['run'])
         self.assertIn('resume "$RUNNER_TEMP/tauceti-status-intents"', report['run'])
         self.assertIn('integration B=${CAPTURED_BASE:0:12} T=${TESTED_SHA:0:12}', report['run'])

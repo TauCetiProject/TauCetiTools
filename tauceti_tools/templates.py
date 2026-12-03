@@ -14,10 +14,14 @@ import tempfile
 from functools import lru_cache
 from pathlib import Path
 
-from .project import CANONICAL, ConfigError, Project, bootstrap, checkout_root
+from .project import CANONICAL, ConfigError, Project, bootstrap, bootstrap_qualified, checkout_root
 
 HERE = Path(__file__).resolve().parent
 ASSETS = HERE / "assets"
+# These consumers use local Git/Lean inputs only. Unported source-control and
+# deployment scripts must still reject qualified configuration.
+LOCAL_SCRIPTS = frozenset({"local_checks.py", "local_axioms.py", "local_lint.py", "check-expired-mathlib-shims.py"})
+MAINTENANCE_CONTROL_RUNNER = "ubuntu-24.04"
 
 # Resolve tags when updating Tools, never when generating a downstream setup PR.
 # Verified against each action's GitHub commits API on 2026-10-21.
@@ -37,12 +41,13 @@ ACTION_PINS = {
 
 def pin_actions(text: str) -> str:
     for action, commit in ACTION_PINS.items():
+        replacement = action.split("@")[0] + "@" + commit
         text = re.sub(r"(\buses:\s*)" + re.escape(action) + r"(?=\s|$)",
-                      lambda m, ref=action.split("@")[0] + "@" + commit: m[1] + ref, text)
+                      lambda m, ref=replacement: m[1] + ref, text)
     return text
 
 
-def guard_app_jobs(text: str) -> str:
+def guard_app_jobs(text: str, *, runner: str = "ubuntu-latest") -> str:
     """Skip App-dependent jobs during setup; preserve their event filters."""
     heading = re.search(r"(?m)^jobs:\n", text)
     if not heading or "\n  app-credentials:\n" in text:
@@ -114,7 +119,7 @@ def guard_app_jobs(text: str) -> str:
     preflight_if = "" if "true" in filters else "    if: >-\n      " + " || ".join("(" + value + ")" for value in sorted(filters)) + "\n"
     preflight = (
         "  app-credentials:\n" + preflight_if +
-        "    runs-on: ubuntu-latest\n"
+        "    runs-on: " + runner + "\n"
         "    permissions: {}\n"
         "    outputs:\n"
         "      ready: ${{ steps.check.outputs.ready }}\n"
@@ -136,29 +141,117 @@ def guard_app_jobs(text: str) -> str:
     return before + "jobs:\n" + preflight + jobs
 
 
-def substitutions(project: Project) -> list[tuple[str, str]]:
+def repair_cache_url(project: Project) -> str:
+    """The repair cache's public read base, or empty when ``[services.repair_cache]`` is off."""
+    service = project.service("repair_cache")
+    if service.get("mode", "off") == "off":
+        return ""
+    return str(service.get("url", "")).rstrip("/")
+
+
+def automation_login(project: Project) -> str:
+    """The login of the project's automation App, which opens its lint repair PRs.
+
+    Tau Ceti's is its review bot. Other projects register the App as `REPOSITORY-automation`, and
+    GitHub derives its slug from that name: lower case, with each run of characters other than
+    letters and digits replaced by `-` (`Example.Ceti-automation` has slug `example-ceti-automation`).
+    Set `services.automation.app_slug` when the App has another slug.
+    """
+    if project.legacy:
+        return "tauceti-review-bot[bot]"
+    # The repository name through the qualified reference, which a project on any forge has
+    # (`project.content` is GitHub-only).
+    name = project.repository_ref("content").name.split("/")[1] + "-automation"
+    default = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    return project.service("automation").get("app_slug", default) + "[bot]"
+
+
+def substitutions(project: Project, *, source_ci=False, qualified=False) -> list[tuple[str, str]]:
     """Render only trusted tool templates, never contributor/agent content."""
     root = project.roots[0]
     if len(project.roots) != 1:
         raise ValueError(
             "This release's build harness supports one Lean library root; split the library or keep its existing custom build workflow"
         )
+    repos = (
+        (
+            {role: project.repository_ref(role).name for role in project.raw["repositories"]}
+            if qualified
+            else project.repos
+        )
+        if not source_ci
+        else {}
+    )
+    content = project.repository_ref("content").name if qualified else (project.content if not source_ci else "")
+
+    def tool(name):
+        pin = project.tool_pin(name) if qualified else None
+        return {"repo": pin[0].name} if pin else ({} if qualified else project.tool(name))
+
+    repository_pairs = (
+        [
+            ("__MAINTENANCE_RUNNER__", MAINTENANCE_CONTROL_RUNNER if project.legacy else "ubuntu-latest"),
+            ("TauCetiProject/TauCetiRoadmap", repos["roadmap"]),
+            ("TauCetiProject/TauCetiReview", tool("review").get("repo", "TauCetiProject/TauCetiReview")),
+            ("TauCetiProject/TauCetiProgress", tool("progress").get("repo", "TauCetiProject/TauCetiProgress")),
+            ("TauCetiProject/TauCetiData", repos.get("data", "")),
+            ("TauCetiProject/TauCetiCI", repos.get("ci", "")),
+            ("TauCetiProject/tauceti-claims", repos.get("claims", "")),
+            (CANONICAL, content),
+            ("owner: TauCetiProject\n", "owner: " + content.split("/")[0] + "\n"),
+            ("repositories: TauCeti\n", "repositories: " + content.split("/")[1] + "\n"),
+            ("repositories: tauceti-claims\n", "repositories: " + repos.get("claims", "/").split("/")[1] + "\n"),
+        ]
+        if not source_ci
+        else [
+            ("https://github.com/TauCetiProject/TauCetiRoadmap.git", project.repository_ref("roadmap").clone_url),
+            ("https://github.com/" + CANONICAL, project.repository_ref("content").url),
+        ]
+    )
+    if qualified:
+        # Whole URLs take precedence over name substitutions. A native content
+        # binding must never produce a GitHub URL with the native name appended.
+        for role, original in (
+            ("content", CANONICAL),
+            ("roadmap", "TauCetiProject/TauCetiRoadmap"),
+            ("data", "TauCetiProject/TauCetiData"),
+            ("ci", "TauCetiProject/TauCetiCI"),
+            ("claims", "TauCetiProject/tauceti-claims"),
+        ):
+            if role in project.raw["repositories"]:
+                reference = project.repository_ref(role)
+                repository_pairs.append(("https://github.com/" + original, reference.url))
+                if role == 'content':
+                    # Render a URL prefix using the forge's own pull URL route.
+                    repository_pairs.append(('https://github.com/' + original + '/pull/', reference.pull_url(1)[:-1]))
+        for name, original in (
+            ("review", "TauCetiProject/TauCetiReview"),
+            ("progress", "TauCetiProject/TauCetiProgress"),
+        ):
+            if pin := project.tool_pin(name):
+                repository_pairs.append(("https://github.com/" + original, pin[0].url))
     pairs = [
-        ("TauCetiProject/TauCetiRoadmap", project.repos["roadmap"]),
-        ("TauCetiProject/TauCetiReview", project.tool("review").get("repo", "TauCetiProject/TauCetiReview")),
-        ("TauCetiProject/TauCetiProgress", project.tool("progress").get("repo", "TauCetiProject/TauCetiProgress")),
-        ("TauCetiProject/TauCetiData", project.repos.get("data", "")),
-        ("TauCetiProject/TauCetiCI", project.repos.get("ci", "")),
-        ("TauCetiProject/tauceti-claims", project.repos.get("claims", "")),
-        (CANONICAL, project.content),
-        ("owner: TauCetiProject\n", "owner: " + project.content.split("/")[0] + "\n"),
-        ("repositories: TauCeti\n", "repositories: " + project.content.split("/")[1] + "\n"),
-        ("repositories: tauceti-claims\n", "repositories: " + project.repos.get("claims", "/").split("/")[1] + "\n"),
+        *repository_pairs,
+        ("__SOURCE_MIRROR_ENABLED__", "true" if source_ci else "false"),
+        ("__CACHE_PUBLICATION_REQUIRED__", "true" if source_ci else "false"),
         ("https://bors.taucetiproject.org", project.service("bors").get("url", "")),
-        ("/repositories/1/active-batches", "/repositories/" + str(project.service("bors").get("repository_id", 1 if project.legacy else "")) + "/active-batches"),
+        (
+            "/repositories/1/active-batches",
+            "/repositories/"
+            + str(project.service("bors").get("repository_id", 1 if project.legacy else ""))
+            + "/active-batches",
+        ),
+        # The repair worker's cache, read by staging CI (lake-cache-services.sh). Off renders an
+        # empty URL, which leaves the service undefined and the fetch a logged no-op.
+        ("https://repair-cache.taucetiproject.org", repair_cache_url(project)),
+        (
+            'REPAIR_CACHE_SERVICE="tauceti-repair"',
+            "REPAIR_CACHE_SERVICE=" + json.dumps(project.service("repair_cache").get("name", "tauceti-repair")),
+        ),
         ("https://taucetiproject.github.io/TauCeti/docs", project.raw.get("publication", {}).get("docs_url", "")),
         ("roadmap_dir: TauCetiRoadmap", "roadmap_dir: " + project.roadmap_dir),
         ("lean_root: TauCeti", "lean_root: " + project.roots[0]),
+        ("repair_bot_login: tauceti-review-bot[bot]", "repair_bot_login: " + automation_login(project)),
         ("TauCetiRoadmap", project.roadmap_dir),
         ("TauCeti.lean", root.replace(".", "/") + ".lean"),
         ("TauCeti/", root.replace(".", "/") + "/"),
@@ -186,18 +279,24 @@ def substitutions(project: Project) -> list[tuple[str, str]]:
     return pairs
 
 
-def render(text: str, project: Project) -> str:
+def render(text: str, project: Project, *, source_ci=False, qualified=False) -> str:
     import re
 
-    pairs = dict(substitutions(project))
-    pattern = re.compile("|".join(
-        r"\bTauCeti\b" if key == "TauCeti" else
-        re.escape(key) + r"(?![A-Za-z0-9_-])" if key == CANONICAL else re.escape(key)
-        for key in sorted(pairs, key=len, reverse=True)))
+    pairs = dict(substitutions(project, source_ci=source_ci, qualified=qualified))
+    pattern = re.compile(
+        "|".join(
+            r"\bTauCeti\b"
+            if key == "TauCeti"
+            else re.escape(key) + r"(?![A-Za-z0-9_-])"
+            if key in {CANONICAL, "https://github.com/" + CANONICAL}
+            else re.escape(key)
+            for key in sorted(pairs, key=len, reverse=True)
+        )
+    )
     return pattern.sub(lambda m: pairs[m.group()], text)
 
 
-def materialize(project: Project, destination: Path, *, policy_dir: Path | None = None):
+def materialize(project: Project, destination: Path, *, policy_dir: Path | None = None, source_ci=False, qualified=False):
     # Read policy first: local callers may materialize directly over scripts/.
     policies = (
         [
@@ -215,7 +314,7 @@ def materialize(project: Project, destination: Path, *, policy_dir: Path | None 
         target = destination / source.relative_to(ASSETS / "scripts")
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
-            content = render(source.read_text(), project)
+            content = render(source.read_text(), project, source_ci=source_ci, qualified=qualified)
         except UnicodeError:
             shutil.copyfile(source, target)
         else:
@@ -232,16 +331,16 @@ def run_script(name: str, args: list[str], project: Project | None = None) -> in
     if not source.is_file():
         raise ValueError(f"No shared script named {name}")
     if project is None:
-        project = bootstrap([])
+        project = (bootstrap_qualified if name in LOCAL_SCRIPTS else bootstrap)([])
     if project is None:
         # Legacy Tau Ceti operation needs no new configuration.
         executable = source
     else:
         root = checkout_root()
         destination = Path(tempfile.mkdtemp(prefix="tauceti-scripts-"))
-        materialize(project, destination, policy_dir=root / "scripts")
+        materialize(project, destination, policy_dir=root / "scripts", qualified=name in LOCAL_SCRIPTS)
         executable = destination / name
-    command = ["python3", str(executable)] if executable.suffix == ".py" else ["bash", str(executable)]
+    command = [sys.executable, str(executable)] if executable.suffix == ".py" else ["bash", str(executable)]
     try:
         env = dict(os.environ)
         if project is not None:
@@ -252,18 +351,18 @@ def run_script(name: str, args: list[str], project: Project | None = None) -> in
             shutil.rmtree(destination, ignore_errors=True)
 
 
-@lru_cache(maxsize=1)
-def shared_import_directory() -> Path:
-    project = bootstrap([])
+@lru_cache(maxsize=2)
+def shared_import_directory(*, qualified=False) -> Path:
+    project = (bootstrap_qualified if qualified else bootstrap)([])
     if project is None:
         return ASSETS / "scripts"
     directory = Path(tempfile.mkdtemp(prefix="tauceti-imports-"))
-    materialize(project, directory, policy_dir=checkout_root() / "scripts")
+    materialize(project, directory, policy_dir=checkout_root() / "scripts", qualified=qualified)
     return directory
 
 
 def import_shared(name: str, module_name: str):
-    directory = shared_import_directory()
+    directory = shared_import_directory(qualified=name in LOCAL_SCRIPTS)
     sys.path.insert(0, str(directory))
     spec = importlib.util.spec_from_file_location(module_name, directory / name)
     if spec is None or spec.loader is None:
@@ -346,8 +445,6 @@ def write_project(project: Project, checkout: Path, role: str = "content") -> li
             "api-docs.yml": "docs",
             "pages.yml": "docs",
             "prepare_docs.py": "docs",
-            "stuck-alerts.yml": "zulip",
-            "zulip-healthcheck.yml": "zulip",
             "toolchain-tags.yml": "security_audit",
             "nightly-verify.yml": "security_audit",
             "roadmap-label.yml": "progress",
@@ -372,9 +469,6 @@ def write_project(project: Project, checkout: Path, role: str = "content") -> li
             text = render((ASSETS / "downstream/api-docs.yml").read_text(), project)
         else:
             text = render(source.read_text(), project)
-        if relative.name == "pr-status.yml" and not project.feature("zulip"):
-            text = text.replace('args=(--since', 'args=(--labels-only --since')
-            text = text.replace("Reconcile labels and Zulip posts", "Reconcile PR status labels")
         if relative.name == "claims-access.yml" and project.repos.get("claims"):
             text = text.replace(
                 "owner: " + project.content.split("/")[0], "owner: " + project.repos["claims"].split("/")[0]
@@ -407,7 +501,10 @@ def write_project(project: Project, checkout: Path, role: str = "content") -> li
             text = re.sub(r"(?m)^(        ref: )[0-9a-f]{40}$", lambda m, ref=review["ref"]: m[1] + ref, text)
         if relative.suffix in (".yml", ".yaml"):
             if relative.name not in ("pr-build.yml", "retry-ci-status.yml"):
-                text = guard_app_jobs(text)
+                runner = (MAINTENANCE_CONTROL_RUNNER
+                          if project.legacy and relative.name in ("update.yml", "pr-status.yml")
+                          else "ubuntu-latest")
+                text = guard_app_jobs(text, runner=runner)
             text = pin_actions(text)
         target.write_text(text)
         target.chmod(source.stat().st_mode & 0o777)
@@ -415,7 +512,7 @@ def write_project(project: Project, checkout: Path, role: str = "content") -> li
     return written
 
 
-def add_setup_steps(text: str) -> str:
+def add_setup_steps(text: str, *, source_mirror=False) -> str:
     """Attach shared setup to trusted project checkout steps in small caller workflows."""
     import re
 
@@ -445,7 +542,9 @@ def add_setup_steps(text: str) -> str:
           tools-repository: __TOOLS_REPO__
           tools-ref: __TOOLS_REF__
           project-directory: .
+          source-mirror-enabled: __SOURCE_MIRROR_ENABLED__
 """
+        step = step.replace("__SOURCE_MIRROR_ENABLED__", "true" if source_mirror else "false")
         if "path: gate\n" in block:
             step = step.replace("project-directory: .", "project-directory: gate")
         step = "".join(

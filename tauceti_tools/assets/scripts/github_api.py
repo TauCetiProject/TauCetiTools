@@ -17,6 +17,7 @@ import re
 import random
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 
@@ -42,11 +43,27 @@ class APIError(RuntimeError):
 class Deferred(RuntimeError):
     """Stop this credential's requests; a later reconciliation must retry."""
 
-    def __init__(self, credential, until):
+    def __init__(self, credential, until, resource=None):
         self.until = until
+        self.credential, self.resource = credential, resource
         mark_quota_unavailable()
         reset = dt.datetime.fromtimestamp(until, dt.timezone.utc).isoformat()
         super().__init__(f"GitHub {credential} rate limited; deferred until {reset}")
+
+
+class QuotaState:
+    """Quota observations shared by clients in one process, without sharing tokens."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.blocked = {}
+        self.observed = {}
+
+
+def cached_quota_refusal(message):
+    """Recognize gh's cached refusal, which has no HTTP response attached."""
+    return bool(re.fullmatch(r"(?:gh: )?API rate limit already exceeded for installation ID \d+\.?",
+                             message.strip(), re.IGNORECASE))
 
 
 def response(raw):
@@ -119,16 +136,28 @@ class GitHub:
     GraphQL costs and observed quota headers to stderr and the Actions summary.
     """
 
-    def __init__(self, *, max_wait=180, jitter=0):
+    def __init__(self, *, max_wait=180, jitter=0, source_status_target=None, quota_state=None):
+        # Only the isolated finalizer opts into this exact execution-SHA write.
+        # The candidate build keeps the default read-only source guard.
+        if source_status_target is not None and (
+            not isinstance(source_status_target, tuple) or len(source_status_target) != 2
+            or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", source_status_target[0])
+            or not re.fullmatch(r"[0-9a-f]{40}", source_status_target[1])
+        ):
+            raise ValueError("source status target requires an exact execution repository and SHA")
+        self.source_status_target = source_status_target
         self.max_wait = max_wait
         self.waited = 0
         self.jitter = jitter
         self.cached = {}
-        self.blocked = {}
+        self.quota_state = quota_state or QuotaState()
+        self.blocked = self.quota_state.blocked
         self.stats = {}
         self.known_labels = set()
         self.last_write = None
         self.renewed_status_token = None
+        # Concurrent read-only callers (the frozen scope proof) share these counters.
+        self.stats_lock = threading.Lock()
 
     def _credential(self, read):
         env = dict(os.environ)
@@ -144,7 +173,19 @@ class GitHub:
             env.pop("GITHUB_TOKEN", None)
         return os.environ.get("TAUCETI_GITHUB_WRITE_ROLE", "app-write" if token else "gh-default"), env
 
+    def _reserve_wait(self, delay):
+        """Claim `delay` seconds of the retry budget, atomically across threads."""
+        with self.stats_lock:
+            if self.waited + delay > self.max_wait:
+                return False
+            self.waited += delay
+            return True
+
     def _record(self, credential, method, path, status, headers, read):
+        with self.stats_lock:
+            self._record_locked(credential, method, path, status, headers, read)
+
+    def _record_locked(self, credential, method, path, status, headers, read):
         stat = self.stats.setdefault(credential, {"requests": 0, "reads": 0, "writes": 0, "buckets": {}})
         stat["requests"] += 1
         stat["reads" if read else "writes"] += 1
@@ -153,6 +194,9 @@ class GitHub:
             resource = "other"
         quota = {k: headers.get(f"x-ratelimit-{k}") if str(headers.get(f"x-ratelimit-{k}", "")).isdigit()
                  else None for k in ("limit", "remaining", "reset")}
+        counts = stat.setdefault('resources', {}).setdefault(resource, dict(requests=0, reads=0, writes=0))
+        counts['requests'] += 1
+        counts['reads' if read else 'writes'] += 1
         path = safe_path(path)
         stat["buckets"][resource] = quota
         # Only fixed API paths and numeric quota values are logged, never tokens or PR bodies.
@@ -169,17 +213,44 @@ class GitHub:
         """
         if path.startswith(("http:", "https:", "//")):
             raise ValueError("GitHub requests must use a relative API path")
+        source_candidate = os.environ.get("TAUCETI_SOURCE_CANDIDATE") == "true"
+        if source_candidate:
+            # The build's legacy GitHub helper owns execution/dependency reads,
+            # never Forgejo PR metadata, approvals or publication. Refuse before
+            # selecting credentials, including accidental reads of the mirror.
+            allowed = json.loads(os.environ.get("TAUCETI_CI_GITHUB_READ_REPOSITORIES", "[]"))
+            execution = json.loads(os.environ.get("TAUCETI_CI_EXECUTION_REPOSITORY", "{}"))
+            parts = path.lstrip("/").split("?", 1)[0].split("/")
+            repo = "/".join(parts[1:3]) if len(parts) >= 4 and parts[0] == "repos" else ""
+            status_write = (
+                self.source_status_target is not None and method == "POST" and read is not True
+                and path == f"repos/{self.source_status_target[0]}/statuses/{self.source_status_target[1]}"
+                and repo == execution.get("name") and isinstance(data, dict)
+                and data.get("context") in {"build", "bump-guard"}
+            )
+            if not status_write and (method != "GET" or repo not in allowed
+                    or (repo == execution.get("name") and parts[3] != "actions")):
+                raise ValueError("source metadata/publication requires the native source adapter")
         read = method == "GET" if read is None else read
         credential, env = self._credential(read)
+        if source_candidate:
+            env["GH_HOST"] = "github.com"
         now = time.time()
-        if self.blocked.get(credential, 0) > now:
-            raise Deferred(credential, self.blocked[credential])
+        resource = "graphql" if path.lstrip("/") == "graphql" else (
+            "search" if path.lstrip("/").startswith("search/") else "core")
+        quota_key = (credential, resource)
+        with self.quota_state.lock:
+            until = self.blocked.get(quota_key, 0)
+        if until > now:
+            raise Deferred(credential, until, resource)
         renewed = False
         for attempt in range(3):
             # GitHub recommends at least a second between mutative requests.
             if not read and self.last_write is not None:
                 time.sleep(max(0, self.last_write + 1 - time.monotonic()))
             argv = ["gh", "api", "--include", "--method", method, path]
+            if source_candidate:
+                argv += ["--hostname", "github.com"]
             cache_key = (credential, path)
             cached = self.cached.get(cache_key) if conditional and method == "GET" else None
             if cached:
@@ -204,13 +275,34 @@ class GitHub:
                     if secret:
                         diagnostic = diagnostic.replace(secret, "[redacted]")
                 status, headers, payload = 0, {}, {"message": diagnostic[:300]}
+                if cached_quota_refusal(diagnostic):
+                    status = 403
+            # A missing header must not misattribute a GraphQL request to REST.
+            headers.setdefault("x-ratelimit-resource", resource)
+            with self.quota_state.lock:
+                previous = self.quota_state.observed.get(quota_key, {})
+                if status == 403 and isinstance(payload, dict) and cached_quota_refusal(str(payload.get("message", ""))):
+                    if previous.get("x-ratelimit-reset"):
+                        headers["x-ratelimit-reset"] = previous["x-ratelimit-reset"]
+                self.quota_state.observed[quota_key] = {**previous, **headers}
             self.last_headers = headers
-            self._record(credential, method, path, status, headers, read)
+            rate = {}
             if path == "graphql" and isinstance(payload, dict):
                 rate = (payload.get("data") or {}).get("rateLimit") or {}
-                if "cost" in rate:
-                    stat = self.stats[credential]
-                    stat["graphql_points"] = stat.get("graphql_points", 0) + rate["cost"]
+                if isinstance(rate.get('remaining'), int):
+                    headers['x-ratelimit-remaining'] = str(rate['remaining'])
+                if rate.get('resetAt'):
+                    try:
+                        headers['x-ratelimit-reset'] = str(int(dt.datetime.fromisoformat(
+                            rate['resetAt'].replace('Z', '+00:00')).timestamp()))
+                    except (ValueError, TypeError, OverflowError):
+                        pass
+                with self.quota_state.lock:
+                    self.quota_state.observed[quota_key].update(headers)
+            self._record(credential, method, path, status, headers, read)
+            if "cost" in rate:
+                stat = self.stats[credential]
+                stat["graphql_points"] = stat.get("graphql_points", 0) + rate["cost"]
             # GraphQL can refuse a query with HTTP 200 and an errors array.
             if path == "graphql" and isinstance(payload, dict) and payload.get("errors"):
                 message = "; ".join(item.get("message", "GraphQL error") for item in payload["errors"])
@@ -227,6 +319,15 @@ class GitHub:
             if status == 304 and cached:
                 return cached[1]
             if 200 <= status < 300 and result.returncode == 0:
+                if headers.get('x-ratelimit-remaining') == '0':
+                    try:
+                        reset = float(headers.get('x-ratelimit-reset', ''))
+                        if not math.isfinite(reset) or reset <= time.time():
+                            reset = time.time()+3600
+                    except (ValueError, OverflowError):
+                        reset = time.time()+3600
+                    with self.quota_state.lock:
+                        self.blocked[quota_key] = max(self.blocked.get(quota_key, 0), reset+5)
                 if conditional and method == "GET" and headers.get("etag"):
                     self.cached[cache_key] = (headers["etag"], payload)
                 return payload
@@ -269,7 +370,7 @@ class GitHub:
                     # Missing reset data must not license a fast retry against an exhausted quota.
                     try:
                         reset = float(headers.get("x-ratelimit-reset") or now + 3600)
-                        if not math.isfinite(reset):
+                        if not math.isfinite(reset) or reset <= now:
                             reset = now + 3600
                     except (ValueError, OverflowError):
                         reset = now + 3600
@@ -278,20 +379,19 @@ class GitHub:
                     delay = 60 * 2 ** attempt
                 delay = math.ceil(delay + random.uniform(0, self.jitter))
                 until = now + delay
-                if attempt == 2 or self.waited + delay > self.max_wait:
-                    self.blocked[credential] = until
-                    raise Deferred(credential, until)
+                if attempt == 2 or not self._reserve_wait(delay):
+                    with self.quota_state.lock:
+                        self.blocked[quota_key] = max(self.blocked.get(quota_key, 0), until)
+                    raise Deferred(credential, until, resource)
                 print(f"github-api: {credential} waiting {delay}s before retry", file=sys.stderr)
                 time.sleep(delay)
-                self.waited += delay
                 continue
             # Retry reads and idempotent updates after server errors. Comment and label
             # creation POSTs are ambiguous after a server error, so reconciliation rereads state.
             if (status == 0 or status >= 500) and (read or idempotent or (status != 0 and method in {"PATCH", "PUT", "DELETE"})) and attempt < 2:
                 delay = 2 ** (attempt + 1)
-                if self.waited + delay <= self.max_wait:
+                if self._reserve_wait(delay):
                     time.sleep(delay)
-                    self.waited += delay
                     continue
             raise error
         raise AssertionError("unreachable")

@@ -43,6 +43,84 @@ class HostResourcesTests(unittest.TestCase):
                 self.assertLessEqual(value['samples'], host.MAX_SAMPLES)
                 self.assertGreaterEqual(value['sampler_cpu_s'], 0)
 
+    def test_record_names_the_sandboxed_phase_it_observed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for phase in ('lint-env', None):
+                out = Path(directory) / f'{phase}.json'
+                environment = {k: v for k, v in os.environ.items() if k != 'SANDBOX_PHASE'}
+                if phase:
+                    environment['SANDBOX_PHASE'] = phase
+                with patch.dict(os.environ, environment, clear=True):
+                    self.assertEqual(self.invoke([sys.executable, '-c', 'pass'], out), 0)
+                self.assertEqual(json.loads(out.read_text())['sandbox_phase'], phase)
+
+    def test_peak_memory_near_the_host_total_warns_without_changing_status(self):
+        gib = 2**30
+        for used, warned in ((70 * gib, False), (81 * gib, True)):
+            with self.subTest(used=used), tempfile.TemporaryDirectory() as directory:
+                out = Path(directory) / 'record.json'
+                sample = {'missing': [], 'host_used_bytes': used, 'host_memory_total_bytes': 100 * gib}
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    code = self.invoke([sys.executable, '-c', 'raise SystemExit(3)'], out, lambda: dict(sample))
+                self.assertEqual(code, 3)
+                value = json.loads(out.read_text())
+                self.assertEqual(value['host_memory_total_bytes'], 100 * gib)
+                self.assertAlmostEqual(value['host_used_peak_fraction'], used / (100 * gib))
+                self.assertEqual('::warning title=Build memory headroom::' in stdout.getvalue(), warned)
+
+    def test_memory_fraction_is_absent_without_a_total(self):
+        sampler = host.Sampler()
+        with patch.object(host, 'snapshot', return_value={'missing': ['meminfo']}):
+            sampler.sample()
+        summary = sampler.summary()
+        self.assertIsNone(summary['host_used_peak_fraction'])
+        self.assertFalse(host.memory_warning(summary))
+
+    def test_the_crossing_survives_later_samples(self):
+        gib = 2**30
+        for later in ({'missing': ['meminfo']},
+                      {'missing': [], 'host_used_bytes': 10 * gib, 'host_memory_total_bytes': 100 * gib},
+                      {'missing': [], 'host_used_bytes': 100 * gib, 'host_memory_total_bytes': 200 * gib}):
+            with self.subTest(later=later):
+                sampler = host.Sampler()
+                samples = iter([{'missing': [], 'host_used_bytes': 85 * gib, 'host_memory_total_bytes': 100 * gib},
+                                later])
+                with patch.object(host, 'snapshot', lambda: dict(next(samples))):
+                    sampler.sample()
+                    sampler.sample()
+                summary = sampler.summary()
+                self.assertAlmostEqual(summary['host_used_peak_fraction'], 0.85)
+                self.assertEqual(summary['host_memory_total_bytes'], 100 * gib)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertTrue(host.memory_warning(summary))
+
+    def test_the_boundary_warns(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(host.memory_warning({'host_used_peak_fraction': 0.8, 'host_used_peak_fraction_bytes': 80,
+                                                 'host_memory_total_bytes': 100}))
+
+    def test_an_unwritable_record_still_warns(self):
+        gib = 2**30
+        sample = {'missing': [], 'host_used_bytes': 90 * gib, 'host_memory_total_bytes': 100 * gib}
+        stdout = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(stdout):
+            out = Path(directory) / 'missing-directory' / 'record.json'
+            self.assertEqual(self.invoke([sys.executable, '-c', 'pass'], out, lambda: dict(sample)), 0)
+        self.assertIn('telemetry unavailable', stdout.getvalue())
+        self.assertIn('::warning title=Build memory headroom::', stdout.getvalue())
+
+    def test_a_capped_record_says_so(self):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            host.memory_warning({'sample_limit_reached': True})
+        self.assertIn('::notice title=Build memory headroom::', stdout.getvalue())
+
+    def test_real_meminfo_reports_the_total(self):
+        value = host.snapshot()
+        if 'meminfo' not in value['missing']:
+            self.assertGreater(value['host_memory_total_bytes'], value['host_used_bytes'])
+
     def test_missing_proc_and_unwritable_output_are_nonfatal(self):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory) / 'observation.json'
@@ -368,7 +446,10 @@ class HostResourcesTests(unittest.TestCase):
 
     def test_workflow_output_is_outside_candidate_mounts_and_nonfatal(self):
         workflow = (HERE.parent / '.github/workflows/pr-build.yml').read_text()
-        self.assertIn('python3 gate/scripts/ci_host_resources.py --out "$RUNNER_TEMP/ci-host-resources.json" --', workflow)
+        # The output is a host path under RUNNER_TEMP, given directly or through `resource_out`.
+        self.assertRegex(workflow, r'python3 gate/scripts/ci_host_resources\.py --out '
+                                   r'"\$(?:RUNNER_TEMP/ci-host-resources\.json|resource_out)" --')
+        self.assertIn('"$RUNNER_TEMP/ci-host-resources', workflow)
         self.assertIn('env -i /usr/bin/bwrap', workflow)
         self.assertNotIn('--bind "$RUNNER_TEMP"', workflow)
         self.assertNotIn('--ro-bind "$RUNNER_TEMP"', workflow)

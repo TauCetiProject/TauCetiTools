@@ -142,7 +142,8 @@ contributor rather than on the project, and treating a backlog there as
 something to fix would point effort at exactly the wrong place. They are
 reported, marked with `*`, and excluded from the bottleneck.
 
-Live depths come from the same pinned merge gate as Auto-merge. The report shows
+Live depths come from the merge gate that the project's checkout-merge-policy action
+checks out (TauCeti reads TauCetiReview main). The report shows
 label disagreements and unknown reads, with actual queue membership and any
 Mathlib reservation separately. A reservation does not remove `ready-to-merge`
 from an otherwise eligible PR, and its presence alone does not explain historical
@@ -158,8 +159,14 @@ problem.
 ## Where the data comes from
 
 Historical metrics use the same normalized snapshot as the statistics charts.
+From schema version 6, `opened_*`, `merged_*` and `open_prs` count the pull
+requests of the Forgejo mirror as well as GitHub's, with `by_forge` splitting
+them; the stage table, label drift and merge readiness are GitHub's alone,
+because Forgejo pull requests carry no lifecycle labels.
 Current readiness adds GraphQL evidence reads for open PRs, diffs only for
-otherwise approved PRs, and one queue scan using Auto-merge’s reservation policy. Fetching it walks every pull request's label timeline, which is
+otherwise approved PRs, and one queue scan: the TauCeti queue's batch members
+(its bors observation) and approved inputs not yet in a batch (its `/status`),
+plus GitHub's native merge queue for Auto-merge's reservation policy. Fetching it walks every pull request's label timeline, which is
 thousands of requests and takes tens of minutes, so:
 
 - **the Pages workflow** fetches once, writes the charts, and derives
@@ -173,7 +180,7 @@ To work offline, dump a snapshot once and replay it:
 ```
 scripts/pr_stats_graphs.py --dump-data snap.json --out-dir /tmp/charts
 scripts/pipeline_health.py --data snap.json
-# With the pinned engine at .tauceti-review/runner or TAUCETI_REVIEW_RUNNER:
+# With the merge-policy engine at .tauceti-review/runner or TAUCETI_REVIEW_RUNNER:
 scripts/pipeline_health.py --data snap.json --verify-readiness
 ```
 

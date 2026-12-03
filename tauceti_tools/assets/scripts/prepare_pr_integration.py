@@ -17,13 +17,17 @@ import shutil
 import subprocess
 import tempfile
 
+from lake_config_policy import allows_option_tightening
+
 PINS = ("lake-manifest.json", "lean-toolchain")
 LAKEFILES = ("lakefile.toml", "lakefile.lean")
 MODES = ("pr-integration", "frozen-candidate")
 
 
 class IntegrationConflict(ValueError):
-    pass
+    """H does not merge onto B. The PR needs a rebase, which the worker's rebase
+    stage takes up from GitHub's conflicting mergeability; it closes the PR once
+    its rebase attempts are spent."""
 
 
 def sha(value):
@@ -143,12 +147,12 @@ def prepare(candidate, base_checkout, head, base, mode, pins_changed=False, bump
                         break
                     conflicts.append(field)
                 if not conflicts or not pins_changed or any(p.decode() not in PINS for p in conflicts):
-                    raise IntegrationConflict(f"integration conflict between B={base} and H={head}: {conflicts!r}; needs human resolution (not stacking evidence)")
+                    raise IntegrationConflict(f"integration conflict between B={base} and H={head}: {conflicts!r}; the PR needs a rebase onto main (not stacking evidence)")
             if pins_changed:
                 # check-bump already validated the COMPLETE head pin pair against B.
                 # Preserve it as a pair, including when both branches bumped the same
                 # pin. Never combine JSON fragments or silently replace an authorized
-                # bump with base pins. Other conflicts still require human resolution.
+                # bump with base pins. Other conflicts need a rebase of the PR.
                 run("read-tree", tree)
                 for path in PINS:
                     raw = entry(head, path).decode().split()
@@ -157,16 +161,26 @@ def prepare(candidate, base_checkout, head, base, mode, pins_changed=False, bump
                     run("update-index", "--add", "--cacheinfo", f"100644,{raw[2]},{path}")
                 tree = run("write-tree").stdout.decode().strip()
                 resolution = "validated-head-pins"
-            # The executable Lake configuration must come from captured trusted B.
+            # Lake configuration comes from B, except for the same data-only
+            # Lean option tightening allowed by raw-head and integrated attestation.
             # No reset/overlay of candidate infrastructure: all other candidate
             # content remains in the tested tree, but the harness is workflow-pinned.
             for path in LAKEFILES + PINS:
                 expected = head if pins_changed and path in PINS else base
                 actual = entry(tree, path)
-                if actual != entry(expected, path):
-                    raise ValueError(f"integrated {path} differs from its authorized configuration")
                 if actual and not actual.startswith(b"100644 blob "):
                     raise ValueError(f"integrated {path} is not an ordinary file")
+                if actual != entry(expected, path):
+                    # Validate both raw H and T against captured B. An upstream
+                    # config change must not make an unapproved candidate delta
+                    # disappear into a merge or discard any existing B setting.
+                    if (path != "lakefile.toml" or not entry(base, path).startswith(b"100644 blob ")
+                            or not entry(head, path).startswith(b"100644 blob ")
+                            or not allows_option_tightening(run("show", f"{base}:{path}").stdout,
+                                                        run("show", f"{head}:{path}").stdout)
+                            or not allows_option_tightening(run("show", f"{base}:{path}").stdout,
+                                                        run("show", f"{tree}:{path}").stdout)):
+                        raise ValueError(f"integrated {path} differs from its authorized configuration")
             tested = run("commit-tree", tree, "-p", base, "-p", head,
                          data=f"CI integration of {head} into {base}\n".encode()).stdout.decode().strip()
             # Materialize using only our clean repository/config. Keep raw objects

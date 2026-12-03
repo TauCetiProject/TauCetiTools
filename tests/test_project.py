@@ -101,6 +101,16 @@ class ProjectTests(unittest.TestCase):
             self.assertIn("Deploy to GitHub Pages", workflow)
             self.assertFalse((root / ".github/workflows/pages.yml").exists())
 
+    def test_canonical_state_default_preserves_explicit_off_and_custom_urls(self):
+        project = parse(initial_configuration("TauCetiProject/TauCeti", "human").encode())
+        self.assertEqual(project.environment()["TAUCETI_GITHUB_STATE_URL"], "https://github-state.taucetiproject.org")
+        project.raw["services"]["github_state"]["mode"] = "off"
+        self.assertEqual(project.environment()["TAUCETI_GITHUB_STATE_URL"], "")
+        project.raw["services"].pop("github_state")
+        self.assertEqual(project.environment()["TAUCETI_GITHUB_STATE_URL"], "https://github-state.taucetiproject.org")
+        project.raw["services"]["github_state"] = {"mode": "custom", "url": "https://mirror.example"}
+        self.assertEqual(project.environment()["TAUCETI_GITHUB_STATE_URL"], "https://mirror.example")
+
     def test_project_and_worker_state_are_separate(self):
         a = parse(initial_configuration("one/Project", "human").encode())
         b = parse(initial_configuration("two/Project", "human").encode())
@@ -116,6 +126,23 @@ class ProjectTests(unittest.TestCase):
         source = "find TauCeti -name '*.lean'\nTauCetiProject/TauCetiTools\nTauCetiProject/TauCetiReview\n"
         self.assertEqual(render(source, project),
                          "find Arcturus -name '*.lean'\nTauCetiProject/TauCetiTools\nTauCetiProject/TauCetiReview\n")
+
+    def test_repair_bot_login_is_the_project_automation_app(self):
+        from tauceti_tools.templates import render
+        source = "      repair_bot_login: tauceti-review-bot[bot]\n"
+        project = parse(initial_configuration("kim-em/Arcturus", "human").encode())
+        self.assertEqual(render(source, project), "      repair_bot_login: arcturus-automation[bot]\n")
+        # GitHub's slug of the App name `Example.Ceti-automation`, as for `deepsource.io`.
+        dotted = parse(initial_configuration("o/Example.Ceti", "human").encode())
+        self.assertEqual(render(source, dotted), "      repair_bot_login: example-ceti-automation[bot]\n")
+        # The documented section, through parsing: it needs no `mode`.
+        custom = initial_configuration("kim-em/Arcturus", "human") + '\n[services.automation]\napp_slug = "arcturus-bot"\n'
+        self.assertEqual(render(source, parse(custom.encode())), "      repair_bot_login: arcturus-bot[bot]\n")
+        for section in ('app_slug = "Arcturus Bot"', 'app_slug = ""', 'mode = "custom"\napp_slug = "arcturus-bot"', "app_slug = 1"):
+            with self.subTest(section=section), self.assertRaises(ConfigError):
+                parse((initial_configuration("kim-em/Arcturus", "human") + "\n[services.automation]\n" + section + "\n").encode())
+        tauceti = parse(initial_configuration("TauCetiProject/TauCeti", "human").encode())
+        self.assertEqual(render(source, tauceti), source)
 
     def test_configuration_snapshot_does_not_follow_file_edits(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"XDG_STATE_HOME": tmp}, clear=True):
@@ -135,11 +162,17 @@ class ProjectTests(unittest.TestCase):
         text = initial_configuration("one/Project", "human")
         for bad in (
             text.replace('active_dir = "ProjectRoadmap"', 'active_dir = "../other"'),
-            text + '\n[tools.tools]\nrepo="one/Tools"\nref="main"\n',
+            text + '\n[tools.tools]\nrepo="one/Tools"\nref="develop"\n',
+            text + '\n[tools.tools]\nrepo="one/Tools"\nref="refs/heads/main"\n',
+            text + '\n[tools.review]\nrepo="one/Review"\nref="main"\n',
+            text + '\n[tools.progress]\nrepo="one/Progress"\nref="main"\n',
             text.replace('roots = ["Project"]', 'roots = ["$(env)"]'),
         ):
             with self.assertRaises(ConfigError):
                 parse(bad.encode())
+        # Only TauCetiTools may follow its protected main branch.
+        project = parse((text + '\n[tools.tools]\nrepo="one/Tools"\nref="main"\n').encode())
+        self.assertEqual(project.tool("tools")["ref"], "main")
 
     def test_inaccessible_repository_has_no_false_absence_or_implicit_creation(self):
         class Unavailable:

@@ -7,6 +7,8 @@ inherit the saved configuration path rather than fetching mutable online content
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import os
 import re
@@ -19,6 +21,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from .forge import GITHUB, RepositoryRef, resolve_repository
+
 try:
     import tomllib
 except ModuleNotFoundError:
@@ -28,11 +32,22 @@ CANONICAL = "TauCetiProject/TauCeti"
 DOCS = "https://github.com/TauCetiProject/TauCetiTools/blob/main/docs/project-setup.md"
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 REF_RE = re.compile(r"[0-9a-f]{40}\Z")
+QUALIFIED_ONLY = "qualified-only:unavailable"
+QUALIFIED_CONTEXT_VARIABLES = (
+    "TAUCETI_QUALIFIED_ONLY", "TAUCETI_SOURCE_CANDIDATE", "CLAIM_REPO", "CLAIM_GIT_URL",
+    "TAUCETI_CACHE_REPOSITORY", "TAUCETI_SOURCE_REPOSITORY", "TAUCETI_CI_EXECUTION_REPOSITORY",
+    "TAUCETI_CI_GITHUB_READ_REPOSITORIES", "MERGE_BACKEND", "SELF_TESTED_MERGE_BACKEND",
+)
 _active: Project | None = None
 
 
 class ConfigError(ValueError):
     pass
+
+
+def _check_project_export_context():
+    if os.environ.get("TAUCETI_SOURCE_CANDIDATE") == "true":
+        raise ConfigError("Project exports cannot replace a source-candidate CI context; use the trusted CI bootstrap")
 
 
 def _table(raw: dict, key: str) -> dict:
@@ -62,9 +77,67 @@ class Project:
     raw: dict[str, Any]
     source: str = ""
 
+    def repository_ref(self, role: str):
+        """Qualified identity for new clients; v1 names retain GitHub semantics."""
+        return resolve_repository(self.raw["repositories"][role], self.raw.get("forges"))
+
+    def ci_repository_ref(self):
+        if "ci" not in self.raw:
+            raise ConfigError("No CI execution repository is configured in [ci]")
+        return resolve_repository(self.raw["ci"]["repository"], self.raw.get("forges"))
+
+    def tool_repository_ref(self, name: str):
+        """A configured tool's qualified source, or None when that tool is absent."""
+        pin = self.tool_pin(name)
+        return pin[0] if pin else None
+
+    def tool_pin(self, name: str) -> tuple[RepositoryRef, str] | None:
+        """A configured source/revision pair. None never selects a default tool."""
+        tool = self.raw.get("tools", {}).get(name)
+        return (resolve_repository(tool["repo"], self.raw.get("forges")), tool["ref"]) if tool else None
+
+    def rubrics_pin(self) -> tuple[RepositoryRef, str] | None:
+        """The configured rubric source/revision pair, without a canonical fallback."""
+        review = self.tool_pin("review")
+        repository = (
+            self.repository_ref("review") if "review" in self.raw["repositories"] else (review[0] if review else None)
+        )
+        revision = self.raw.get("review", {}).get("rubrics_ref")
+        if revision is None and review and repository == review[0]:
+            revision = review[1]
+        if repository is None:
+            if revision is not None:
+                raise ConfigError("The rubric revision requires a configured rubric or review tool repository")
+            return None
+        if revision is None:
+            raise ConfigError("The rubric repository requires an immutable review.rubrics_ref")
+        return repository, revision
+
+    @property
+    def upstreams(self):
+        self._legacy_bindings()
+        return self.github_upstreams
+
+    @property
+    def github_upstreams(self):
+        """GitHub dependency operations, independent of the project's source forge."""
+        if any(resolve_repository(upstream["repo"], self.raw.get("forges")).forge != GITHUB
+               for upstream in self.raw.get("upstreams", [])):
+            raise ConfigError("This dependency operation requires explicitly configured GitHub upstreams")
+        return [{**upstream, "repo": resolve_repository(upstream["repo"], self.raw.get("forges")).name}
+                for upstream in self.raw.get("upstreams", [])]
+
+    def _legacy_bindings(self):
+        values = list(self.raw["repositories"].values())
+        values += [tool["repo"] for tool in self.raw.get("tools", {}).values()]
+        values += [upstream["repo"] for upstream in self.raw.get("upstreams", [])]
+        if any(resolve_repository(value, self.raw.get("forges")).forge != GITHUB for value in values):
+            raise ConfigError("This consumer uses GitHub-only bindings; use the qualified forge client before activating Forgejo")
+
     @property
     def repos(self) -> dict:
-        return self.raw["repositories"]
+        self._legacy_bindings()
+        return {role: self.repository_ref(role).name for role in self.raw["repositories"]}
 
     @property
     def content(self) -> str:
@@ -73,11 +146,14 @@ class Project:
     @property
     def key(self) -> str:
         # GitHub names are case-insensitive. This also works before repo creation.
-        return self.content.lower().replace("/", "__")
+        ref = self.repository_ref("content")
+        name = ref.name.lower().replace("/", "__")
+        return name if ref.forge == GITHUB else name + "__" + hashlib.sha256(ref.forge.key.encode()).hexdigest()[:16]
 
     @property
     def legacy(self) -> bool:
-        return self.content.lower() == CANONICAL.lower()
+        ref = self.repository_ref("content")
+        return ref.forge == GITHUB and ref.name.lower() == CANONICAL.lower()
 
     @property
     def branch(self) -> str:
@@ -85,18 +161,20 @@ class Project:
 
     @property
     def roots(self) -> list[str]:
-        return self.raw.get("lean", {}).get("roots", [self.content.split("/")[1]])
+        return self.raw.get("lean", {}).get("roots", [self.repository_ref("content").name.split("/")[1]])
 
     @property
     def roadmap_dir(self) -> str:
-        return self.raw.get("roadmap", {}).get("active_dir", self.repos["roadmap"].split("/")[1])
+        return self.raw.get("roadmap", {}).get("active_dir", self.repository_ref("roadmap").name.split("/")[1])
 
     @property
     def completed_dir(self) -> str:
         return self.raw.get("roadmap", {}).get("completed_dir", "Completed")
 
     def tool(self, name: str) -> dict:
-        return self.raw.get("tools", {}).get(name, {})
+        self._legacy_bindings()
+        value = self.raw.get("tools", {}).get(name, {})
+        return {**value, "repo": resolve_repository(value["repo"], self.raw.get("forges")).name} if value else {}
 
     def service(self, name: str) -> dict:
         return self.raw.get("services", {}).get(name, {"mode": "off"})
@@ -115,13 +193,37 @@ class Project:
         base = Path(os.environ.get("XDG_STATE_HOME", str(home / ".local/state")))
         return base / "tauceti/projects" / self.key
 
+    def _local_environment(self) -> dict[str, str]:
+        """Non-authoritative local settings shared by launchers and trusted CI."""
+        cache = self.service("cache")
+        return {
+            "TAUCETI_RUBRICS": json.dumps(self.raw.get("review", {}).get("rubrics", [])),
+            "TAUCETI_BASE_BRANCH": self.branch,
+            "TAUCETI_LEAN_ROOT": self.roots[0],
+            "TAUCETI_LEAN_ROOTS": json.dumps(self.roots),
+            "TAUCETI_ROADMAP_DIR": self.roadmap_dir,
+            "TAUCETI_COMPLETED_DIR": self.completed_dir,
+            "TAUCETI_PROJECT_KEY": self.key,
+            "TAUCETI_PROJECT_STATE": str(self.state_root),
+            "TAUCETI_DOCS_URL": self.raw.get("publication", {}).get("docs_url", ""),
+            "TAUCETI_DOCS_REF": self.raw.get("publication", {}).get("docs_ref", "origin/docgen"),
+            "TAUCETI_ZULIP_SITE": self.raw.get("publication", {}).get("zulip_site", ""),
+            "TAUCETI_ZULIP_CHANNEL": self.raw.get("publication", {}).get("zulip_channel", ""),
+            "TAUCETI_ZULIP_TOPIC": self.raw.get("publication", {}).get("zulip_topic", ""),
+            "TAUCETI_CACHE_DOMAIN": cache.get("domain", "") if cache.get("mode") != "off" else "",
+            "TAUCETI_CACHE_SERVICE": cache.get("name", self.key) if cache.get("mode") != "off" else "",
+            "TAUCETI_CACHE_ARTIFACT_URL": cache.get("artifact_url", "") if cache.get("mode") != "off" else "",
+            "TAUCETI_CACHE_REVISION_URL": cache.get("revision_url", "") if cache.get("mode") != "off" else "",
+        }
+
     def environment(self) -> dict[str, str]:
         """Complete project bindings; absent extras never inherit Tau Ceti destinations."""
         review = self.tool("review")
         progress = self.tool("progress")
-        cache = self.service("cache")
-        state = self.service("github_state")
+        state = self.raw.get("services", {}).get("github_state", {})
+        state_default = "https://github-state.taucetiproject.org" if self.content == "TauCetiProject/TauCeti" else ""
         return {
+            **self._local_environment(),
             **{
                 f"TAUCETI_{role.upper()}_NAME": value.split("/")[1]
                 for role in ("content", "roadmap", "review", "data", "ci", "claims")
@@ -136,7 +238,6 @@ class Project:
             "TAUCETI_ROADMAP_REPO": self.repos["roadmap"],
             "TAUCETI_REVIEW_REPO": review.get("repo", "TauCetiProject/TauCetiReview"),
             "TAUCETI_RUBRICS_REPO": self.repos.get("review", review.get("repo", "TauCetiProject/TauCetiReview")),
-            "TAUCETI_RUBRICS": json.dumps(self.raw.get("review", {}).get("rubrics", [])),
             "TAUCETI_REVIEW_REF": review.get("ref", ""),
             "TAUCETI_RUBRICS_REF": self.raw.get("review", {}).get("rubrics_ref", review.get("ref", "")),
             "TAUCETI_DATA_REPO": self.repos.get("data", "") if self.feature("archives") else "",
@@ -145,30 +246,80 @@ class Project:
             "TAUCETI_LEDGER_NAME": self.repos.get("data", self.content).split("/")[1],
             "TAUCETI_CI_REPO": self.repos.get("ci", "") if self.feature("ci_archive") else "",
             "TAUCETI_CLAIMS_REPO": self.repos.get("claims", "") if self.feature("claims") else "",
-            "TAUCETI_BASE_BRANCH": self.branch,
-            "TAUCETI_LEAN_ROOT": self.roots[0],
-            "TAUCETI_LEAN_ROOTS": json.dumps(self.roots),
-            "TAUCETI_ROADMAP_DIR": self.roadmap_dir,
-            "TAUCETI_COMPLETED_DIR": self.completed_dir,
-            "TAUCETI_PROJECT_KEY": self.key,
-            "TAUCETI_PROJECT_STATE": str(self.state_root),
+            "TAUCETI_MERGE_BACKEND": self.raw.get("merge", {}).get("backend", "github-queue"),
             "TAUCETI_PROGRESS_REPO": progress.get("repo", "TauCetiProject/TauCetiProgress"),
             "TAUCETI_PROGRESS_REF": progress.get("ref", ""),
-            "TAUCETI_DOCS_URL": self.raw.get("publication", {}).get("docs_url", ""),
-            "TAUCETI_DOCS_REF": self.raw.get("publication", {}).get("docs_ref", "origin/docgen"),
-            "TAUCETI_ZULIP_SITE": self.raw.get("publication", {}).get("zulip_site", ""),
-            "TAUCETI_ZULIP_CHANNEL": self.raw.get("publication", {}).get("zulip_channel", ""),
-            "TAUCETI_ZULIP_TOPIC": self.raw.get("publication", {}).get("zulip_topic", ""),
-            "TAUCETI_GITHUB_STATE_URL": state.get("url", "") if state.get("mode") != "off" else "",
-            "TAUCETI_CACHE_DOMAIN": cache.get("domain", "") if cache.get("mode") != "off" else "",
-            "TAUCETI_CACHE_SERVICE": cache.get("name", self.key) if cache.get("mode") != "off" else "",
-            "TAUCETI_CACHE_ARTIFACT_URL": cache.get("artifact_url", "") if cache.get("mode") != "off" else "",
-            "TAUCETI_CACHE_REVISION_URL": cache.get("revision_url", "") if cache.get("mode") != "off" else "",
+            "TAUCETI_GITHUB_STATE_URL": state.get("url", state_default) if state.get("mode") != "off" else "",
             "TAUCETI_BORS_URL": self.service("bors").get("url", "")
             if self.service("bors").get("mode") != "off"
             else "",
             "TAUCETI_BORS_REPOSITORY_ID": str(self.service("bors").get("repository_id", "")),
-            "TAUCETI_UPSTREAMS": json.dumps(self.raw.get("upstreams", [])),
+            "TAUCETI_UPSTREAMS": json.dumps(self.upstreams),
+        }
+
+    def qualified_environment(self) -> dict[str, str]:
+        """Settings for ported consumers; repository routing stays in the snapshot.
+
+        Nonempty invalid selectors prevent shell :- defaults from selecting a
+        GitHub repository. Validated CI request bindings are supplied separately
+        by the trusted workflow, after these project-local settings.
+        """
+        _check_project_export_context()
+        try:
+            self._legacy_bindings()
+        except ConfigError:
+            pass
+        else:
+            cleanup = (
+                dict.fromkeys(QUALIFIED_CONTEXT_VARIABLES, "")
+                if os.environ.get("TAUCETI_QUALIFIED_ONLY") == "true"
+                else {}
+            )
+            return {**cleanup, **self.environment(), "TAUCETI_QUALIFIED_ONLY": ""}
+        names = {
+            "TAUCETI_REPO",
+            "TAUCETI_ROADMAP_REPO",
+            "TAUCETI_REVIEW_REPO",
+            "TAUCETI_RUBRICS_REPO",
+            "TAUCETI_DATA_REPO",
+            "TAUCETI_LEDGER_REPO",
+            "TAUCETI_LEDGER_OWNER",
+            "TAUCETI_LEDGER_NAME",
+            "TAUCETI_CI_REPO",
+            "TAUCETI_CLAIMS_REPO",
+            "TAUCETI_PROGRESS_REPO",
+            "TAUCETI_CACHE_REPOSITORY",
+            "CLAIM_REPO",
+            "TAUCETI_SOURCE_REPOSITORY",
+            "TAUCETI_CI_EXECUTION_REPOSITORY",
+            "TAUCETI_CI_GITHUB_READ_REPOSITORIES",
+        }
+        names.update(
+            f"TAUCETI_{role}_{part}"
+            for role in ("CONTENT", "ROADMAP", "REVIEW", "DATA", "CI", "CLAIMS")
+            for part in ("OWNER", "NAME")
+        )
+        names.update(QUALIFIED_CONTEXT_VARIABLES)
+        try:
+            upstreams = json.dumps(self.github_upstreams)
+        except ConfigError:
+            upstreams = QUALIFIED_ONLY  # Unported dependency access must fail, not skip checks.
+        return {
+            **self._local_environment(),
+            **dict.fromkeys(names, QUALIFIED_ONLY),
+            "TAUCETI_QUALIFIED_ONLY": "true",
+            "TAUCETI_SOURCE_CANDIDATE": QUALIFIED_ONLY,
+            "CLAIM_GIT_URL": "qualified-only://unavailable",
+            "TAUCETI_GITHUB_STATE_URL": "",
+            "TAUCETI_UPSTREAMS": upstreams,
+            "MERGE_BACKEND": "queue",
+            "TAUCETI_MERGE_BACKEND": "queue",
+            "SELF_TESTED_MERGE_BACKEND": "queue",
+            "TAUCETI_BORS_URL": "",
+            "TAUCETI_BORS_REPOSITORY_ID": "",
+            "TAUCETI_REVIEW_REF": QUALIFIED_ONLY,
+            "TAUCETI_RUBRICS_REF": QUALIFIED_ONLY,
+            "TAUCETI_PROGRESS_REF": QUALIFIED_ONLY,
         }
 
 
@@ -190,6 +341,33 @@ def parse(data: bytes, source: str = "") -> Project:
 
 
 def _validate(raw: dict, source: str) -> Project:
+    if type(raw.get("schema_version")) is int and raw.get("schema_version") == 2:
+        normalized = copy.deepcopy(raw)
+        connections = normalized.pop("forges", {})
+        ci = normalized.pop("ci", {})
+        try:
+            if not isinstance(connections, dict):
+                raise ValueError("forges must be a table")
+            for spec in connections.values():
+                resolve_repository({"forge": "check", "name": "check/check"}, {"check": spec})
+            for role, value in _table(normalized, "repositories").items():
+                normalized["repositories"][role] = resolve_repository(value, connections).name
+            for tool in _table(normalized, "tools").values():
+                if not isinstance(tool, dict):
+                    raise ValueError("tools must contain tables")
+                tool["repo"] = resolve_repository(tool.get("repo"), connections).name
+            for upstream in normalized.get("upstreams", []):
+                upstream["repo"] = resolve_repository(upstream.get("repo"), connections).name
+            if "ci" in raw:
+                if not isinstance(ci, dict) or set(ci) != {"backend", "repository"} or ci["backend"] != "github-actions":
+                    raise ValueError("ci requires backend = github-actions and repository")
+                if resolve_repository(ci["repository"], connections).forge.kind != "github":
+                    raise ValueError("github-actions requires a GitHub execution repository")
+        except (ValueError, TypeError, KeyError, AttributeError) as error:
+            raise ConfigError(str(error)) from error
+        normalized["schema_version"] = 1
+        _validate(normalized, source)
+        return Project(raw, source)
     allowed = {
         "schema_version",
         "project",
@@ -250,8 +428,11 @@ def _validate(raw: dict, source: str) -> Project:
         if not isinstance(value, dict):
             raise ConfigError(f"tools.{name} must have repo and ref fields")
         repository(value.get("repo", ""), f"tools.{name}.repo")
+        # [tools.tools] may follow TauCetiTools' protected main branch (TauCeti does); other tools are pinned.
+        if name == "tools" and value.get("ref") == "main":
+            continue
         if not isinstance(value.get("ref"), str) or not REF_RE.fullmatch(value["ref"]):
-            raise ConfigError(f"tools.{name}.ref must be a full immutable 40-character commit SHA. Run gh api repos/{value['repo']}/commits/HEAD --jq .sha and put the returned SHA in ref under [tools.{name}].")
+            raise ConfigError(f"tools.{name}.ref must be a full immutable 40-character commit SHA{' or main' if name == 'tools' else ''}. Run gh api repos/{value['repo']}/commits/HEAD --jq .sha and put the returned SHA in ref under [tools.{name}].")
     review = _table(raw, "review")
     if "rubrics" in review and (
         not isinstance(review["rubrics"], list)
@@ -270,6 +451,20 @@ def _validate(raw: dict, source: str) -> Project:
     if raw.get("features", {}).get("progress") and not raw.get("tools", {}).get("progress"):
         raise ConfigError("features.progress = true requires [tools.progress] repo and a full immutable ref")
     for name, value in _table(raw, "services").items():
+        if name == "automation":
+            # Not a service with a mode: the project's own automation App, named by its slug. The PR
+            # build recognizes the App's lint repair PRs by `<app_slug>[bot]` (templates.automation_login).
+            if (
+                not isinstance(value, dict)
+                or set(value) != {"app_slug"}
+                or not isinstance(value["app_slug"], str)
+                or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", value["app_slug"])
+            ):
+                raise ConfigError(
+                    "services.automation takes only app_slug, the automation App's slug "
+                    "(lower-case letters, digits and -)"
+                )
+            continue
         if not isinstance(value, dict) or value.get("mode") not in ("off", "hosted", "custom"):
             raise ConfigError(f"services.{name}.mode must be off, hosted or custom")
         for key in ("url", "artifact_url", "revision_url", "artifact_write_url", "revision_write_url"):
@@ -279,6 +474,10 @@ def _validate(raw: dict, source: str) -> Project:
                     raise ConfigError(f"services.{name}.{key} must be an HTTPS URL without credentials")
         if name == "bors" and value.get("deployment", "docker") not in ("docker", "cloudflare"):
             raise ConfigError("services.bors.deployment must be docker or cloudflare")
+        if name == "repair_cache" and "name" in value and (
+            not isinstance(value["name"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", value["name"])
+        ):
+            raise ConfigError("services.repair_cache.name must be a Lake cache service name (letters, digits, - and _)")
     for upstream in raw.get("upstreams", []):
         if not isinstance(upstream, dict):
             raise ConfigError("upstreams must be an array of tables")
@@ -393,22 +592,41 @@ def configuration_source(explicit: str | None = None) -> str | None:
 
 
 def bootstrap(argv: list[str] | None = None) -> Project | None:
+    """Bootstrap existing GitHub-only consumers; reject mixed/native bindings."""
+    return _bootstrap(argv, qualified=False)
+
+
+def bootstrap_qualified(argv: list[str] | None = None) -> Project | None:
+    """Opt in a ported consumer to the same inherited configuration snapshot."""
+    return _bootstrap(argv, qualified=True)
+
+
+def _bootstrap(argv: list[str] | None, *, qualified: bool) -> Project | None:
     global _active
+    if qualified:
+        _check_project_export_context()
     args = sys.argv[1:] if argv is None else argv
     explicit, _ = conf_argument(args)
     source = configuration_source(explicit)
     if not source:
+        if _active is not None and not qualified:
+            _active._legacy_bindings()
         return _active
     inherited = os.environ.get("TAUCETI_CONF_SNAPSHOT")
     if inherited and os.environ.get("TAUCETI_CONF_SOURCE") == source:
         path = Path(inherited)
     else:
         path = save_snapshot(source)
-    _active = load(str(path))
-    os.environ.update(_active.environment())
+    project = load(str(path))
+    environment = project.qualified_environment() if qualified else project.environment()
+    # A rejected legacy configuration must not replace the active project.
+    if not qualified and os.environ.get("TAUCETI_QUALIFIED_ONLY") == "true":
+        environment = {**dict.fromkeys(QUALIFIED_CONTEXT_VARIABLES, ""), **environment}
+    os.environ.update(environment)
     os.environ["TAUCETI_CONF"] = source
     os.environ["TAUCETI_CONF_SOURCE"] = source
     os.environ["TAUCETI_CONF_SNAPSHOT"] = str(path)
+    _active = project
     return _active
 
 

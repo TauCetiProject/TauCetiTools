@@ -6,17 +6,21 @@ import argparse
 import datetime as dt
 import json
 import os
-from pathlib import Path
 import re
 import sys
 import tempfile
 import time
+from pathlib import Path
 
-from github_api import APIError, Deferred, GitHub
 import bors_scope_approval
+from github_api import APIError, Deferred, GitHub
+
+from tauceti_tools.self_tested import eligible
 
 SCHEMA = "tauceti-ci.pr-status-intent/v1"
-CONTEXTS = {"build", "bump-guard", "scope"}
+# `main-integration` is the queue's idle-capacity test of an accepted head on current main; it is
+# posted without a PR fence (the head may be self-tested or no longer the PR's head).
+CONTEXTS = {"build", "bump-guard", "main-integration", "scope"}
 STATES = {"error", "failure", "pending", "success"}
 FIELDS = {"schema", "repo", "sha", "run_id", "attempt", "pr", "base_ref", "payload"}
 PAYLOAD_FIELDS = {"state", "context", "description", "target_url"}
@@ -148,9 +152,12 @@ def fence(api, record):
         return False
     if record["pr"] is not None:
         pull = api.request("GET", f"repos/{repo}/pulls/{record['pr']}")
-        if (not isinstance(pull, dict) or (pull.get("head") or {}).get("sha") != record["sha"]
+        if (not isinstance(pull, dict) or pull.get("state") != "open"
+                or (pull.get("head") or {}).get("sha") != record["sha"]
                 or (pull.get("base") or {}).get("ref") != record["base_ref"]):
             return False
+        if eligible(pull, repo, read=lambda path: api.request("GET", path)):
+            return False  # The persistent local-testing route owns this ordinary PR.
     return current
 
 
@@ -166,9 +173,12 @@ def scope_approved(api, record):
         endpoint = path if path.startswith("/") else f"repos/{record['repo']}/{path}"
         return api.request("GET", endpoint)
     try:
+        observe = lambda: bors_scope_approval.observation_with_admission(approval.get("batch_id"))
+        data, admission = observe()
         return bors_scope_approval.verify(
-            bors_scope_approval.observation(approval.get("batch_id")), approval["head"], approval["base"],
-            pr=approval.get("pr"), batch_id=approval.get("batch_id"), combined_paths=approval.get("paths"), api=read)
+            data, approval["head"], approval["base"], pr=approval.get("pr"),
+            batch_id=approval.get("batch_id"), combined_paths=approval.get("paths"),
+            api=read, admission=admission, refresh=observe)
     except (KeyError, TypeError, ValueError) as error:
         print(f"ci-status: scope approval unavailable: {type(error).__name__}", file=sys.stderr)
         return False
@@ -184,7 +194,7 @@ def status_snapshot(api, record):
     # governs it; an older row from a newer run must not override that ordering.
     for row in rows:
         context = row.get("context")
-        if isinstance(context, str) and context in CONTEXTS and context not in latest:
+        if isinstance(context, str) and (context in CONTEXTS or context.startswith("self-tested/")) and context not in latest:
             latest[context] = row
     return latest, len(rows) < 100
 

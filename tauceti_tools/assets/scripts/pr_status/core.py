@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """GitHub-reading helpers and build/review signals for PR status consumers.
 
-Zulip renders derive() as build and review reactions. Merge eligibility is stricter:
+Merge eligibility is assessed separately:
 labels and pipeline health call readiness.py, which uses the pinned Auto-merge gate.
 These summary helpers must not be used to infer that a PR can enter the queue.
 
 Destructive housekeeping separately uses repo_associated_scoreboard_meta, which
-accepts only OWNER/MEMBER/COLLABORATOR comments. Ordinary review signals accept
-contributor comments. The module writes nothing and executes no PR code.
+accepts only OWNER/MEMBER/COLLABORATOR comments and the review posting App.
+Ordinary review signals accept contributor comments. The module writes nothing and executes no PR code.
 """
 
 import json
@@ -49,12 +49,14 @@ SCOREBOARD_MARKER = "<!--tauceti-scoreboard-->"
 # lazy `\{.*?\}` would stop at the first inner `}` and mis-parse it. `\s+`/`\s*` tolerate any spacing.
 _META_RE = re.compile(r"<!--tauceti-meta:v1\s+(\{.*\})\s*-->", re.S)
 _REPO_ASSOCIATED = ("OWNER", "MEMBER", "COLLABORATOR")
+# The GitHub App that posts a share of the fleet's reviews (TauCetiWorker review_app.py). Its bot
+# has no repository association, but only that App can author as `<slug>[bot]`.
+REVIEW_APP_LOGINS = frozenset({"tauceti-review-poster[bot]"})
 
 # `gh` exits nonzero on a rate limit without retrying. The sinks driven by
 # pr-status.yml, pr-labels.yml and housekeeping.yml read through gh_api against
-# ONE shared App installation budget; stuck-alerts.yml runs on GITHUB_TOKEN and so
-# has its own. Either way a burst of merges can spend the budget out from under
-# whichever read comes next.
+# ONE shared App installation budget, so a burst of merges can spend the budget
+# out from under whichever read comes next.
 #
 # `gh` writes the API's message followed by "(HTTP <status>)" to stderr, so a rate
 # limit is recognised by STATUS first and wording second. Matching on wording alone
@@ -85,15 +87,19 @@ class RateLimited(RuntimeError):
 
 
 # Once a limit is established, every later read is refused until it resets. Without
-# this a caller that catches per-item failures — stuck_alerts runs ten detectors,
-# housekeeping and the Zulip backfill loop per PR — would start the full wait again
+# this a caller that catches per-item failures (housekeeping and label
+# reconciliation loop per PR) would start the full wait again
 # for each one and blow the job's timeout long before doing any work.
 _BLOCKED_UNTIL = 0.0
 _BLOCK_LOCK = threading.Lock()  # batch.py calls gh_api from several threads
+transport = None  # Installed by reconciliation entrypoints, not housekeeping.
 
 
 def _rate_limited(stderr):
     """Is this stderr a rate limit? Status first, wording second."""
+    from github_api import cached_quota_refusal
+    if cached_quota_refusal(stderr):
+        return True
     found = _HTTP_STATUS.search(stderr)
     status = int(found.group(1) or found.group(2)) if found else None
     if status == 429:
@@ -207,6 +213,8 @@ def gh_api(path, jq=None, paginate=False):
     limit blocks the others meanwhile; separate workflow jobs sharing an
     installation budget do not coordinate.
     """
+    if transport is not None:
+        return transport.read(path, jq=jq, paginate=paginate)
     now = time.time()
     if now < _BLOCKED_UNTIL:
         raise RateLimited(
@@ -258,54 +266,8 @@ def gh_api(path, jq=None, paginate=False):
         waited += delay
 
 
-def _roadmap_labels(labels):
-    """Sorted `roadmap/...` names from REST label objects or plain label names."""
-    names = [label.get("name", "") if isinstance(label, dict) else str(label)
-             for label in labels]
-    return sorted(name for name in names if name.startswith("roadmap/"))
-
-
-def pr_state(pr):
-    """{'state','merged','head','title','author','roadmaps'} for the PR.
-
-    Prefer the triggering event's payload, passed in via PR_STATE/PR_HEAD/
-    PR_MERGED/PR_TITLE/PR_AUTHOR/PR_LABELS_JSON (a workflow that has the
-    pull_request object can set these from github.event.pull_request, so a
-    close/merge needs no GitHub API call at all). Fall back to the REST API when
-    PR state/head aren't set (the workflow_run and issue_comment triggers, and
-    the backfill), where the payload is absent or isn't the PR we're
-    reconciling.
-    """
-    env_state = os.environ.get("PR_STATE")
-    env_head = os.environ.get("PR_HEAD")
-    if env_state and env_head:
-        try:
-            labels = json.loads(os.environ.get("PR_LABELS_JSON") or "[]")
-        except json.JSONDecodeError:
-            labels = []
-        if not isinstance(labels, list):
-            labels = []
-        return {
-            "state": env_state,
-            "merged": os.environ.get("PR_MERGED") == "true",
-            "head": env_head,
-            "title": os.environ.get("PR_TITLE") or f"PR #{pr}",
-            "author": os.environ.get("PR_AUTHOR") or "",
-            "roadmaps": _roadmap_labels(labels),
-        }
-    d = json.loads(gh_api(f"/repos/{REPO}/pulls/{pr}"))
-    return {
-        "state": d["state"],                 # "open" | "closed"
-        "merged": bool(d.get("merged")),
-        "head": d["head"]["sha"],
-        "title": d.get("title") or f"PR #{pr}",
-        "author": (d.get("user") or {}).get("login") or "",
-        "roadmaps": _roadmap_labels(d.get("labels") or []),
-    }
-
-
 def issue_comments(pr):
-    """All issue comments as `[{'body','updated','author_association'}]`.
+    """All issue comments as `[{'body','updated','author_association','login','type'}]`.
 
     One paginated fetch is reused for both status review signals below. The jq emits one compact
     object per line (valid JSONL across any number of pages). Keeping the association in the neutral
@@ -314,7 +276,8 @@ def issue_comments(pr):
     """
     out = gh_api(
         f"/repos/{REPO}/issues/{pr}/comments?per_page=100",
-        jq='.[] | {body: .body, updated: .updated_at, author_association: .author_association}',
+        jq=('.[] | {body: .body, updated: .updated_at, author_association: .author_association, '
+            'login: .user.login, type: .user.type}'),
         paginate=True,
     )
     rows = []
@@ -329,9 +292,15 @@ def issue_comments(pr):
     return rows
 
 
+def trusted_author(comment):
+    """An OWNER/MEMBER/COLLABORATOR account, or the review posting App's bot."""
+    return (comment.get("author_association") in _REPO_ASSOCIATED
+            or comment.get("type") == "Bot" and comment.get("login") in REVIEW_APP_LOGINS)
+
+
 def repo_associated_comments(pr):
-    """Only comments by OWNER/MEMBER/COLLABORATOR accounts, for destructive consumers."""
-    return [c for c in issue_comments(pr) if c.get("author_association") in _REPO_ASSOCIATED]
+    """Only comments by trusted authors (see trusted_author), for destructive consumers."""
+    return [c for c in issue_comments(pr) if trusted_author(c)]
 
 
 def scoreboard_meta_from(comments):
@@ -352,45 +321,9 @@ def scoreboard_meta_from(comments):
         return {}
 
 
-def scoreboard_meta(pr):
-    """Newest marked scoreboard from any author, matching the worker and auto-merge policy."""
-    return scoreboard_meta_from(issue_comments(pr))
-
-
 def repo_associated_scoreboard_meta(pr):
     """Newest marked scoreboard from a repo-associated author, for destructive consumers."""
     return scoreboard_meta_from(repo_associated_comments(pr))
-
-
-def newest_status(head, context):
-    """(state, updated_at) of the newest commit status for `context`, else (None, None).
-
-    per_page=100 so a burst of unrelated status events cannot push the wanted
-    context (e.g. `build` / `bump-guard`) off the first page and hide it.
-    """
-    out = gh_api(
-        f"/repos/{REPO}/commits/{head}/statuses?per_page=100",
-        jq=f'[.[] | select(.context == "{context}")] | sort_by(.updated_at)'
-           ' | last | {state: (.state // ""), updated_at: (.updated_at // "")}',
-    ).strip()
-    if not out:
-        return None, None
-    row = json.loads(out.splitlines()[0])
-    if not row.get("state"):
-        return None, None
-    return row["state"], row.get("updated_at") or None
-
-
-def ci_status(head):
-    """'running' | 'success' | 'failure' | None from the `build` commit status."""
-    state, _ = newest_status(head, "build")
-    if state == "pending":
-        return "running"
-    if state == "success":
-        return "success"
-    if state in ("failure", "error"):
-        return "failure"
-    return None
 
 
 def review_state(meta, head):
@@ -404,10 +337,10 @@ def review_state(meta, head):
     map. State not at the current head (a fix landed since the last
     review) reads as "running, green so far".
 
-        "none"     nothing posted yet          (no Zulip review emoji / label awaiting-review)
-        "running"  behind HEAD, or undecided    (no Zulip review emoji / label awaiting-review)
-        "changes"  at HEAD, a blocking rubric   (Zulip ✍️ / label awaiting-author)
-        "approved" at HEAD, supplied review signals green (Zulip ✔️; not merge readiness)
+        "none"     nothing posted yet          (label awaiting-review)
+        "running"  behind HEAD, or undecided    (label awaiting-review)
+        "changes"  at HEAD, a blocking rubric   (label awaiting-author)
+        "approved" at HEAD, supplied review signals green (not merge readiness)
     """
     if not meta:
         return "none"
@@ -430,47 +363,3 @@ def review_state(meta, head):
     if all(r.get("verdict") == "approve" for r in runs):
         return "approved"
     return "running"
-
-
-def derive(pr, ci_override=None, state=None, now=None):
-    """The canonical status of a PR, as a dict:
-
-        {"lifecycle": "open"|"merged"|"closed",
-         "ci":        "running"|"success"|"failure"|None,   # None => not reported
-         "review":    "none"|"running"|"changes"|"approved"|None,
-         "head":      "<sha>", "title": "<title>"}
-
-    `ci` and `review` are only meaningful while the PR is open; on a
-    merged/closed PR they are None/False (a sink shows a terminal state and clears the rest).
-
-    `ci_override` (running|success|failure|none|None) forces the CI state instead of reading the
-    `build` commit status. `state` lets a caller pass a pre-fetched pr_state() so the PR is read
-    once (a Zulip sink creates its message from the title BEFORE these fallible reads). `now`
-    (epoch seconds) is the clock for the in-progress TTL; defaults to the wall clock.
-    """
-    st = state if state is not None else pr_state(pr)
-    if st["merged"]:
-        lifecycle = "merged"
-    elif st["state"] == "closed":
-        lifecycle = "closed"
-    else:
-        lifecycle = "open"
-
-    if lifecycle != "open":
-        ci = None
-        review = None
-    else:
-        if ci_override is not None:
-            ci = None if ci_override == "none" else ci_override
-        else:
-            ci = ci_status(st["head"])
-        comments = issue_comments(pr)
-        review = review_state(scoreboard_meta_from(comments), st["head"])
-
-    return {
-        "lifecycle": lifecycle,
-        "ci": ci,
-        "review": review,
-        "head": st["head"],
-        "title": st["title"],
-    }

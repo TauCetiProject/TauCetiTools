@@ -6,12 +6,36 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'tauceti_tools/assets/scripts'
 sys.path.insert(0, str(SCRIPTS))
 import stack_policy as sp
 import test_stack_policy as fixtures
+
+
+class PaginationTests(unittest.TestCase):
+    def test_complete_open_index_beyond_2000_including_exact_page_boundary(self):
+        for size in (2100, 2101):
+            with self.subTest(size=size):
+                rows = list(range(size))
+                api = object.__new__(sp.API)
+                def page(path):
+                    number = int(path.rsplit('page=', 1)[1])
+                    return rows[(number - 1) * 100:number * 100]
+                api.call = MagicMock(side_effect=page)
+                self.assertEqual(api.pages('pulls?state=open', None), rows)
+                self.assertEqual(api.call.call_count, 22)
+
+    def test_open_index_still_obeys_request_budget_without_returning_partial_rows(self):
+        api = object.__new__(sp.API)
+        api.token, api.calls, api.bytes, api.deadline = 'fixture', 3999, 0, sp.time.monotonic() + 60
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps([None] * 100).encode()
+        with patch.object(sp, 'urlopen', return_value=response) as request:
+            with self.assertRaises(sp.BudgetGap):
+                api.pages('pulls?state=open', None)
+        self.assertEqual(request.call_count, 1)
 
 
 class ProgressTests(unittest.TestCase):
@@ -129,6 +153,21 @@ class ProgressTests(unittest.TestCase):
             b.save(self.path)
         self.assertEqual(self.batch().state['pending'], [])
 
+    def test_more_than_2000_pending_checked_or_failed_identities_resume(self):
+        self.rows = [dict(self.rows[0], number=n) for n in range(1, 2102)]
+        for kind in ('pending', 'checked', 'failed'):
+            with self.subTest(kind=kind):
+                self.path.unlink(missing_ok=True)
+                b = self.batch()
+                if kind != 'pending':
+                    for n in list(b.state['pending']):
+                        b.finish(n, kind == 'checked')
+                b.save(self.path)
+                resumed = self.batch()
+                self.assertIsNone(resumed.recovery)
+                self.assertEqual(resumed.state[kind], b.state[kind])
+                self.assertEqual(resumed.state['pending'], b.state['pending'])
+
 
 class BatchIntegration(fixtures.MainTests):
     # Re-run the legacy main-interface cases alongside new batch integration cases.
@@ -156,6 +195,28 @@ class BatchIntegration(fixtures.MainTests):
         self.last_source.fetch.assert_called_once()
         self.assertEqual({p.number for p in self.last_constructor.call_args.args[2]}, {1, 2})
         self.assertEqual(json.loads(self.state.read_text())['pending'], [])
+
+    def test_focused_pr_past_2000_uses_complete_parent_index(self):
+        self.raw = [dict(self.raw[0], number=n) for n in range(1, 2102)]
+        original_call = self.api.call
+        pages = []
+        def call(path, *args, **kwargs):
+            if path.startswith('pulls?state=open'):
+                page = int(path.rsplit('page=', 1)[1])
+                pages.append(page)
+                return self.raw[(page - 1) * 100:page * 100]
+            return original_call(path, *args, **kwargs)
+        self.api.call = call
+        paginate = sp.API.pages
+        self.api.pages = lambda path, limit: paginate(self.api, path, limit)
+        visited = []
+        self.detector.detect = lambda p: (visited.append(p.number) or None, [])
+        self.assertFalse(self.main('--pr', '2101'))
+        self.assertEqual(pages, list(range(1, 23)))
+        self.assertEqual(visited, [2101])
+        self.assertEqual(len(self.last_constructor.call_args.args[2]), 2101)
+        self.assertIn('"classification": "no-confirmed-stack"', self.last_output)
+        self.assertEqual(self.api.calls, [])
 
     def test_budget_saves_unvisited_then_failed_child_and_recovers(self):
         def fail(p):
@@ -311,8 +372,97 @@ class BatchIntegration(fixtures.MainTests):
         self.assertEqual(state['pending'], [1])
         self.assertEqual(state['failed'], {})
 
+    def test_rate_limited_discovery_passes_and_preserves_previous_checkpoint(self):
+        self.assertFalse(self.batch())
+        previous = self.state.read_text()
+        with patch.object(self.api, 'pages', side_effect=sp.RateLimitGap('GitHub quota exhausted')):
+            self.assertFalse(self.batch())
+        self.assertEqual(self.state.read_text(), previous)
+        self.assertIn('"deferred": true', self.last_output)
+        self.assertNotIn('no-confirmed-stack', self.last_output)
+
+    def test_rate_limit_before_any_progress_keeps_all_work_pending(self):
+        self.detector.detect = lambda p: (_ for _ in ()).throw(sp.RateLimitGap('GitHub quota exhausted'))
+        self.assertFalse(self.batch('--apply'))
+        state = json.loads(self.state.read_text())
+        self.assertEqual(set(state['pending']), {1, 2})
+        self.assertEqual(state['checked'], {})
+        self.assertEqual(state['failed'], {})
+        self.assertFalse(any(method != 'GET' for _, method, _ in self.api.calls))
+        summary = next(json.loads(line) for line in self.last_output.splitlines()
+                       if json.loads(line).get('summary'))
+        self.assertEqual(summary['unknowns'], 1)
+        self.assertEqual(summary['failures'], 0)
+
+    def test_rate_limit_during_preparation_retains_discovered_work(self):
+        original = self.api.call
+        def stop(path, *args, **kwargs):
+            if path.startswith('pulls?state=closed'):
+                raise sp.RateLimitGap('GitHub quota exhausted')
+            return original(path, *args, **kwargs)
+        with patch.object(self.api, 'call', side_effect=stop):
+            self.assertFalse(self.batch())
+        self.assertEqual(json.loads(self.state.read_text())['pending'], [1, 2])
+
+    def test_rate_limit_after_mutation_starts_still_fails(self):
+        for args in (('--pr', '2'), ('--state-in', str(self.state), '--state-out', str(self.state))):
+            with self.subTest(args=args):
+                self.detector.detect = lambda p: (self.evidence if p.number == 2 else None, [])
+                original = self.api.call
+                def stop(path, method='GET', data=None):
+                    if path == 'issues/2/comments' and method == 'POST':
+                        raise sp.RateLimitGap('GitHub quota during explanation')
+                    return original(path, method, data)
+                with patch.object(self.api, 'call', side_effect=stop):
+                    self.assertTrue(self.main('--apply', *args))
+                self.assertFalse(any(path == 'pulls/2' and method == 'PATCH'
+                                     for path, method, _ in self.api.calls))
+
+    def test_focused_rate_limit_passes_without_mutation(self):
+        self.detector.detect = lambda p: (_ for _ in ()).throw(sp.RateLimitGap('GitHub quota exhausted'))
+        self.assertFalse(self.main('--pr', '2', '--apply'))
+        self.assertIn('"deferred": true', self.last_output)
+
+    def test_report_and_executing_step_both_show_rate_limit(self):
+        report = Path(self.tmp.name) / 'audit.jsonl'
+        with patch.object(self.api, 'pages', side_effect=sp.RateLimitGap('GitHub quota exhausted')):
+            self.assertFalse(self.main('--report', str(report)))
+        self.assertEqual(report.read_text(), self.last_output)
+        self.assertIn('"deferred": true', report.read_text())
+
+    def test_report_and_executing_step_both_show_other_failures(self):
+        report = Path(self.tmp.name) / 'audit.jsonl'
+        with patch.object(self.api, 'pages', side_effect=sp.Gap('permission denied')):
+            with self.assertRaises(sp.Gap):
+                self.main('--report', str(report))
+        self.assertEqual(report.read_text(), self.last_output)
+        self.assertIn('permission denied', report.read_text())
+
+    def test_idle_batch_avoids_main_and_source_reads(self):
+        # Eventless calls without --sweep still request a full audit. Supply a
+        # superseded event to exercise the automatic consumer's idle path.
+        self.assertFalse(self.batch())
+        with patch.object(self.api, 'main') as main_read:
+            self.assertFalse(self.event({'pull_request': {'number': 999}},
+                '--state-in', str(self.state), '--state-out', str(self.state)))
+        main_read.assert_not_called()
+        self.last_source.fetch.assert_not_called()
+
 
 class RateLimitTests(unittest.TestCase):
+    def test_primary_limit_and_429_are_distinct_from_permission_denial(self):
+        from urllib.error import HTTPError
+        for status, headers in ((403, {'x-ratelimit-remaining': '0'}),
+                                (403, {'retry-after': '60'}), (429, {})):
+            with self.subTest(status=status, headers=headers):
+                api = object.__new__(sp.API)
+                api.token, api.calls, api.bytes = 'fixture', 0, 0
+                api.deadline = sp.time.monotonic() + 1200
+                error = HTTPError('https://api.github.com', status, 'throttled', headers, io.BytesIO(b'{}'))
+                with patch.object(sp, 'urlopen', side_effect=error):
+                    with self.assertRaises(sp.RateLimitGap):
+                        api.request('https://api.github.com/repos/owner/repo/pulls')
+
     def test_headerless_secondary_limit_stops_instead_of_failing_each_child(self):
         from urllib.error import HTTPError
         for message in ('secondary rate limit', 'abuse detection', 'creating content too quickly'):
@@ -322,7 +472,7 @@ class RateLimitTests(unittest.TestCase):
             error = HTTPError('https://api.github.com', 403, 'Forbidden', {},
                               io.BytesIO(json.dumps({'message': message}).encode()))
             with patch.object(sp, 'urlopen', side_effect=error):
-                with self.assertRaises(sp.BudgetGap):
+                with self.assertRaises(sp.RateLimitGap):
                     api.request('https://api.github.com/repos/owner/repo/pulls')
 
     def test_permission_denial_is_not_successful_quota_deferral(self):
