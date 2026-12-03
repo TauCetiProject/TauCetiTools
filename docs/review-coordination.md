@@ -30,15 +30,27 @@ their current names. Native TTLs must be positive integers at most 86400 seconds
 each concurrent run must have a different owner nonce.
 
 Native review leases (`ForgejoReviewSource.claim`) and TauCetiWorker's native branch
-leases use `forgejo_lease_repository` to choose the claims repository. Unset,
-`TAUCETI_FORGEJO_CLAIM_REPO` keeps leases in the pull request's own repository. Set
-to `owner/name`, it names a small repository on the same Forgejo that holds every
-lease, so a lease push no longer receives the content repository's full ref
-advertisement. Keys stay qualified by the source, so they are the same in either
-repository and several sources can share one claims repository. Every fleet working
-on a source must use the same value; leases in different repositories do not see
-each other. A claims repository that cannot be read, or a malformed value, makes the
-lease unavailable (exit 2) rather than falling back to the content repository.
+leases are built by `forgejo_lease`, which places them with
+`forgejo_lease_repository`. Leases on TauCetiProject/TauCeti pull requests live in
+TauCetiProject/tauceti-claims on the same Forgejo, not in TauCeti itself: a lease is a
+push, and a push first receives the target's whole ref advertisement, which on
+TauCeti's tens of thousands of refs made every lease slow and loaded the forge. Every
+client must lease in the same place, so this is the default in code.
+`TAUCETI_FORGEJO_CLAIM_REPO=owner/name` overrides it for testing; naming the content
+repository keeps leases there. Other content repositories lease in themselves. Keys
+stay qualified by the source, so a key is the same in either repository.
+
+While clients from before the move may still lease in TauCeti, `acquire` first reads
+the same key there and treats a live lease as held; it writes only the lease
+repository, and renewals and releases never touch TauCeti. A lease there that cannot
+be read makes the acquire unavailable. Remove this read once no client leases in
+TauCeti (the TODO in `forgejo_lease`).
+
+A lease that cannot be placed is unavailable (exit 2), never moved back to TauCeti,
+since a lease elsewhere excludes nobody. A lease repository that is unreadable, or a
+malformed setting, is unavailable. Missing push access (the API's `permissions.push`,
+or Forgejo refusing the push) and Actions left enabled are configuration errors:
+`claim: configuration error: ...` on standard error and in `last_error`.
 
 The claims repository must have Actions disabled. Every native command checks its
 name, native ID, archive/mirror flags and Actions setting before and after Git.
