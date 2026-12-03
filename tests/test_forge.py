@@ -159,6 +159,17 @@ class DirectTests(unittest.TestCase):
         self.reply = lambda path: (200, [{"number": 1}, {"number": 3}], {})
         self.assertEqual([r["number"] for r in self.api.pulls(self.repo, limit=2)], [1, 3])
 
+    def test_statuses_are_read_by_commit_id_not_resolved_as_a_ref(self):
+        self.reply = lambda path: (200, [{"id": 1}] if "page=1" in path else [], {})
+        self.assertEqual(self.api.statuses(self.repo, "a" * 40), [{"id": 1}])
+        self.assertEqual(
+            [call[1] for call in self.calls],
+            [
+                f"/api/v1/repos/one/project/statuses/{'a' * 40}?sort=highestindex&limit=50&page={page}"
+                for page in (1, 2)
+            ],
+        )
+
     def test_review_comments_are_unpaginated_and_cross_host_checks_apply(self):
         self.reply = lambda path: (200, [{"id": 3}], {})
         self.assertEqual(self.api.review_comments(self.repo, 1, 2), [{"id": 3}])

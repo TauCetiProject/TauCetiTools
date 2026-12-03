@@ -157,7 +157,18 @@ class ForgejoGitClaim(GitClaim):
     """
 
     def __init__(
-        self, repository, resource, owner, ttl=1800, *, source, client, token, credential_origin, cache_base=None
+        self,
+        repository,
+        resource,
+        owner,
+        ttl=1800,
+        *,
+        source,
+        client,
+        token,
+        credential_origin,
+        cache_base=None,
+        acquire_timeout=None,
     ):
         if (
             not isinstance(repository, RepositoryIdentity)
@@ -168,12 +179,17 @@ class ForgejoGitClaim(GitClaim):
             raise ValueError("native claim repository and credential origins differ")
         if type(ttl) is not int or not 1 <= ttl <= 86400:
             raise ValueError("claim TTL must be a bounded integer")
+        if acquire_timeout is not None and (type(acquire_timeout) is not int or not 1 <= acquire_timeout <= 600):
+            raise ValueError("claim acquire timeout must be a bounded integer")
         if not isinstance(owner, str) or not owner or len(owner) > 512 or any(c in owner for c in "\0\r\n"):
             raise ValueError("claim owner must be a bounded process identity")
         super().__init__(repository.repository.name, qualified_claim_key(source, resource), owner, ttl)
         self.repository_identity, self.client = repository, client
         self._command_lock = threading.Lock()
         self.command_timeout = 30
+        # The Git exchange of `acquire` alone may run longer (review leases on a slow forge); None
+        # keeps command_timeout. Renew and release keep the short limit either way.
+        self.acquire_timeout = acquire_timeout
         self.script = str(script_path())  # Never execute an ambient candidate-selected helper.
         self.env = scoped_git_environment(credential_origin, token)
         base = (
@@ -296,8 +312,9 @@ class ForgejoGitClaim(GitClaim):
         process = subprocess.Popen(
             args, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True
         )
+        timeout = self.acquire_timeout if verb == "acquire" and self.acquire_timeout else self.command_timeout
         try:
-            process.communicate(timeout=self.command_timeout)
+            process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(process.pid, signal.SIGTERM)

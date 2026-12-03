@@ -6,17 +6,21 @@ import argparse
 import datetime as dt
 import json
 import os
-from pathlib import Path
 import re
 import sys
 import tempfile
 import time
+from pathlib import Path
 
-from github_api import APIError, Deferred, GitHub
 import bors_scope_approval
+from github_api import APIError, Deferred, GitHub
+
+from tauceti_tools.self_tested import eligible
 
 SCHEMA = "tauceti-ci.pr-status-intent/v1"
-CONTEXTS = {"build", "bump-guard", "scope"}
+# `main-integration` is the queue's idle-capacity test of an accepted head on current main; it is
+# posted without a PR fence (the head may be self-tested or no longer the PR's head).
+CONTEXTS = {"build", "bump-guard", "main-integration", "scope"}
 STATES = {"error", "failure", "pending", "success"}
 FIELDS = {"schema", "repo", "sha", "run_id", "attempt", "pr", "base_ref", "payload"}
 PAYLOAD_FIELDS = {"state", "context", "description", "target_url"}
@@ -148,9 +152,12 @@ def fence(api, record):
         return False
     if record["pr"] is not None:
         pull = api.request("GET", f"repos/{repo}/pulls/{record['pr']}")
-        if (not isinstance(pull, dict) or (pull.get("head") or {}).get("sha") != record["sha"]
+        if (not isinstance(pull, dict) or pull.get("state") != "open"
+                or (pull.get("head") or {}).get("sha") != record["sha"]
                 or (pull.get("base") or {}).get("ref") != record["base_ref"]):
             return False
+        if eligible(pull, repo, read=lambda path: api.request("GET", path)):
+            return False  # The persistent local-testing route owns this ordinary PR.
     return current
 
 
@@ -203,16 +210,6 @@ def timestamp(value):
 
 def newer_status(record, snapshot, started_at):
     latest, complete = snapshot
-    assertion = latest.get(f"self-tested/{record.get('pr')}")
-    if assertion and assertion.get("state") == "success":
-        url = assertion.get("target_url", "")
-        match = re.fullmatch(rf"https://github\.com/{re.escape(record['repo'])}/actions/runs/([1-9][0-9]*)", url)
-        if match and int(match[1]) > record["run_id"]:
-            try:
-                if timestamp(assertion.get("created_at")) > timestamp(started_at):
-                    return True  # A newer preflight replaced this ordinary build, including cancellation reports.
-            except ValueError:
-                return None
     row = latest.get(record["payload"]["context"])
     if row is None:
         return False if complete else None

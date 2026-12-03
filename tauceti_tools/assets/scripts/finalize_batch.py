@@ -21,10 +21,15 @@ from bors_train_identity import candidate_ref
 PUBLISHER = "publish-merge-group-cache / publish"
 CONFIRM = "Confirm the exact revision map on the public endpoint"
 ACQUISITION_SECONDS = 300
-PUBLICATION_SECONDS = 1200
+PUBLICATION_SECONDS = 2700
 POST_RETRY_SECONDS = 600
-MACHINE_LABEL = "nscloud-ubuntu-24.04-amd64-4x8-with-features;job.priority=0"
+MACHINE_LABEL = "ubuntu-24.04"
 API_ROOT = "https://api.github.com/repos/" + REPO
+
+
+def named(job, name):
+    """A job of this workflow, also when a caller's stub prefixes it with `<caller job> / `."""
+    return job["name"] == name or job["name"].endswith(" / " + name)
 
 
 _client = None
@@ -55,7 +60,7 @@ def publication_job(data):
     jobs = data["jobs"]
     if data["total_count"] != len(jobs) or len(jobs) > 100:
         raise ValueError("incomplete jobs response")
-    matches = [job for job in jobs if job["name"] == PUBLISHER]
+    matches = [job for job in jobs if named(job, PUBLISHER)]
     if len(matches) > 1:
         raise ValueError("ambiguous publisher")
     return matches[0] if matches else None
@@ -63,7 +68,7 @@ def publication_job(data):
 
 def isolated_runner(data, job, run_id):
     """Require the selected nonprivileged labels and a different sandbox runner."""
-    labels = {MACHINE_LABEL, f"namespace-features:github.run-id={run_id}"}
+    labels = {MACHINE_LABEL}
     actual = set(job.get("labels", []))
     isolated = actual == labels
     configured = os.environ.get("CI_PUBLISHER_RUNNER_LABELS")
@@ -84,7 +89,7 @@ def isolated_runner(data, job, run_id):
                         and bool(re.fullmatch("fleet-" + machine[:12] + r"-[a-f0-9]{16}", job.get("runner_name", ""))))
         except (ValueError, TypeError):
             return False
-    sandbox = [item for item in data["jobs"] if item["name"] == "sandboxed-build"]
+    sandbox = [item for item in data["jobs"] if named(item, "sandboxed-build")]
     return (isolated and bool(job.get("runner_name"))
             and len(sandbox) == 1 and bool(sandbox[0].get("runner_name"))
             and job["runner_name"] != sandbox[0]["runner_name"])
@@ -129,7 +134,7 @@ def wait_publication(run_id, attempt, *, fetch=api, clock=time.monotonic, sleep=
         if not acquired and elapsed >= ACQUISITION_SECONDS:
             return "failure", "publisher not acquired/observable in 5m; inspect run jobs and publisher routing"
         if elapsed >= PUBLICATION_SECONDS:
-            return "failure", "isolated publication exceeded 20m; inspect run jobs and publisher capacity"
+            return "failure", "isolated publication exceeded 45m; inspect run jobs and publisher capacity"
         sleep(30)
 
 

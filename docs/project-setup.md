@@ -509,6 +509,7 @@ Store private source files under `~/.config/tauceti/projects/exampleorg__example
 | `LAKE_CACHE_KEY` | Cache provider's project-scoped write credential | Trusted cache publication workflow only |
 | `ZULIP_EMAIL`, `ZULIP_API_KEY` | Chosen bot's credentials | Notification workflow secrets |
 | `FLEET_READ_TOKEN` | Downstream fleet's read credential | Runner selection when enabled |
+| `FLEET_INVENTORY_APP_PRIVATE_KEY` | Read-only runner inventory App PEM; App ID in variable `FLEET_INVENTORY_APP_ID` | Runner selection when enabled, in place of `FLEET_READ_TOKEN` |
 | `DATABASE_URL` | Hosted grant or custom PostgreSQL | Bors runtime secret, never public configuration |
 | `GITHUB_INTEGRATION_ID`, `GITHUB_INTEGRATION_PEM` | Bors App ID, base64 PEM | Bors runtime |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | Bors App OAuth credentials | Bors runtime |
@@ -762,8 +763,11 @@ the appropriate `tauceti-fleet-pr` or `tauceti-fleet-staging` class. PR-only hos
 remain ineligible for staging. Staging retries exclude previously failed machine IDs.
 
 Enable fleet routing explicitly with the existing `FLEET_CI_ENABLED`,
-`FLEET_READ_TOKEN`, and `FLEET_RUNNER_GROUP_ID` settings. Inventory is read only
-from that group; labels on runners outside the group grant no eligibility.
+`FLEET_READ_TOKEN`, and `FLEET_RUNNER_GROUP_ID` settings. The shared
+`pr-build.yml` picker can instead read the inventory with a token minted from a
+read-only App (organization self-hosted runners: read): set the variable
+`FLEET_INVENTORY_APP_ID` and pass the secret `FLEET_INVENTORY_APP_PRIVATE_KEY`.
+Inventory is read only from that group; labels on runners outside the group grant no eligibility.
 Partial or ambiguous inventories retain the existing cloud fallback. The picker
 uses this inventory to choose a destination; it does not reserve a runner.
 
@@ -778,6 +782,91 @@ and rerun watcher is restricted to staging.
 Staging retains exact guest placement, preferring staging-only slots. Repository configuration selects
 pool priority and job classes, while host controls govern live fleet membership
 and concurrency. No new registry service is introduced.
+
+Set `[services.fleet].pr_queue_limit = 3` to keep a small waiting queue at the
+generic `fleet` tier when its PR runners are busy (default zero, maximum ten).
+Earlier preference tiers still win when available. With GitHub first, its
+running capacity stays in use while the fleet can retain a few waiting builds.
+The backlog requires complete, fresh queue observations and at least one online
+PR runner in the trusted group. Offline, staging-only and control-only runners
+cannot justify waiting PR work. At the observed limit, later tiers or the usual
+GitHub fallback receive new work. Setting zero restores idle-only selection.
+This is an observational limit, like the existing runner capacity budgets:
+cached observations and simultaneous pickers can briefly exceed it. No new
+service, credential, cancellation loop or runner-consuming wait is introduced.
+Deploy the capacity service first and verify fresh snapshots advertise
+`fleet_queue_version: 1`. This capability certifies queued, pending, waiting and
+requested fleet jobs are included. Older cached snapshots remain useful for
+running capacity but cannot authorize intentionally waiting PR work.
+
+Set `[services.fleet].pr_overflow_pool = "fleet"` to send additional PR jobs to
+the generic `fleet` tier listed in `pr_order` once every preferred pool is
+saturated or its capacity is unknown.
+The default, `"github"`, retains the usual GitHub fallback. Fleet overflow
+requires a complete runner inventory and at least one online, non-excluded PR
+runner, but does not require a complete queue observation or a known placement.
+It can queue without a bound, including when `pr_queue_limit = 0`: that limit
+controls when later preference tiers are tried, rather than the overflow queue.
+Jobs already waiting on the fleet stay there when cloud capacity becomes free.
+Set `FLEET_CI_ENABLED=false` to stop routing new jobs to the fleet.
+
+Set the repository variable `FLEET_PRIORITY_LABEL` to a PR label (for a sprint, say `grh`) to
+start the PR builds of PRs carrying it on Fleet runners before every other PR build:
+
+```sh
+gh variable set FLEET_PRIORITY_LABEL --repo OWNER/REPO --body grh
+# Off: every PR build waits in queue order again.
+gh variable set FLEET_PRIORITY_LABEL --repo OWNER/REPO --body ''
+```
+
+The picker compares the label case-insensitively with the PR's labels: the
+`pull_request_target` event's own when they include it, otherwise one read of the PR's current
+labels, since an `opened` event usually predates labelling (a Forgejo PR's from its forge, for
+the queue's `pr`-priority main-integration builds). Such a build targets the
+`tauceti-fleet-pr-priority` class, regardless of `pr_queue_limit` and cloud capacity, while an
+online Fleet runner offers that class; otherwise, or if the labels cannot be read, it is routed
+like any other PR build. Every Fleet PR runner offers the class, and while priority builds wait,
+updated hosts register freed slots as runners that offer only it, so no ordinary build can take
+them (TauCetiFleet `services/ci-broker/README.md`, "Priority PR builds"). Waiting priority builds
+count toward `pr_queue_limit`, so ordinary builds spill to later tiers sooner. A label added
+after a build was queued takes effect at the PR's next build.
+
+### Runtime Namespace controls
+
+Wire the repository variables `NAMESPACE_ENABLED` and `NAMESPACE_BUILD_CAP` into
+the picker's environment once. Afterwards operators can change either variable
+in GitHub's repository settings or with `gh variable set`, without a source PR:
+
+```sh
+gh variable set NAMESPACE_ENABLED --repo OWNER/REPO --body true
+gh variable set NAMESPACE_BUILD_CAP --repo OWNER/REPO --body 8
+# Gracefully stop admitting new Namespace work:
+gh variable set NAMESPACE_ENABLED --repo OWNER/REPO --body false
+```
+
+An explicit `true` or `false` overrides `[services.fleet].namespace_enabled`.
+The cap accepts integers from zero through 64 and overrides `namespace_build_cap`;
+zero also disables Namespace. Empty variables use the project defaults, which
+disable Namespace unless explicitly opted in. Invalid settings disable Namespace
+while preserving GitHub and fleet routing. Namespace must appear in the applicable
+pool preference list, and capacity observations must still be complete.
+
+The cap observation alone cannot prevent simultaneous pickers from overshooting.
+Consumers that need a scheduler ceiling must share the same
+`tauceti-namespace-build-<namespace_slot>` concurrency groups across every Namespace
+build workflow, with `queue: max` and `cancel-in-progress: false`. The picker emits
+`namespace_slot = run_id % namespace_cap` from the validated policy. Consumers must
+bound accepted slots to `0 <= slot < cap <= 64` and use slot zero on invalid output.
+Never include the cap or workflow name in the group name: resizing must reuse the
+same slot prefix. Fixed slots can reduce utilization when jobs collide.
+
+Changes apply to new picker executions using the new settings. Already-admitted
+jobs, including jobs queued in scheduler groups, keep their original policy and
+finish normally. Lowering the cap drains towards the new limit rather than killing
+work. GitHub may retain variable values in already-created workflow runs, so this
+is not an emergency stop of jobs previously queued. Scheduler groups are scoped to
+one repository; enabling Namespace in another repository needs a shared admission
+mechanism if an organization-wide ceiling is required.
 
 ## Cache
 
@@ -1393,9 +1482,8 @@ when the selected modules have no documented declarations. Findings use defining
 ownership, so imported declarations remain outside the preflight scope.
 
 Staging and merge-queue builds, `full-lint` PRs, dependency changes and uncertain module
-scope disable changed-only preflight. Environment lint retains its existing changed-module
-scope plus downstream `unusedArguments`; `full-lint`, repair PRs and unknown scope select every
-module. Global docstring and source-style checks retain coverage floors and sentinels,
+scope disable changed-only preflight. Every staging batch, `full-lint` and repair PRs, and
+unknown scope lint every module; other builds lint the changed modules. Global docstring and source-style checks retain coverage floors and sentinels,
 baseline visibility and complete suppression inventories. Nightly verification and the
 full-lint repair workflow remain in place.
 Ordinary PRs do not report out-of-scope baseline or suppression entries as fixed.

@@ -6,7 +6,7 @@
 #     <event-name> <merge-base-exact:0|1> <pins-changed:0|1>
 #
 # The lakefile must be inherited byte-for-byte from the merge base, except for the
-# data-only linter change recognized by workflow-pinned lake_config_policy.py. Merge
+# data-only Lean option tightening recognized by workflow-pinned lake_config_policy.py. Merge
 # permission for that restricted path still requires exact-head human approval. The two pins must be
 # ordinary files, and their observed local delta must agree with the immutable GitHub tree check
 # performed by pr-build.yml. A changed pin is authorized only after this script returns; the
@@ -57,7 +57,7 @@ for FILE in lakefile.toml lakefile.lean; do
       if [ "$FILE" != lakefile.toml ] || ! python3 "$(dirname "$0")/lake_config_policy.py" "$MB" "$HEAD"; then
         fail "$FILE differs from the PR merge base"
       fi
-      echo "config-attestation: only built-in unused-variable tactic linting was enabled"
+      echo "config-attestation: only allowed built-in Lean option tightening changed"
     fi
   elif [ -e "$HEAD" ] || [ -L "$HEAD" ]; then
     fail "$FILE was introduced by the candidate"

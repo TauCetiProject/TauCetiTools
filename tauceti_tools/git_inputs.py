@@ -1,6 +1,7 @@
 """Bounded Git transport and reusable exact-commit snapshots for source consumers."""
 
 import contextlib
+import contextvars
 import fcntl
 import os
 import re
@@ -48,15 +49,22 @@ ENV_ALLOW = (
 
 PREPARATION_WAIT_EXIT = 83
 
+# Descriptors of the snapshot cache locks this thread holds. Every git started while one is held
+# inherits it, so a cache's flock is released only once its owner and that owner's git have all
+# exited: a replacement owner cannot take the cache while a dying owner's git still writes there.
+_HELD_LOCKS = contextvars.ContextVar("held_cache_locks", default=())
+
 # The parent's pipe owns this process group, including remote helpers. Unlike a
 # timer in the CLI, this guardian also observes SIGKILL/owner death on EOF.
+# The guardian passes the held cache-lock descriptors (argv[2], comma-separated) on to git.
 _GIT_OWNER = """import os,signal,subprocess,sys,threading
 fd=int(sys.argv[1])
+held=tuple(int(n) for n in sys.argv[2].split(",") if n)
 def owner_gone():
  while os.read(fd,1): pass
  os.killpg(os.getpgrp(),signal.SIGKILL)
 threading.Thread(target=owner_gone,daemon=True).start()
-child=subprocess.Popen(sys.argv[2:])
+child=subprocess.Popen(sys.argv[3:],pass_fds=held)
 rc=child.wait()
 os._exit(rc if rc>=0 else 128-rc)
 """
@@ -131,6 +139,7 @@ def _git(d, args, env, timeout, sink=None, limit=MAX_BYTES, stdin=b"", disk_cap=
         inp.write(stdin)
         inp.seek(0)
         reader, owner = os.pipe()
+        held = _HELD_LOCKS.get()
         try:
             p = subprocess.Popen(
                 [
@@ -138,6 +147,7 @@ def _git(d, args, env, timeout, sink=None, limit=MAX_BYTES, stdin=b"", disk_cap=
                     "-c",
                     _GIT_OWNER,
                     str(reader),
+                    ",".join(map(str, held)),
                     "git",
                     "-c",
                     "maintenance.autoDetach=false",
@@ -153,7 +163,7 @@ def _git(d, args, env, timeout, sink=None, limit=MAX_BYTES, stdin=b"", disk_cap=
                 stderr=err,
                 env=env,
                 start_new_session=True,
-                pass_fds=(reader,),
+                pass_fds=(reader, *held),
             )
         except OSError as e:
             os.close(owner)
@@ -242,6 +252,7 @@ def snapshot(
     cache_dir=None,
     parent=None,
     complete=False,
+    ancestry=False,
     fetch_limit=MAX_FETCH_BYTES,
 ):
     """Fetch both endpoints together; keep protocol/credential policy with the caller."""
@@ -254,6 +265,8 @@ def snapshot(
             os.makedirs(cache_dir, mode=0o700, exist_ok=True)
             lock = lifetime.enter_context(open(os.fspath(cache_dir) + ".lock", "a"))
             fcntl.flock(lock, fcntl.LOCK_EX)
+            held = _HELD_LOCKS.set((*_HELD_LOCKS.get(), lock.fileno()))
+            lifetime.callback(_HELD_LOCKS.reset, held)
             directory = os.fspath(cache_dir)
         run_git(directory, ["init", "-q", "--bare"], env, FETCH_TIMEOUT)
         run_git(directory, ["config", "remote.origin.url", remote], env, FETCH_TIMEOUT)
@@ -262,24 +275,56 @@ def snapshot(
             if cache_dir is None
             else [f"+{base}:refs/tauceti/review/base", f"+{head}:refs/tauceti/review/head"]
         )
-        run_git(
-            directory,
-            [
-                "fetch",
-                "-q",
-                "--no-tags",
-                "--depth",
-                "1",
-                *([] if complete else ["--filter=blob:none"]),
-                "origin",
-                *refs,
-            ],
-            env,
-            None if complete else FETCH_TIMEOUT,
-            disk_cap=fetch_limit,
-            config=("http.lowSpeedLimit=1", f"http.lowSpeedTime={FETCH_TIMEOUT}") if complete else (),
-        )
+        if ancestry and not all(re.fullmatch('[0-9a-f]{40}', sha) for sha in (base, head)):
+            raise ValueError('Ancestry snapshots require exact commit identities')
+        shallow = os.path.isfile(os.path.join(directory, 'shallow')) and os.path.getsize(os.path.join(directory, 'shallow')) > 0
+        known = False
+        if ancestry and cache_dir is not None and not shallow:
+            objects = run_git(directory, ['cat-file', '--batch-check=%(objectname) %(objecttype)'],
+                              {**env, 'GIT_NO_LAZY_FETCH': '1'},
+                              DIFF_TIMEOUT, stdin=(base+'\n'+head+'\n').encode())
+            known = objects.decode().splitlines() == [base+' commit', head+' commit']
+        if not known:
+            if cache_dir is not None:
+                # A fetch killed at its timeout, disk cap or interruption leaves its shallow.lock here,
+                # where it would fail every later fetch. Our flock excludes any live fetch: every git
+                # inherits the flock (_HELD_LOCKS), so it outlives a killed owner until _GIT_OWNER has
+                # killed that owner's git too. The lock is therefore stale.
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(os.path.join(directory, "shallow.lock"))
+            run_git(
+                directory,
+                [
+                    "fetch",
+                    "-q",
+                    "--no-tags",
+                    *(['--unshallow'] if ancestry and shallow else [] if ancestry else ['--depth', '1']),
+                    *([] if complete else ['--filter=tree:0' if ancestry else '--filter=blob:none']),
+                    "origin",
+                    *refs,
+                ],
+                env,
+                None if complete else FETCH_TIMEOUT,
+                disk_cap=fetch_limit,
+                config=("http.lowSpeedLimit=1", f"http.lowSpeedTime={FETCH_TIMEOUT}") if complete else (),
+            )
         yield directory, env
+
+
+def merge_base(remote, base, head, *, cache_dir=None, run_git=None):
+    """Find a unique merge base from complete, bounded commit ancestry only.
+
+    Reuse the existing snapshot cache and transport bounds. Fetch no candidate
+    source trees or blobs; a shallow graph or multiple bases cannot authorize a
+    guessed comparison. Exact objects already present need no network request.
+    """
+    run_git = _git if run_git is None else run_git
+    with snapshot(remote, base, head, cache_dir=cache_dir, ancestry=True, run_git=run_git) as (directory, env):
+        value = run_git(directory, ['merge-base', '--all', base, head],
+                     {**env, 'GIT_NO_LAZY_FETCH': '1'}, DIFF_TIMEOUT).decode().splitlines()
+    if len(value) != 1 or not re.fullmatch('[0-9a-f]{40}', value[0]):
+        raise PreparationUnavailable('No unique merge base from verified commit ancestry')
+    return value[0]
 
 
 def _changed_blobs(raw):

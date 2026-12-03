@@ -6,10 +6,11 @@ export interface Env {
   GITHUB_PRIVATE_KEY: string; WEBHOOK_SECRET: string;
   CLIENT_TOKENS: string; ADMIN_TOKEN_HASH: string;
   PUBLIC_READ_REPOSITORIES?: string;
+  RETIRED_REPOSITORIES?: string;
   PUBLIC_QUERY_LIMIT?: RateLimit;
   RECONCILIATION_SETTINGS?: string; RECONCILIATION_TRACE?:string; REFERENCE_READS?: string; FAULT_INJECTION?: string;
   REPOSITORY_BACKEND?: 'sqlite' | 'postgres';
-  REPOSITORY_DATABASE_URL?:string; REPOSITORY_GENERATION?:string;
+  REPOSITORY_DATABASE_URL?:string; REPOSITORY_GENERATION?:string; REPOSITORY_READ_TRANSPORT?:string;
   MIGRATION_ENVIRONMENT?: string;
   MIGRATION_DATABASE_URL?:string; MIGRATION_TARGET?:string;
   NEON_MONITORING?:string; NEON_MONITORING_API_KEY?:string;
@@ -40,10 +41,26 @@ export function parseGitHub(text: string): any {
   return (JSON.parse as any)(text, (_key:string, value:any, context?:{source?:string}) =>
     typeof value==='number' && Number.isInteger(value) && !Number.isSafeInteger(value) && /^-?[0-9]+$/.test(context?.source || '') ? context!.source : value);
 }
-export function repositories(env: Env): Repository[] {
+// RETIRED_REPOSITORIES lists installed repositories taken out of service, by name or id. They
+// leave every configured-repository lookup, so the edge, webhooks and the cron stop reaching
+// them, and a retained object for one cancels its alarms and refuses work (see
+// RepositoryState.retired), keeping its data. Removing the entry brings it back.
+export function retired(env: Env, repo: {id?: string; name?: string} | undefined): boolean {
+  if (!repo) return false;
+  const names = JSON.parse(env.RETIRED_REPOSITORIES || '[]');
+  if (!Array.isArray(names) || names.some(name => typeof name !== 'string')) throw new Error('invalid retired repository configuration');
+  return names.some(name => name.toLowerCase() === repo.name?.toLowerCase() || name === repo.id);
+}
+function installed(env: Env): Repository[] {
   const rows = JSON.parse(env.ALLOWED_REPOSITORIES || '[]');
   if (!Array.isArray(rows)) throw new Error('invalid repository configuration');
   return rows;
+}
+export function repositories(env: Env): Repository[] {
+  return installed(env).filter(row => !retired(env, row));
+}
+export function retiredRepositories(env: Env): Repository[] {
+  return installed(env).filter(row => retired(env, row));
 }
 export function repository(env: Env, name: string): Repository | undefined {
   return repositories(env).find(r => r.name === name || r.id === name);
@@ -84,14 +101,19 @@ export async function validSignature(body: ArrayBuffer, signature: string | null
 // GitHub Actions and check-run records are not mirrored: no client reads
 // them, and storing every run, job and check run for every commit filled the
 // repository database. Queries for them answer unavailable, so a client uses
-// its direct GitHub path instead of receiving an empty result.
-export const NOT_MIRRORED = new Set(['checks', 'workflow_runs', 'workflow_jobs']);
+// its direct GitHub path instead of receiving an empty result. Review-comment
+// reactions are not mirrored either: no client read them through the mirror,
+// and re-verifying every stored collection spent the App's quota.
+export const NOT_MIRRORED = new Set(['checks', 'workflow_runs', 'workflow_jobs', 'reactions']);
 export const CI_EVENTS = new Set(['check_run', 'check_suite', 'workflow_run', 'workflow_job']);
 export const OPERATIONS = new Set(['survey', 'open_prs', 'open_issues', 'recent_prs', 'recent_issues', 'pr', 'files', 'issue_comments', 'review_comments', 'review_threads', 'reviews', 'reactions', 'statuses', 'checks', 'workflow_runs', 'workflow_jobs', 'refs', 'repository', 'progress']);
 export function validateQuery(q: Query): void {
   if (!q || typeof q.repository !== 'string' || !OPERATIONS.has(q.operation) || (q.args && (typeof q.args !== 'object' || Array.isArray(q.args)))) throw new Error('invalid query');
   if (q.allow_observed!==undefined && (typeof q.allow_observed!=='boolean' || q.operation!=='workflow_jobs')) throw new Error('invalid observed coverage preference');
   for (const [key, value] of Object.entries(q.args || {})) {
+    // A selected main ref reuses the refs collection and webhook rows without
+    // enumerating every proposal branch for a readiness consumer.
+    if(q.operation==='refs' && key==='name' && value==='main')continue;
     if(typeof value==='number' && !Number.isSafeInteger(value))throw new Error('unsafe numeric argument; send decimal IDs as strings');
     if(q.operation==='survey') {
       if(!['roadmap','skip','numbers','stages'].includes(key) || typeof value!=='string' || value.length>4096) throw new Error('invalid survey scope');

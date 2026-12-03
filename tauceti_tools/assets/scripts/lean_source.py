@@ -16,10 +16,13 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import hashlib
+import io
 import json
 import os
 import pathlib
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unicodedata
@@ -986,7 +989,83 @@ class ParsingContext:
               "new source contents")
 
 
+def git_lean_sources(checkout: pathlib.Path, directory: str) -> dict[pathlib.Path, str] | None:
+    """The ``*.lean`` files under ``directory`` at ``checkout``'s HEAD, without its working tree.
+
+    Gives the texts ``rglob("*.lean")`` and ``read_text(errors="ignore")`` would read from a
+    complete checkout of that commit, so CI can keep the merge-base checkout sparse. Returns
+    None, meaning "no merge-base sources to compare against", if a complete checkout could render
+    the files differently: any ``.gitattributes`` in the tree, or anything other than ordinary
+    files under ``directory``. Also None when ``directory`` is absent, as for a missing
+    ``--base-source-root``.
+    """
+    git = shutil.which("git")
+    if git is None:
+        raise OSError("Git is unavailable")
+    with tempfile.TemporaryDirectory(prefix="lean-source-git-") as home:
+        env = {"PATH": os.defpath, "HOME": home, "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
+               "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"}
+        command = [git, "--no-replace-objects", f"--git-dir={checkout / '.git'}",
+                   "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null"]
+        try:
+            listing = subprocess.run(command + ["ls-tree", "-r", "-z", "--full-tree", "HEAD"], env=env,
+                                     check=True, capture_output=True, timeout=300).stdout
+        except subprocess.SubprocessError as error:
+            raise OSError(f"cannot list merge-base sources in {checkout}: {error}") from error
+        prefix = directory.rstrip("/") + "/"
+        wanted: list[tuple[str, str]] = []
+        present = False
+        for record in listing.split(b"\0"):
+            if not record:
+                continue
+            meta, _, raw_path = record.partition(b"\t")
+            mode, kind, object_id = meta.decode().split()
+            path = os.fsdecode(raw_path)
+            if path.rsplit("/", 1)[-1] == ".gitattributes":
+                return None
+            if not path.startswith(prefix):
+                continue
+            present = True
+            if kind != "blob" or mode not in ("100644", "100755"):
+                return None
+            if path.endswith(".lean"):
+                wanted.append((path, object_id))
+        if not present:
+            # A complete checkout would have no such directory either.
+            return None
+        if not wanted:
+            return {}
+        request = "".join(object_id + "\n" for _, object_id in wanted).encode()
+        try:
+            batch = subprocess.run(command + ["cat-file", "--batch"], input=request, env=env,
+                                   check=True, capture_output=True, timeout=300).stdout
+        except subprocess.SubprocessError as error:
+            raise OSError(f"cannot read merge-base sources in {checkout}: {error}") from error
+    sources: dict[pathlib.Path, str] = {}
+    offset = 0
+    for path, object_id in wanted:
+        end = batch.index(b"\n", offset)
+        header = batch[offset:end].split()
+        if len(header) != 3 or header[0].decode() != object_id or header[1] != b"blob":
+            raise OSError(f"unexpected Git object for merge-base source {path}")
+        size = int(header[2])
+        data = batch[end + 1:end + 1 + size]
+        offset = end + 1 + size + 1
+        # The same decoding and newline translation as Path.read_text(errors="ignore").
+        sources[checkout / path] = io.TextIOWrapper(io.BytesIO(data), errors="ignore").read()
+    return sources
+
+
 def main(argv: list[str] | None = None) -> int:
+    """Exit 1 for new findings and 2 when the lint could not run, so CI can tell them apart."""
+    try:
+        return _main(argv)
+    except OSError as error:
+        print(f"lint-dot-notation: error: {error}", file=sys.stderr)
+        return 2
+
+
+def _main(argv: list[str] | None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--baseline", type=pathlib.Path, default=pathlib.Path(
         "scripts/lint-dot-notation-baseline.txt"))
@@ -1007,6 +1086,10 @@ def main(argv: list[str] | None = None) -> int:
                              "if the namespaces Tau Ceti owns differ between the two, every file is "
                              "checked, because ownership decided in one file changes the findings "
                              "of others")
+    parser.add_argument("--base-source-git", type=pathlib.Path, default=None,
+                        help="with --only-modules, instead of --base-source-root: a Git checkout "
+                             "(possibly sparse) whose HEAD is the merge base; its sources are read "
+                             "from Git objects at the --source-root directory's name")
     args = parser.parse_args(argv)
     context = ParsingContext(args.context_cache) if args.context_cache is not None else None
 
@@ -1031,12 +1114,16 @@ def main(argv: list[str] | None = None) -> int:
     owned = own_declaration_paths_parallel(sources, context)
     if only is not None:
         base = args.base_source_root
-        if base is None or not base.is_dir():
+        base_sources: dict[pathlib.Path, str] | None = None
+        if args.base_source_git is not None:
+            base_sources = git_lean_sources(args.base_source_git, args.source_root.name)
+        elif base is not None and base.is_dir():
+            base_sources = {path: path.read_text(errors="ignore") for path in base.rglob("*.lean")}
+        if base_sources is None:
             print("lint-dot-notation: no merge-base sources to compare ownership against; "
                   "checking every file")
             only = None
         else:
-            base_sources = {path: path.read_text(errors="ignore") for path in base.rglob("*.lean")}
             if own_declaration_paths_parallel(base_sources, context) != owned:
                 print("lint-dot-notation: this change alters which namespaces Tau Ceti owns; "
                       "checking every file")
@@ -1087,6 +1174,14 @@ def main(argv: list[str] | None = None) -> int:
     print("result sort such as `: Type _` or `: Prop`.\n")
     for finding in new:
         print(f"  {finding.render()}")
+    # One compiler-style line per finding, relative to the project root, so the queue's
+    # log reader hands each one to a repair task with its location and the remedy.
+    for finding in new:
+        path = finding.path.relative_to(args.source_root.parent).as_posix()
+        print(f"{path}:{finding.line}:0: error: dot-notation namespace lint: {finding.declaration} "
+              "puts a Mathlib type's namespace inside `namespace TauCeti`; move the declaration "
+              "to the type's root namespace, or give a Tau Ceti type's definition an explicit "
+              "result sort")
     return 1
 
 

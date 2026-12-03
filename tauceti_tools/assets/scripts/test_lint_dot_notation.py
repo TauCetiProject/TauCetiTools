@@ -8,6 +8,7 @@ import io
 import json
 import pathlib
 import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -471,6 +472,11 @@ end TauCeti
                 self.assertEqual(lint.main(args), 0)
             self.assertIn("1 new", stdout.getvalue())
             self.assertIn("1 ratchetable", stdout.getvalue())
+            self.assertIn("\nTauCeti/Test.lean:3:0: error: dot-notation namespace lint: "
+                          "TauCeti.Foo.bar puts", stdout.getvalue())
+            with contextlib.redirect_stderr(io.StringIO()):
+                missing = ["--only-modules", str(root / "missing.txt")]
+                self.assertEqual(lint.main([*args, *missing]), 2)
 
 
 class ParsingContextTests(unittest.TestCase):
@@ -585,6 +591,72 @@ class ParsingContextTests(unittest.TestCase):
         self.assertIn("0 Mathlib and 1 TauCeti new source contents", output.getvalue())
         self.assertNotIn("checking every file", output.getvalue())
         self.assertIn("1 new", output.getvalue())
+
+    def _sparse_base(self, files: dict[str, bytes | str]) -> pathlib.Path:
+        """A Git checkout of ``files`` whose working tree, like CI's sparse B, lacks them."""
+        base = self.root / "sparse-base"
+        base.mkdir()
+
+        def git(*args: str) -> None:
+            subprocess.run(["git", "-C", str(base), "-c", "user.name=CI", "-c", "user.email=ci@example.invalid",
+                            *args], check=True, capture_output=True)
+
+        git("init", "-q")
+        for name, data in files.items():
+            (base / name).parent.mkdir(parents=True, exist_ok=True)
+            (base / name).write_bytes(data if isinstance(data, bytes) else data.encode())
+        git("add", "--all")
+        git("commit", "-qm", "base")
+        for name in files:
+            (base / name).unlink()
+        return base
+
+    def test_git_base_sources_match_a_complete_checkout(self):
+        # CRLF line ends and an invalid UTF-8 byte exercise read_text's decoding.
+        files = {"TauCeti/Types.lean": b"namespace TauCeti\r\nstructure Foo where\n  x : Nat\nend TauCeti\n",
+                 "TauCeti/Deep/Use.lean": b"namespace TauCeti.Foo\nend TauCeti.Foo\n\xff",
+                 "TauCeti/notes.md": b"not a source\n", "Other/Skip.lean": b"namespace Elsewhere\n"}
+        complete = self.root / "complete"
+        for name, data in files.items():
+            (complete / name).parent.mkdir(parents=True, exist_ok=True)
+            (complete / name).write_bytes(data)
+        base = self._sparse_base(files)
+        from_git = lint.git_lean_sources(base, "TauCeti")
+        from_tree = {path: path.read_text(errors="ignore") for path in (complete / "TauCeti").rglob("*.lean")}
+        self.assertEqual({str(p.relative_to(base)): t for p, t in from_git.items()},
+                         {str(p.relative_to(complete)): t for p, t in from_tree.items()})
+        self.assertIsNone(lint.git_lean_sources(base, "Absent"))
+
+    def test_git_base_sources_refuse_attributes(self):
+        base = self._sparse_base({"TauCeti/A.lean": "namespace TauCeti\n", "docs/.gitattributes": "* text\n"})
+        self.assertIsNone(lint.git_lean_sources(base, "TauCeti"))
+
+    def test_scoped_lint_reads_base_sources_from_git(self):
+        mathlib = self.root / "Mathlib"
+        mathlib.mkdir()
+        (mathlib / "Foo.lean").write_text("namespace Foo\nend Foo\n")
+        source = self.root / "candidate/TauCeti"
+        source.mkdir(parents=True)
+        (source / "Use.lean").write_text("namespace Foo\ndef correct (x : Foo) := x\nend Foo\n")
+        base = self._sparse_base({"TauCeti/Use.lean": (source / "Use.lean").read_text()})
+        baseline = self.root / "baseline.txt"
+        baseline.write_text("")
+        modules = self.root / "modules.txt"
+        modules.write_text("TauCeti.Use\n")
+        args = ["--mathlib-root", str(mathlib), "--source-root", str(source), "--baseline", str(baseline)]
+        (source / "Use.lean").write_text(
+            "namespace TauCeti.Foo\ndef misplaced (x : Foo) := x\nend TauCeti.Foo\n")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(lint.main([*args, "--only-modules", str(modules), "--base-source-git", str(base)]), 1)
+        self.assertNotIn("checking every file", output.getvalue())
+        self.assertIn("1 new", output.getvalue())
+        # Ownership changed against B (read from Git): every file is checked.
+        (source / "Types.lean").write_text("namespace TauCeti\nstructure Foo where\n  x : Nat\nend TauCeti\n")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            lint.main([*args, "--only-modules", str(modules), "--base-source-git", str(base)])
+        self.assertIn("checking every file", output.getvalue())
 
 
 if __name__ == "__main__":

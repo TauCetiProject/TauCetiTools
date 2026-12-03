@@ -1,7 +1,7 @@
 import { scanHostedCapacity } from './runner-capacity';
 import { blocksRepairs, readMigration } from './migration';
 import { DurableObject } from 'cloudflare:workers';
-import { Env, json, Repository, repositories, stub, parseGitHub, digest } from './protocol';
+import { Env, json, Repository, repositories, retired, stub, parseGitHub, digest } from './protocol';
 import { INSTALLATION_HOP_MS } from './repair_io';
 import { Recipe, extract, recipes, batchQuery, batchLimit, UpstreamDataError } from './catalog';
 import { settings } from './reconciliation';
@@ -437,9 +437,18 @@ export class InstallationScheduler extends DurableObject<Env> {
     try {
       // Accounting is append-only with the application clock and integer PK.
       // Restart at the oldest row, stopping at the live diagnostic window.
-      const rows=this.ctx.storage.sql.exec<any>('SELECT id,at FROM accounting ORDER BY id LIMIT 5000').toArray();
+      // Read the oldest rows in growing pages and stop at the first live one.
+      // Each tick usually finds only the rows that expired since the last, so
+      // reading 5,000 rows every time would bill mostly for live rows.
       const cutoff=Date.now()-7*86400000,ids:number[]=[];
-      for(const row of rows) {if(row.at>=cutoff)break;ids.push(row.id);}
+      for(let after:number|null=null,page=16;ids.length<5000;page=Math.min(512,page*2)) {
+        const limit=Math.min(page,5000-ids.length);
+        const rows=this.ctx.storage.sql.exec<any>('SELECT id,at FROM accounting'+(after===null?'':' WHERE id>?')+' ORDER BY id LIMIT ?',...(after===null?[]:[after]),limit).toArray();
+        let fresh=false;
+        for(const row of rows) {if(row.at>=cutoff){fresh=true;break;}ids.push(row.id);}
+        if(fresh || rows.length<limit)break;
+        after=rows[rows.length-1].id;
+      }
       for(let i=0;i<ids.length;i+=50) {
         const group=ids.slice(i,i+50);
         this.ctx.storage.sql.exec('DELETE FROM accounting WHERE at<? AND id IN ('+group.map(()=>'?').join(',')+')',cutoff,...group);
@@ -668,6 +677,8 @@ export class InstallationScheduler extends DurableObject<Env> {
       let input:any;
       if(['/read','/batch','/measure','/audit'].includes(path)) {
         input=await req.json();const repo=path==='/audit'?input:input.repository;
+        // A retired repository's object does no work; refuse anything still in flight from it.
+        if(retired(this.env,repo))return json({unavailable:true,reason:'repository_retired'},410);
         if(typeof repo?.id==='string') {tracked=repo.id;this.repositoryRequests.set(tracked!,1+(this.repositoryRequests.get(tracked!) || 0));}
         if(['test','production'].includes(this.env.MIGRATION_ENVIRONMENT || '') && repo?.id && blocksRepairs(await readMigration(this.env.ARCHIVE,repo.id)))return json({unavailable:true,reason:'migration_frozen',retry_at:Date.now()+60000},503);
       }

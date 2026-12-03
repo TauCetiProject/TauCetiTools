@@ -46,7 +46,7 @@ class StatusIntentTests(unittest.TestCase):
         self.addCleanup(self.env.stop)
         self.sha = 'a' * 40
         self.run = {'id': 123, 'run_attempt': 2, 'conclusion': None, 'run_started_at': '2026-10-21T02:00:00Z'}
-        self.pull = {'head': {'sha': self.sha}, 'base': {'ref': 'main'}}
+        self.pull = {'state': 'open', 'head': {'sha': self.sha}, 'base': {'ref': 'main'}}
 
     def record(self, context='build', **kwargs):
         return ci_status.record_intent(self.sha, context, 'success', 'trusted checks passed',
@@ -59,6 +59,22 @@ class StatusIntentTests(unittest.TestCase):
         self.assertTrue(fake.reported)
         return result, fake
 
+    def test_closed_pr_and_accepted_local_testing_suppress_cancellation_reporting(self):
+        for closed in (False, True):
+            path, record = self.record()
+            pull = dict(self.pull)
+            if closed:
+                pull["state"] = "closed"
+                replies = [self.run, pull]
+            else:
+                pull["labels"] = [dict(name="self-tested")]
+                replies = [self.run, pull, dict(statuses=[dict(context="self-tested/7", state="success", id=1)])]
+            with patch.object(ci_status, "eligible", return_value=not closed):
+                ok, fake = self.publish([(path, record)], replies)
+            self.assertTrue(ok)
+            self.assertFalse(any(call[0] == "POST" for call in fake.calls))
+            self.assertFalse(path.exists())
+
     def test_intent_saved_before_any_request_and_invalid_sha_does_not_write(self):
         with patch.object(ci_status, 'GitHub') as api:
             for value in ('', 'main', self.sha + '\n', '0' * 40):
@@ -70,24 +86,22 @@ class StatusIntentTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text()), record)
             api.assert_not_called()
 
-    def test_newer_self_tested_route_fences_all_old_pr_statuses_but_not_staging(self):
-        assertion = dict(context='self-tested/7', state='success',
-                         target_url='https://github.com/Owner/Repo/actions/runs/124',
-                         created_at='2026-10-21T02:01:00Z')
-        for context in ('build', 'scope', 'bump-guard'):
-            _, record = self.record(context)
-            self.assertTrue(ci_status.newer_status(record, ({'self-tested/7': assertion}, True),
-                                                   self.run['run_started_at']))
-            self.assertFalse(ci_status.newer_status(dict(record, pr=None),
-                                                    ({'self-tested/7': assertion}, True),
-                                                    self.run['run_started_at']))
-            self.assertFalse(ci_status.newer_status(record, ({'self-tested/8': assertion}, True),
-                                                    self.run['run_started_at']))
+    def test_main_integration_posts_without_a_pr_fence_even_for_self_tested_heads(self):
+        path, record = ci_status.record_intent(self.sha, 'main-integration', 'failure', 'B=abc T=def failed')
+        self.assertIsNone(record['pr'])
+        with patch.object(ci_status, 'eligible', return_value=True) as eligible:
+            ok, fake = self.publish([(path, record)], [self.run, {}])
+        self.assertTrue(ok)
+        eligible.assert_not_called()
+        self.assertFalse(any('/pulls/' in call[1] for call in fake.calls))
+        posts = [call for call in fake.calls if call[0] == 'POST']
+        self.assertEqual([(call[1], call[2]['context'], call[2]['state']) for call in posts],
+                         [(f'repos/Owner/Repo/statuses/{self.sha}', 'main-integration', 'failure')])
+
+    def test_old_receipt_does_not_override_current_label_intent(self):
         _, record = self.record()
-        for changes in ({'state': 'failure'}, {'target_url': 'https://github.com/Owner/Repo/actions/runs/122'},
-                        {'created_at': '2026-10-21T01:59:00Z'}):
-            self.assertFalse(ci_status.newer_status(record, ({'self-tested/7': dict(assertion, **changes)}, True),
-                                                    self.run['run_started_at']))
+        assertion = dict(context="self-tested/7",state="success")
+        self.assertFalse(ci_status.newer_status(record, ({"self-tested/7":assertion},True),self.run["run_started_at"]))
 
     def test_healthy_three_status_group_reuses_identity_and_status_snapshot(self):
         records = [self.record(context) for context in ('bump-guard', 'build', 'scope')]

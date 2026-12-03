@@ -1,9 +1,10 @@
 """The manual self-tested PR route. Staging still builds and audits every candidate.
 
-Ordinary PRs qualify with mathematics-only diffs from a team member. Automatic
-Mathlib bumps (the review bot's `bump-mathlib/` branches in the base repository)
-qualify when a team member applied the label, the diff touches only the library
-and the Lake pins, and the packaged check-bump.sh accepts the pins.
+Any author may declare a PR self-tested. Ordinary PRs qualify with mathematics-only
+diffs. Automatic Mathlib bumps (the review bot's `bump-mathlib/` branches in the base
+repository) qualify when the diff touches only the library and the Lake pins, and the
+packaged check-bump.sh accepts the pins. A PR build that ran on the current head and
+failed removes the label (`red_build`, applied by the PR status labels), for any author.
 """
 
 from __future__ import annotations
@@ -11,16 +12,30 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import urllib.request
+from functools import lru_cache
 
 LABEL = "self-tested"
 CONTEXT = "self-tested"
 DESCRIPTION = "PR CI skipped: self-tested."
-DEFAULT_TEAM = "TauCetiProject/self-tested"
+DEFAULT_REPO = "TauCetiProject/TauCeti"
 EXCLUDED_LABELS = {"full-lint", "lint-repair"}
 BUMP_BRANCH = "bump-mathlib/"
 BUMP_AUTHOR = "tauceti-review-bot[bot]"  # bump_latest.BOT opens every automatic bump.
 PIN_FILES = ("lake-manifest.json", "lean-toolchain")
+# PR CI's `build` description for a build cut off before it recorded its tested head
+# (pr-build.yml): a cancellation or timeout, which ci_recovery retries, not a verdict.
+CUT_OFF_DESCRIPTION = "build not run \u2014 tested H/B/T identity missing or invalid"
+# PR CI's `build` description for a build failed only because the CI host ran out of threads
+# (pr-build.yml, thread_exhaustion.py): infrastructure, which ci_recovery retries once.
+THREADS_DESCRIPTION = "infrastructure failure: the CI host ran out of threads; CI recovery retries once"
+# PR CI's `build` description for a build on a GitHub-hosted runner stopped at the hosted build time
+# limit (pr-build.yml): infrastructure, which ci_recovery retries once, like the thread failure.
+HOSTED_TIMEOUT_DESCRIPTION = "infrastructure failure: the build ran past the hosted runner time limit; CI recovery retries once"
+# PR CI's `build` description for a build never started because a runner setup step (elan,
+# bubblewrap, toolchain or cache download) failed (pr-build.yml): infrastructure, retried once.
+SETUP_DESCRIPTION = "infrastructure failure: a runner setup step failed; CI recovery retries once"
+# Every infrastructure failure that is owed one retry and is not a verdict on the head.
+INFRASTRUCTURE_DESCRIPTIONS = (THREADS_DESCRIPTION, HOSTED_TIMEOUT_DESCRIPTION, SETUP_DESCRIPTION)
 
 
 def context(number):
@@ -28,8 +43,9 @@ def context(number):
     return f"{CONTEXT}/{int(number)}"
 
 
-def team(repo):
-    return os.environ.get("TAUCETI_SELF_TESTED_TEAM", DEFAULT_TEAM if repo == "TauCetiProject/TauCeti" else "")
+def enabled(repo):
+    """Whether `repo` honours the label: TauCeti, or the repository `TAUCETI_SELF_TESTED_REPO` names."""
+    return bool(repo) and repo == os.environ.get("TAUCETI_SELF_TESTED_REPO", DEFAULT_REPO)
 
 
 def label_names(labels):
@@ -53,61 +69,119 @@ def automatic_bump(pr, repo):
     )
 
 
+def red_build(state, description=""):
+    """Whether a head's `build` status is a completed, failed PR build.
+
+    Such a build removes the label from that head's PR, whoever the author: the label
+    skips PR CI, it does not overrule PR CI that ran and failed. A cut-off build, or one
+    that failed only because the CI host ran out of threads, a hosted build ran past its time
+    limit or a runner setup step failed, is infrastructure, not a verdict, and leaves the label
+    in place.
+    """
+    return (str(state or "").lower() in {"failure", "error"}
+            and not str(description or "").startswith((CUT_OFF_DESCRIPTION, *INFRASTRUCTURE_DESCRIPTIONS)))
+
+
 def latest_status(rows, context=CONTEXT):
     rows = [r for r in rows or [] if (r.get("context") or "") == context]
     return max(rows, key=lambda r: r.get("id") or 0, default={})
 
 
-def accepted(labels, status, *, member=False, branch=""):
-    """`status` is the latest dedicated status on the current head, never a build result."""
-    return bool(member and requested(labels, branch) and (status or "").lower() == "success")
+def accepted(labels, status=None, *, member=None, branch=""):
+    """The persistent author declaration is sufficient; old receipt statuses are ignored.
+
+    Callers that grant admission must also validate source scope.
+    Review scheduling can use this signal without granting merge authority.
+    `member` is ignored: the label counts from any author.
+    """
+    return requested(labels, branch)
 
 
-def gh_read(path):
-    result = subprocess.run(["gh", "api", path], capture_output=True, text=True, timeout=30)
+def gh_read(path, *, token=None):
+    env = dict(os.environ)
+    if token:
+        env["GH_TOKEN"] = token
+        env.pop("GITHUB_TOKEN", None)
+    result = subprocess.run(["gh", "api", path], env=env, capture_output=True, text=True, timeout=30)
     if result.returncode:
-        raise RuntimeError("self-tested GitHub observation unavailable")
+        error = RuntimeError("self-tested GitHub observation unavailable")
+        if "HTTP 404" in result.stderr:
+            error.status = 404
+        raise error
     return json.loads(result.stdout)
 
 
-def membership(repo, author, read=gh_read):
-    configured = team(repo)
-    if not configured or not author:
+def items(read, path):
+    page = 1
+    while True:
+        rows = read(path + ("&" if "?" in path else "?") + f"per_page=100&page={page}")
+        if not isinstance(rows, list):
+            raise RuntimeError("incomplete self-tested source evidence")
+        yield from rows
+        if len(rows) < 100:
+            return
+        page += 1
+
+
+class _ReadAPI:
+    def __init__(self, read):
+        self.read = read
+
+    def request(self, method, path):
+        if method != "GET":
+            raise ValueError("self-tested eligibility is read-only")
+        return self.read(path)
+
+    def items(self, path):
+        return list(items(self.read, path))
+
+
+@lru_cache(maxsize=1)
+def _bump_policy():
+    from tauceti_tools.templates import import_shared
+
+    return import_shared("self_tested.py", "_self_tested_bump_guard")
+
+
+def eligible(pr, repo, *, paths=None, read=gh_read, member_read=None):
+    """Validate the current persistent declaration inline; no statuses or writes.
+
+    Any author's label counts. Ordinary mathematics needs exact diff paths; the
+    automatic-bump exception needs its bump-only paths and the real pin guard.
+    `member_read` is ignored.
+    """
+    branch = (pr.get("head") or {}).get("ref", "")
+    if (
+        not enabled(repo)
+        or pr.get("state") != "open"
+        or (pr.get("base") or {}).get("ref") != os.environ.get("TAUCETI_BASE_BRANCH", "main")
+        or not requested(pr.get("labels"), branch)
+    ):
         return False
-    try:
-        org, slug = configured.split("/", 1)
-        return read(f"orgs/{org}/teams/{slug}/memberships/{author}").get("state") == "active"
-    except (OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError, subprocess.SubprocessError):
-        return False  # Ordinary CI remains available when org membership cannot be read.
+    bump = branch.startswith(BUMP_BRANCH)
+    if bump and not automatic_bump(pr, repo):
+        return False
+    if paths is None:
+        files = list(items(read, f"repos/{repo}/pulls/{pr['number']}/files"))
+        if pr.get("changed_files") is not None and len(files) != pr["changed_files"]:
+            raise RuntimeError("incomplete self-tested diff")
+        paths = [f["filename"] for f in files]
+        paths.extend(f.get("previous_filename", "") for f in files if f.get("status") == "renamed")
+    if not (allowed_bump_paths(paths) if bump else allowed_paths(paths)):
+        return False
+    if bump:
+        verdict, _ = _bump_policy().check_bump(_ReadAPI(read), repo, pr["head"]["sha"])
+        if verdict is None:
+            raise RuntimeError("bump-guard evidence unavailable")
+        return verdict
+    return True
 
 
 def observe(repo, number, head, read=gh_read):
-    """Consume the trusted picker's PR/head-bound policy result and current label.
-
-    The picker and existing label reconciliation resolve team membership. Consumers
-    use that result just as they use trusted scope/build statuses; no second App
-    permission or independently cached team roster is needed.
-    """
-    if not team(repo):
-        return False
+    """Read current PR evidence directly; no Actions receipt or label history."""
     try:
         pr = read(f"repos/{repo}/pulls/{number}")
-        if (
-            pr.get("state") != "open"
-            or pr.get("head", {}).get("sha") != head
-            or pr.get("base", {}).get("ref") != os.environ.get("TAUCETI_BASE_BRANCH", "main")
-            or not requested(pr.get("labels"), pr.get("head", {}).get("ref", ""))
-            or (pr.get("head", {}).get("ref", "").startswith(BUMP_BRANCH) and not automatic_bump(pr, repo))
-        ):
-            return False
-        rows = read(f"repos/{repo}/commits/{head}/status?per_page=100").get("statuses", [])
-        status = latest_status(rows, context(number)).get("state", "")
-        return accepted(
-            pr.get("labels"),
-            status,
-            member=True,
-            branch=pr.get("head", {}).get("ref", ""),
-        )
+        return pr.get("head", {}).get("sha") == head and eligible(pr, repo, read=read)
     except (OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError, subprocess.SubprocessError):
         return False
 
@@ -121,34 +195,3 @@ def allowed_bump_paths(paths, prefix="TauCeti/"):
     return bool(set(paths) & set(PIN_FILES)) and all(
         (p.startswith(prefix) or p in PIN_FILES) and "\n" not in p and "\r" not in p for p in paths
     )
-
-
-def in_staging(repo, number, head):
-    """Use the queue's existing immutable member snapshot; unknown means ordinary CI."""
-    url = os.environ.get(
-        "TAUCETI_BORS_URL", "https://bors.taucetiproject.org" if repo == "TauCetiProject/TauCeti" else ""
-    )
-    repository_id = os.environ.get("TAUCETI_BORS_REPOSITORY_ID", "1" if repo == "TauCetiProject/TauCeti" else "")
-    if not url or not repository_id:
-        return False
-    try:
-        request = urllib.request.Request(
-            f"{url.rstrip('/')}/repositories/{repository_id}/active-batches?base=main",
-            headers={"Cache-Control": "no-cache", "Accept": "application/json"},
-        )
-        with urllib.request.urlopen(request, timeout=10) as response:
-            data = json.load(response)
-        if (
-            data.get("schema") != "tauceti-bors.observation/v1"
-            or data.get("repo") != repo
-            or data.get("base") != "main"
-        ):
-            return False
-        return any(
-            m.get("pr") == number and m.get("head_sha") == head
-            for batch in data.get("batches", [])
-            if batch.get("state") in {"waiting", "running"}
-            for m in batch.get("members", [])
-        )
-    except (OSError, ValueError, TypeError, AttributeError):
-        return False

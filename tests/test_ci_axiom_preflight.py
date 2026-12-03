@@ -13,7 +13,8 @@ SCRIPT = ROOT / 'tauceti_tools/assets/scripts/sandbox-build.sh'
 
 
 class CIAxiomPreflightTests(unittest.TestCase):
-    def sandbox(self, *, scoped=True, empty=False, duplicate_status=0, local_status=0, full_status=0):
+    def sandbox(self, *, scoped=True, empty=False, duplicate_status=0, local_status=0, full_status=0, cache=False,
+                batch=False):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             for name in ('bin', 'trusted', 'drivers', 'watchdog/bin', '.lake/tmp'):
@@ -23,6 +24,7 @@ class CIAxiomPreflightTests(unittest.TestCase):
             for name in ('declaration-names.sh', 'lint-env.sh', 'lint-style.sh'):
                 (root / 'trusted' / name).write_text('exit 0\n')
             (root / 'trusted/ci_log_filter.py').write_text('import sys\nsys.stdout.write(sys.stdin.read())\n')
+            (root / 'trusted/thread_exhaustion.py').write_text((SCRIPT.parent / 'thread_exhaustion.py').read_text())
             stub = '''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
@@ -45,6 +47,10 @@ if name == 'local-axioms': sys.exit(int(os.environ['LOCAL_STATUS']))
                        CALLS=str(root / 'calls.jsonl'), TAUCETI_TRUSTED_SCRIPTS=str(root / 'trusted'),
                        WATCHDOG_TOOLCHAIN=str(root / 'watchdog'), LINT_DRIVER_EXE=str(root / 'drivers/lint-env-driver'),
                        AXIOMS_ONLY_MODULES=str(scope) if scoped else '', STAGE_LAKE_CACHE='',
+                       LINT_ONLY_MODULES=str(scope) if scoped else '', IS_BATCH='true' if batch else '',
+                       LAKE_ARTIFACT_CACHE='true' if cache else '',
+                       LAKE_RESTORE_ARTIFACTS='true' if cache else '',
+                       LAKE_CACHE_DIR=str(root / '.lake/cache') if cache else '',
                        DUPLICATE_STATUS=str(duplicate_status), LOCAL_STATUS=str(local_status), FULL_STATUS=str(full_status))
             result = subprocess.run(['bash', str(SCRIPT)], cwd=root, env=env, text=True, capture_output=True)
             calls = [json.loads(line) for line in (root / 'calls.jsonl').read_text().splitlines()]
@@ -59,6 +65,16 @@ if name == 'local-axioms': sys.exit(int(os.environ['LOCAL_STATUS']))
                          [['local-axioms', scope, 'TauCeti', artifacts]])
         self.assertLess(next(i for i, c in enumerate(calls) if c[0] == 'audit-driver'),
                         next(i for i, c in enumerate(calls) if c[0] == 'local-axioms'))
+
+    def test_ordinary_cached_pr_builds_without_staging_flags(self):
+        result, calls, _, _ = self.sandbox(cache=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(['lake', 'build', '--iofail'], calls)
+
+    def test_batch_build_restores_with_stock_lake(self):
+        result, calls, _, _ = self.sandbox(cache=True, batch=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(any(c[:2] == ['lake', 'build'] for c in calls))
 
     def test_empty_scope_stays_scoped(self):
         result, calls, _, _ = self.sandbox(empty=True)
@@ -78,8 +94,8 @@ if name == 'local-axioms': sys.exit(int(os.environ['LOCAL_STATUS']))
             with self.subTest(arguments=arguments):
                 result, calls, _, _ = self.sandbox(**arguments)
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
-                if 'duplicate_status' in arguments:
-                    self.assertFalse(any(c[0] == 'local-axioms' for c in calls))
+                # A duplicate failure does not hide the scoped axiom findings.
+                self.assertEqual(sum(c[0] == 'local-axioms' for c in calls), 0 if 'scoped' in arguments else 1)
                 self.assertFalse(any(c[0] == 'lean' for c in calls))
 
     def test_existing_workflow_selects_full_audits_for_batches_and_pin_changes(self):
@@ -96,9 +112,8 @@ if name == 'local-axioms': sys.exit(int(os.environ['LOCAL_STATUS']))
                 (root / 'unmatched.txt').write_text(unmatched)
                 output = root / 'environment'
                 env = dict(os.environ, LINT_ONLY_MODULES=str(root / 'modules.txt'), LINT_SCOPE_DIR=str(root),
-                           GITHUB_ENV=str(output), BUMP=bump)
-                result = subprocess.run(['bash', '-euo', 'pipefail', '-c',
-                                         step['run'].replace('${{ env.IS_BATCH }}', batch)],
+                           GITHUB_ENV=str(output), BUMP=bump, IS_BATCH=batch)
+                result = subprocess.run(['bash', '-euo', 'pipefail', '-c', step['run']],
                                         env=env, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 values = dict(line.split('=', 1) for line in output.read_text().splitlines())

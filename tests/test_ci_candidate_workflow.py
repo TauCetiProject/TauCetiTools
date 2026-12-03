@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import io
 import json
@@ -75,6 +76,7 @@ class Workflow(unittest.TestCase):
             "size_complete": "1",
             "infrastructure": "",
             "build_outcome": "success",
+            "source_check": "success",
             "job_result": "success",
         }
 
@@ -221,6 +223,85 @@ class Workflow(unittest.TestCase):
                 )
                 self.assertEqual(result["verdicts"]["publication"], "infrastructure")
 
+    def test_finalizer_publishes_bound_candidate_verdicts_and_not_execution_main(self):
+        from unittest.mock import Mock
+
+        result = cw.finalize(self.request, self.policy, self.context, self.evidence, reader=self.publisher_reader())
+        writer = Mock()
+        cw.publish_statuses(self.request, self.policy, self.context, result, writer=writer)
+        calls = writer.request.call_args_list
+        self.assertEqual(len(calls), 2)
+        for call, name in zip(calls, ("build", "bump-guard"), strict=True):
+            self.assertEqual(call.args[:2], ("POST", f"repos/team/Execution/statuses/{self.request.head}"))
+            self.assertEqual(call.args[2]["context"], name)
+            self.assertEqual(call.args[2]["state"], "success")
+            self.assertEqual(call.args[2]["target_url"], f"https://github.com/team/Execution/actions/runs/{self.context['run_id']}")
+        altered = copy.deepcopy(result)
+        altered["producer"]["attempt"] += 1
+        with self.assertRaises(ValueError):
+            cw.publish_statuses(self.request, self.policy, self.context, altered, writer=writer)
+        self.assertEqual(writer.request.call_count, 2)
+
+    def test_missing_publication_cannot_post_a_passing_build(self):
+        from unittest.mock import Mock
+
+        result = cw.finalize(self.request, self.policy, self.context, dict(self.evidence, publication_staged="false"))
+        writer = Mock()
+        cw.publish_statuses(self.request, self.policy, self.context, result, writer=writer)
+        self.assertEqual(writer.request.call_args_list[0].args[2]["state"], "error")
+
+    def test_status_api_failure_retains_a_verified_retryable_result(self):
+        from unittest.mock import Mock
+
+        writer = Mock()
+        writer.request.side_effect = github_api.APIError("POST", "statuses", 503, {})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            evidence, output = root / "evidence.json", root / "result.json"
+            evidence.write_text(json.dumps(self.evidence))
+            with (
+                patch.dict(os.environ, {"TAUCETI_GITHUB_WRITE_ROLE": "ci-status-app"}),
+                patch.object(cw, "context_from_environment", return_value=self.context),
+                patch.object(cw, "load_request", return_value=(self.request, self.policy)),
+                patch.object(cw, "GitHubEvidence", return_value=self.publisher_reader()),
+                patch.object(cw, "GitHub", return_value=writer),
+            ):
+                code = cw.main(["finalize", "--policy", "trusted.json", "--configuration", "trusted.toml",
+                                "--evidence", str(evidence), "--output", str(output), "--publish-statuses"])
+            self.assertEqual(code, 1)
+            result = json.loads(output.read_text())
+            self.assertEqual(result["verdicts"]["publication"], "infrastructure")
+            metadata = dict(run(self.request, self.policy), conclusion="failure")
+            verified = cc.verify_result(self.request, self.policy, result, metadata,
+                                        run_id=self.context["run_id"], attempt=self.context["attempt"])
+            self.assertEqual(cc.classify_verdicts(verified), "infrastructure")
+
+    def test_finalizer_verifies_explicit_trusted_publisher_group_and_labels(self):
+        selector = dict(group="TauCetiQueueControl", labels=["self-hosted", "linux", "x64",
+                        "tauceti-fleet-queue-control", "fleet-" + "a" * 32])
+        context = dict(self.context, publisher_runner=selector)
+        changes = dict(runner_group_id=6, runner_group_name=selector["group"].lower(), labels=selector["labels"])
+        result = cw.finalize(self.request, self.policy, context, self.evidence,
+                             reader=self.publisher_reader(publisher_changes=changes))
+        self.assertEqual(result["verdicts"]["publication"], "success")
+        for invalid in (
+            dict(changes, runner_group_name="TauCetiFleet"),
+            dict(changes, runner_group_id=0),
+            dict(changes, runner_id=9001),
+            dict(changes, labels=["self-hosted", "tauceti-fleet-pr"]),
+            dict(changes, labels=selector["labels"][:-1] + ["fleet-" + "b" * 32]),
+            dict(changes, labels=[None]),
+            dict(changes, steps=[]),
+        ):
+            with self.subTest(invalid=invalid):
+                result = cw.finalize(self.request, self.policy, context, self.evidence,
+                                     reader=self.publisher_reader(publisher_changes=invalid))
+                self.assertEqual(result["verdicts"]["publication"], "infrastructure")
+        # Self-hosted publication is never an implicit fallback for the hosted default.
+        result = cw.finalize(self.request, self.policy, self.context, self.evidence,
+                             reader=self.publisher_reader(publisher_changes=changes))
+        self.assertEqual(result["verdicts"]["publication"], "infrastructure")
+
     def test_publication_cannot_reuse_an_older_attempt_or_partial_jobs_response(self):
         for reader in (
             self.publisher_reader(run_changes={"run_attempt": 3}),
@@ -331,7 +412,7 @@ class Workflow(unittest.TestCase):
                     reader=self.publisher_reader(**changes),
                 )
                 self.assertEqual(result["verdicts"]["publication"], "infrastructure")
-                self.assertEqual(self.elapsed, 1200 if incomplete else 0)
+                self.assertEqual(self.elapsed, 2700 if incomplete else 0)
 
     def test_publication_accepts_all_bounded_fraction_lengths_on_supported_python_versions(self):
         for digits in ("1", "12", "123", "1234", "12345", "123456", "1234567", "12345678", "123456789"):
@@ -378,7 +459,7 @@ class Workflow(unittest.TestCase):
             reader=self.publisher_reader(publisher_changes={"steps": []}),
         )
         self.assertEqual(result["verdicts"]["publication"], "infrastructure")
-        self.assertEqual(self.elapsed, 1200)
+        self.assertEqual(self.elapsed, 2700)
 
     def test_publication_observation_retries_a_transient_api_failure_within_the_deadline(self):
         reader = self.publisher_reader()
@@ -443,11 +524,59 @@ class Workflow(unittest.TestCase):
         self.assertEqual(result["verdicts"]["scope"], "failure")
         self.assertEqual(cc.classify_verdicts(result["verdicts"]), "policy_failure")
 
+    def test_failed_pre_build_source_check_is_a_source_failure(self):
+        failed = dict(self.evidence, build_state="failure", job_result="failure", build_outcome="skipped")
+        result = cw.finalize(self.request, self.policy, self.context, dict(failed, source_check="failure"))
+        self.assertEqual(result["verdicts"]["build"], "failure")
+        self.assertEqual(cc.classify_verdicts(result["verdicts"]), "source_failure")
+        for evidence in (failed, dict(failed, source_check="failure", infrastructure="1")):
+            with self.subTest(evidence=evidence):
+                result = cw.finalize(self.request, self.policy, self.context, evidence)
+                self.assertEqual(cc.classify_verdicts(result["verdicts"]), "infrastructure")
+
     def test_explicitly_unrequired_publication_remains_bound_to_policy(self):
         config = replace(self.policy, require_publication=False)
         req = request(config)
         result = cw.finalize(req, config, context(req, config), self.evidence)
         self.assertEqual(result["verdicts"]["publication"], "not_required")
+
+    def test_bootstrap_publication_and_cache_staging_follow_the_request_lane(self):
+        lax = replace(self.policy, require_publication=False)
+        cases = (
+            (None, self.policy, "true", "true"),
+            (None, lax, "false", "true"),
+            ("pr", self.policy, "false", "false"),
+            ("pr", lax, "false", "false"),
+        )
+        for lane, config, publication, staging in cases:
+            with self.subTest(lane=lane, required=config.require_publication), tempfile.TemporaryDirectory() as d:
+                conf = Path(d) / "tauceti.toml"
+                conf.write_bytes(CONFIG)
+                req = replace(request(config), lane=lane)
+                env = cw.bootstrap(req, config, context(req, config), conf, Path(d) / "scripts")
+                self.assertEqual(env["CI_SOURCE_REQUIRE_PUBLICATION"], publication)
+                self.assertEqual(env["CI_SOURCE_STAGE_CACHE"], staging)
+
+    def test_pr_lane_finalizes_without_publication_even_if_outputs_were_staged(self):
+        req = replace(self.request, lane="pr")
+        ctx = context(req, self.policy)
+        reader = unittest.mock.Mock()
+        for staged in ("true", "false"):
+            with self.subTest(staged=staged):
+                result = cw.finalize(
+                    req, self.policy, ctx, dict(self.evidence, publication_staged=staged), reader=reader
+                )
+                self.assertEqual(
+                    result["verdicts"],
+                    {"build": "success", "scope": "success", "bump_guard": "success", "publication": "not_required"},
+                )
+                self.assertEqual(result["request"]["lane"], "pr")
+                self.assertEqual(cc.classify_verdicts(result["verdicts"]), "passed")
+        reader.get.assert_not_called()
+        failed = cw.finalize(req, self.policy, ctx, dict(self.evidence, build_state="failure", job_result="failure"))
+        self.assertEqual(failed["verdicts"]["build"], "failure")
+        self.assertEqual(failed["verdicts"]["publication"], "not_required")
+
 
 
 class Evidence(unittest.TestCase):
@@ -598,8 +727,13 @@ class PinGuard(unittest.TestCase):
             self.assertEqual(json.loads((root / "member-policy.json").read_text()), rejection)
             self.assertIn("TOO_LARGE=1\n", (root / "environment").read_text())
 
-    def member_policy(self, *, added_lines=0, existing_lines=0, pin_changed=False, binary=False, orphan=False):
+    def member_policy(
+        self, *, added_lines=0, existing_lines=0, pin_changed=False, binary=False, orphan=False, moved_lines=0,
+        github=False, read=None,
+    ):
         config = policy()
+        if github:
+            config = replace(config, member_sources=(config.source, config.execution))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             writer = root / "writer"
@@ -623,9 +757,14 @@ class PinGuard(unittest.TestCase):
 
             (writer / "Old.lean").write_text("old\n")
             (writer / "lean-toolchain").write_text("leanprover/lean4:v4.35.0\n")
+            if moved_lines:
+                (writer / "Moved.lean").write_text("".join(f"line {i}\n" for i in range(moved_lines)))
             git("add", ".")
             git("commit", "-qm", "base")
             base = git("rev-parse", "HEAD")
+            if moved_lines:
+                (writer / "Moved").mkdir()
+                git("mv", "Moved.lean", "Moved/Basic.lean")
             if added_lines:
                 (writer / "New.lean").write_text("new\n" * added_lines)
             if existing_lines:
@@ -647,24 +786,192 @@ class PinGuard(unittest.TestCase):
             subprocess.run(
                 ["git", "clone", "-q", "--bare", str(writer), str(workspace / ".ci-source.git")], check=True, env=env
             )
-            req = replace(request(config), head=head, base=base, tree=tree, members=(cc.Member(17, member_head),))
-            return cw.member_size_policy(req, config, context(req, config), workspace)
+            source = config.execution if github else None
+            req = replace(request(config), head=head, base=base, tree=tree,
+                          members=(cc.Member(17, member_head, source),))
+            return cw.member_size_policy(req, config, context(req, config), workspace,
+                                         read=read and partial(read, member_head))
+
+    def test_an_admin_large_refactor_label_lifts_the_caps_for_a_github_member_only(self):
+        reads = []
+
+        def read(head, path):
+            reads.append(path)
+            if path == "repos/team/Execution/pulls/17":
+                return {"head": {"sha": head}, "labels": [{"name": "large-refactor"}]}
+            if "/events?" in path:
+                return [{"id": 1, "event": "labeled", "label": {"name": "large-refactor"},
+                         "actor": {"login": "admin", "id": 5}, "created_at": "2100-01-01T00:00:00Z"}]
+            return {"role_name": "admin", "user": {"id": 5}}
+
+        exempt = self.member_policy(existing_lines=3001, github=True, read=read)
+        self.assertEqual(exempt, {"SOURCE_SIZE_POLICY_COMPLETE": "1", "LARGE_REFACTOR_MEMBERS": "17"})
+        self.assertEqual(reads[0], "repos/team/Execution/pulls/17")
+        # A member of the native forge is never looked up on GitHub.
+        reads.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            native = self.member_policy(existing_lines=3001, read=read)
+        self.assertEqual(native["TOO_LARGE"], "1")
+        self.assertEqual(reads, [])
+        # Without the label the caps apply.
+        with contextlib.redirect_stdout(io.StringIO()):
+            unlabelled = self.member_policy(
+                existing_lines=3001, github=True,
+                read=lambda head, path: {"head": {"sha": head}, "labels": []})
+        self.assertEqual(unlabelled["TOO_LARGE"], "1")
 
     def test_retained_member_new_file_and_total_size_guards_use_real_local_objects(self):
+        def flags(**kwargs):
+            values = self.member_policy(**kwargs)
+            values.pop("rejected_members", None)
+            return values
+
+        self.assertEqual(flags(added_lines=1251), {"SOURCE_SIZE_POLICY_COMPLETE": "1", "NEWFILE_TOO_LONG": "1"})
+        self.assertEqual(flags(existing_lines=3001), {"SOURCE_SIZE_POLICY_COMPLETE": "1", "TOO_LARGE": "1"})
+        self.assertEqual(self.member_policy(existing_lines=3001, pin_changed=True), {"SOURCE_SIZE_POLICY_COMPLETE": "1"})
+        # Binary content is measurable (zero lines), and the text-content guard rejects the member.
+        with contextlib.redirect_stdout(io.StringIO()):
+            binary = self.member_policy(binary=True)
+        self.assertEqual({key: value for key, value in binary.items() if key != "rejected_members"},
+                         {"SOURCE_SIZE_POLICY_COMPLETE": "1", "CONTENT_FORBIDDEN": "1"})
+        (record,) = binary["rejected_members"]
+        self.assertIn("Binary.lean contains a NUL byte", record["reasons"][0])
+        # A moved file is neither new nor a full rewrite, matching the PR CI review-size guard.
+        self.assertEqual(self.member_policy(moved_lines=2500), {"SOURCE_SIZE_POLICY_COMPLETE": "1"})
         self.assertEqual(
-            self.member_policy(added_lines=1001), {"SOURCE_SIZE_POLICY_COMPLETE": "1", "NEWFILE_TOO_LONG": "1"}
-        )
-        self.assertEqual(
-            self.member_policy(existing_lines=2001), {"SOURCE_SIZE_POLICY_COMPLETE": "1", "TOO_LARGE": "1"}
-        )
-        self.assertEqual(
-            self.member_policy(existing_lines=2001, pin_changed=True), {"SOURCE_SIZE_POLICY_COMPLETE": "1"}
-        )
-        self.assertEqual(self.member_policy(binary=True), {"SOURCE_SIZE_POLICY_COMPLETE": "1"})
-        self.assertEqual(
-            self.member_policy(added_lines=1, orphan=True),
+            flags(added_lines=1, orphan=True),
             {"SOURCE_SIZE_POLICY_COMPLETE": "1", "SOURCE_MEMBER_POLICY_REJECTED": "1"},
         )
+
+    def test_rejected_members_are_named_for_targeted_withdrawal(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            values = self.member_policy(existing_lines=3001)
+        (record,) = values["rejected_members"]
+        self.assertEqual(record["source_pr"], 17)
+        self.assertEqual(record["source"], policy().source.record())
+        self.assertEqual(record["source_forge"], policy().source.repository.forge.key)
+        self.assertRegex(record["head"], "^[0-9a-f]{40}$")
+        self.assertEqual((record["additions"], record["deletions"], record["files"]), (3001, 0, 1))
+        self.assertIn("too large to review", record["reasons"][0])
+        (line,) = [x for x in output.getvalue().splitlines() if x.startswith(cw.MEMBER_REJECTION_PREFIX)]
+        self.assertEqual(json.loads(line[len(cw.MEMBER_REJECTION_PREFIX):]), record)
+        with contextlib.redirect_stdout(io.StringIO()):
+            (orphan,) = self.member_policy(added_lines=1, orphan=True)["rejected_members"]
+        self.assertEqual(orphan["reasons"], ["no merge base with the candidate base"])
+        self.assertNotIn("additions", orphan)
+
+    def chain_policy(self, *, split, forgejo=False, extra_trailer=False):
+        """A two-member queue chain: member 17 accepted a 1251-line new file; the chain commit for
+        it either keeps it (`split=False`) or carries a repair that split it into two files."""
+        config = policy()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            writer = root / "writer"
+            subprocess.run(["git", "init", "-q", "-b", "main", str(writer)], check=True)
+            env = dict(
+                os.environ,
+                GIT_AUTHOR_NAME="Fixture",
+                GIT_AUTHOR_EMAIL="fixture@example.invalid",
+                GIT_COMMITTER_NAME="Fixture",
+                GIT_COMMITTER_EMAIL="fixture@example.invalid",
+                GIT_CONFIG_GLOBAL="/dev/null",
+                GIT_CONFIG_NOSYSTEM="1",
+            )
+
+            def git(*args):
+                return (
+                    subprocess.check_output(["git", "-C", str(writer), *args], env=env, stderr=subprocess.DEVNULL)
+                    .decode()
+                    .strip()
+                )
+
+            (writer / "Old.lean").write_text("old\n")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            git("checkout", "-qb", "pr17")
+            (writer / "New.lean").write_text("new\n" * 1251)
+            git("add", ".")
+            git("commit", "-qm", "member 17")
+            accepted17 = git("rev-parse", "HEAD")
+            git("checkout", "-q", base)
+            git("checkout", "-qb", "pr18")
+            (writer / "Other.lean").write_text("other\n" * 10)
+            git("add", ".")
+            git("commit", "-qm", "member 18")
+            accepted18 = git("rev-parse", "HEAD")
+            git("checkout", "-q", base)
+            git("checkout", "-qb", "chain")
+            repository = "forgejo/operator/source@7" if forgejo else "TauCetiProject/TauCeti"
+            if split:
+                (writer / "New.lean").write_text("new\n" * 650)
+                (writer / "New2.lean").write_text("new\n" * 601)
+            else:
+                (writer / "New.lean").write_text("new\n" * 1251)
+            git("add", ".")
+            forged = f"\n\nAccepted-Head: {accepted18}" if extra_trailer else ""
+            git("commit", "-qm", f"member 17\n\nSource-PR: {repository}#17\nAccepted-Head: {accepted17}"
+                + "\n\nRepair: split New.lean in two." + forged)
+            first = git("rev-parse", "HEAD")
+            (writer / "Other.lean").write_text("other\n" * 10)
+            git("add", ".")
+            git("commit", "-qm", f"member 18\n\nSource-PR: {repository}#18\nAccepted-Head: {accepted18}")
+            head, tree = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
+            workspace = root / "job"
+            workspace.mkdir()
+            subprocess.run(
+                ["git", "clone", "-q", "--bare", "--mirror", str(writer), str(workspace / ".ci-source.git")],
+                check=True, env=env,
+            )
+            members = (cc.Member(17, accepted17), cc.Member(18, accepted18))
+            req = replace(request(config), head=head, base=base, tree=tree, members=members)
+            with contextlib.redirect_stdout(io.StringIO()):
+                return cw.member_size_policy(req, config, context(req, config), workspace), first, base
+
+    def test_member_policy_measures_each_members_commit_as_it_sits_in_the_batch_chain(self):
+        # The accepted head adds a 1251-line new file; a repair in the batch split it, which lands.
+        values, _, _ = self.chain_policy(split=True)
+        self.assertEqual(values, {"SOURCE_SIZE_POLICY_COMPLETE": "1"})
+        values, _, _ = self.chain_policy(split=True, forgejo=True)
+        self.assertEqual(values, {"SOURCE_SIZE_POLICY_COMPLETE": "1"})
+        values, first, base = self.chain_policy(split=False)
+        (record,) = values.pop("rejected_members")
+        self.assertEqual(values, {"SOURCE_SIZE_POLICY_COMPLETE": "1", "NEWFILE_TOO_LONG": "1"})
+        self.assertEqual((record["source_pr"], record["measured"]), (17, "batch-commit"))
+        self.assertEqual((record["batch_commit"], record["parent"]), (first, base))
+        self.assertRegex(record["head"], "^[0-9a-f]{40}$")
+        self.assertNotEqual(record["head"], first)
+
+    def test_member_policy_measures_the_accepted_head_when_the_chain_commit_is_ambiguous(self):
+        # Two distinct Accepted-Head values on member 17's commit: it is not mapped, so its accepted
+        # head (the unsplit file) is measured, which no in-batch repair can satisfy.
+        values, _, _ = self.chain_policy(split=True, extra_trailer=True)
+        (record,) = values["rejected_members"]
+        self.assertEqual((record["source_pr"], record["measured"]), (17, "accepted-head"))
+        self.assertNotIn("batch_commit", record)
+
+    def test_member_policy_cli_keeps_member_records_out_of_the_workflow_environment(self):
+        config = policy()
+        req = request(config)
+        record = {"source_pr": 17, "head": "a" * 40, "reasons": ["too large"]}
+        rejection = {"SOURCE_SIZE_POLICY_COMPLETE": "1", "TOO_LARGE": "1", "rejected_members": [record]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (
+                patch.object(cw, "load_request", return_value=(req, config)),
+                patch.object(cw, "context_from_environment", return_value=context(req, config)),
+                patch.object(cw, "member_size_policy", return_value=rejection),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                status = cw.main(
+                    ["member-policy", "--policy", "trusted-policy.json", "--configuration", "trusted.toml",
+                     "--workspace", str(root), "--output", str(root / "member-policy.json"),
+                     "--github-env", str(root / "environment")]
+                )
+            self.assertEqual(status, 1)
+            self.assertEqual(json.loads((root / "member-policy.json").read_text())["rejected_members"], [record])
+            self.assertEqual((root / "environment").read_text(), "SOURCE_SIZE_POLICY_COMPLETE=1\nTOO_LARGE=1\n")
 
     def test_source_pin_changes_use_the_configured_upstream_guard_without_legacy_source_bindings(self):
         root_tools = Path(__file__).resolve().parents[1]
@@ -701,6 +1008,25 @@ class PinGuard(unittest.TestCase):
 
 
 class NativeGuard(unittest.TestCase):
+    def test_finalizer_write_fence_allows_only_the_selected_execution_commit(self):
+        env = {"TAUCETI_SOURCE_CANDIDATE": "true",
+               "TAUCETI_CI_EXECUTION_REPOSITORY": json.dumps(policy().execution.record())}
+        sha = "a" * 40
+        client = github_api.GitHub(source_status_target=("team/Execution", sha))
+        response = subprocess.CompletedProcess([], 0, 'HTTP/2.0 201 Created\r\n\r\n{}', '')
+        with patch.dict(os.environ, env), patch.object(github_api.subprocess, "run", return_value=response) as child:
+            client.request("POST", "repos/team/Execution/statuses/" + sha, {"context": "build", "state": "success"})
+            self.assertEqual(child.call_args.kwargs["env"]["GH_HOST"], "github.com")
+            for path, body in (
+                ("repos/team/Execution/statuses/" + "b" * 40, {"context": "build"}),
+                ("repos/team/Math/statuses/" + sha, {"context": "build"}),
+                ("repos/team/Execution/statuses/" + sha, {"context": "scope"}),
+                ("repos/team/Execution/issues/17/comments", {"body": "unexpected"}),
+            ):
+                with self.subTest(path=path), self.assertRaises(ValueError):
+                    client.request("POST", path, body)
+            self.assertEqual(child.call_count, 1)
+
     def test_github_source_metadata_and_status_requests_are_refused_before_credentials(self):
         env = {
             "TAUCETI_SOURCE_CANDIDATE": "true",
@@ -744,11 +1070,99 @@ class ShippedWorkflow(unittest.TestCase):
     def step(self, name, *, job="sandboxed-build"):
         return next(step for step in self.value["jobs"][job]["steps"] if step.get("name") == name)
 
+    def test_source_candidate_preserves_trusted_routing_and_repair_cache_restore(self):
+        job = self.value["jobs"]["sandboxed-build"]
+        self.assertIn("inputs.source_candidate_runner", job["runs-on"])
+        self.assertNotIn("client_payload", job["runs-on"])
+        step = self.step("Restore source candidate repair outputs")
+        self.assertIn("env.SOURCE_CANDIDATE == 'true'", step["if"])
+        self.assertEqual(step["env"]["REPAIR_HEAD"], "${{ steps.pr.outputs.sha }}")
+        self.assertEqual(step["env"]["REPAIR_BASE"], "${{ steps.pr.outputs.base_sha }}")
+        self.assertNotIn("TOKEN", str(step["env"]))
+        steps = job["steps"]
+        self.assertLess(steps.index(step), next(i for i,s in enumerate(steps) if s.get("id") == "build"))
+        self.assertIn('repair-cache-get.sh pr "$REPAIR_HEAD" "$REPAIR_BASE"', step["run"])
+
+    def test_staging_never_reuses_a_previous_attempts_tree(self):
+        # The kept-tree steps (Tools #311, 20 Nov 2026) never activated: renaming the kept build out
+        # of the disk's mount into the bind-mounted pr/.lake fails with EXDEV, yet the base cache fetch
+        # was skipped. Every staging attempt now restores and builds in a fresh pr/.lake.
+        text = (self.root / ".github/workflows/pr-build.yml").read_text()
+        for marker in ("warm_tree.py", "WARM_TREE", "WARM_VOLUME", "WARM_ACTIVE"):
+            self.assertNotIn(marker, text)
+        fetch = self.step("Fetch ${{ inputs.lean_root }}'s own oleans from the Lake cache (network, no token; no PR code)")
+        self.assertEqual(fetch["if"], "${{ env.INFRA != '1' && env.TAUCETI_CACHE_ENABLED == '1' }}")
+
+    def test_source_publication_and_finalizer_use_separate_trusted_control_capacity(self):
+        control = ("${{ inputs.source_candidate_enabled && fromJSON(inputs.source_candidate_control_runner) || "
+                   "inputs.fleet_routing && (github.event_name == 'repository_dispatch' && "
+                   "(github.event.action == 'tauceti-bors-staging' || github.event.action == 'tauceti-bors-attested')) "
+                   "&& fromJSON(inputs.control_runner) || 'ubuntu-24.04' }}")
+        jobs = self.value["jobs"]
+        self.assertEqual(jobs["finalize-merge-group-build"]["runs-on"], control)
+        publisher = jobs["publish-merge-group-cache"]
+        self.assertEqual(publisher["with"]["source_candidate_control_runner"],
+                         "${{ inputs.source_candidate_control_runner }}")
+        workflow = yaml.safe_load((self.root / ".github/workflows/publish-lake-cache.yml").read_text())
+        self.assertEqual(workflow["jobs"]["publish"]["runs-on"], control)
+        self.assertNotIn("client_payload", control)
+        # The control jobs may run concurrently; neither is routed back onto the
+        # one compiler slot, which would let the finalizer wait on its own queue.
+        self.assertNotIn("inputs.source_candidate_runner", control)
+        finalizer = self.step("Produce the source execution result", job="finalize-merge-group-build")
+        self.assertEqual(finalizer["env"]["CI_SOURCE_PUBLISHER_RUNNER"],
+                         "${{ inputs.source_candidate_control_runner }}")
+        credentials = self.step("Select CI API credentials", job="finalize-merge-group-build")
+        self.assertEqual(credentials["with"]["status-app-id"], "${{ secrets.CI_STATUS_APP_ID }}")
+        self.assertEqual(credentials["if"], "${{ env.SOURCE_CANDIDATE != 'true' || inputs.source_candidate_github_statuses }}")
+        self.assertIn("--publish-statuses", finalizer["run"])
+        self.assertFalse(self.value[True]["workflow_call"]["inputs"]["source_candidate_github_statuses"]["default"])
+        builder_credentials = self.step("Select CI API credentials")
+        self.assertIn("env.SOURCE_CANDIDATE != 'true'", builder_credentials["with"]["status-app-id"])
+
+    def test_cache_staging_is_skipped_only_for_per_pr_source_requests(self):
+        step = self.step("Configure the Lake artifact cache (no-op unless the public endpoints are set)")
+        shell = step["run"]
+        self.assertNotIn("${{", shell)
+        endpoints = {
+            "PUBLIC_ARTIFACT_ENDPOINT": "https://cache.example/a",
+            "PUBLIC_REVISION_ENDPOINT": "https://cache.example/r",
+            "S3_ARTIFACT_ENDPOINT": "https://upload.example/a",
+            "S3_REVISION_ENDPOINT": "https://upload.example/r",
+        }
+        source = {
+            "SOURCE_CANDIDATE": "true",
+            "TAUCETI_CACHE_ARTIFACT_URL": endpoints["PUBLIC_ARTIFACT_ENDPOINT"],
+            "TAUCETI_CACHE_REVISION_URL": endpoints["PUBLIC_REVISION_ENDPOINT"],
+        }
+        cases = (
+            # Merge-group and Bors runs never see the source-only variables.
+            ({}, True),
+            ({**source, "CI_SOURCE_REQUIRE_PUBLICATION": "true", "CI_SOURCE_STAGE_CACHE": "true"}, True),
+            ({**source, "CI_SOURCE_REQUIRE_PUBLICATION": "false", "CI_SOURCE_STAGE_CACHE": "true"}, True),
+            ({**source, "CI_SOURCE_REQUIRE_PUBLICATION": "false", "CI_SOURCE_STAGE_CACHE": "false"}, False),
+        )
+        for extra, staged in cases:
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as directory:
+                github_env = Path(directory) / "env"
+                github_env.touch()
+                env = {
+                    key: value
+                    for key, value in os.environ.items()
+                    if not key.startswith(("CI_SOURCE_", "SOURCE_CANDIDATE", "TAUCETI_CACHE_"))
+                }
+                env.update(endpoints, **extra, GITHUB_ENV=str(github_env), IS_BATCH="true", LEAN_ROOT="Math")
+                child = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", shell], cwd=directory, env=env, capture_output=True, text=True
+                )
+                self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
+                self.assertEqual("STAGE_LAKE_CACHE=1" in github_env.read_text().splitlines(), staged)
+
     def test_source_identity_shell_executes_ingress_and_never_the_legacy_helpers(self):
         shell = self.step("Resolve PR head")["run"]
         # Non-source expressions are irrelevant in the selected branch. If the
         # source branch accidentally falls through, the failing stubs expose it.
-        shell = re.sub(r"\$\{\{.*?\}\}", "legacy-unreachable", shell)
+        self.assertNotIn("${{", shell)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             package = root / "tauceti_tools"
@@ -764,6 +1178,8 @@ class ShippedWorkflow(unittest.TestCase):
             env = dict(
                 os.environ,
                 SOURCE_CANDIDATE="true",
+                LEAN_ROOT="Math",
+                ROADMAP_DIR="MathRoadmap",
                 RUNNER_TEMP=str(root),
                 GITHUB_OUTPUT=str(root / "out"),
                 GITHUB_ENV=str(root / "env"),
@@ -778,9 +1194,7 @@ class ShippedWorkflow(unittest.TestCase):
     def test_source_executable_pin_mode_is_a_decided_rejection_even_with_unchanged_blob(self):
         shell = self.step("Scope guard — allow ${{ inputs.lean_root }} sources and validated pins")["run"]
         shell = shell[shell.index("pins_changed=0") : shell.index('if [ "$pins_changed" = "1" ]')]
-        shell = shell.replace("${{ steps.pr.outputs.mergebase }}", "base").replace(
-            "${{ steps.pr.outputs.sha }}", "head"
-        )
+        self.assertNotIn("${{", shell)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "gate/scripts").mkdir(parents=True)
@@ -796,7 +1210,8 @@ class ShippedWorkflow(unittest.TestCase):
                     child = subprocess.run(
                         ["bash", "-euo", "pipefail", "-c", "pins_known=1\n" + shell],
                         cwd=root,
-                        env=dict(os.environ, SOURCE_CANDIDATE="true", PIN_MODE=mode, GITHUB_ENV=str(output)),
+                        env=dict(os.environ, SOURCE_CANDIDATE="true", PIN_MODE=mode, GITHUB_ENV=str(output),
+                                 SCOPE_MERGEBASE="base", SCOPE_HEAD="head"),
                         capture_output=True,
                         text=True,
                     )
@@ -832,15 +1247,7 @@ class ShippedWorkflow(unittest.TestCase):
 
     def test_source_restricted_paths_cannot_inherit_a_legacy_bors_waiver(self):
         shell = self.step("Report build and bump-guard statuses to the PR head commit")["run"]
-        values = {
-            "env.SCOPE_OK": "1",
-            "env.PINS_KNOWN": "1",
-            "env.OUT_OF_SCOPE": "1",
-            "env.IS_BATCH": "true",
-            "steps.build.outcome": "success",
-            "inputs.lean_root": "Math",
-        }
-        shell = re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda match: values.get(match[1], ""), shell)
+        self.assertNotIn("${{", shell)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "gate/scripts").mkdir(parents=True)
@@ -854,6 +1261,12 @@ class ShippedWorkflow(unittest.TestCase):
                 OUT_OF_SCOPE="1",
                 SCOPE_OK="1",
                 SOURCE_SIZE_POLICY_COMPLETE="1",
+                PINS_KNOWN="1",
+                LEAN_ROOT="Math",
+                STATUS_SHA="", STATUS_PR="", STATUS_BASE_REF="",
+                SOURCE_FETCH_OUTCOME="", IMPORT_HEADERS_OUTCOME="", DOT_NOTATION_OUTCOME="",
+                SANDBOX_BUILD_OUTCOME="success", BUILD_OUTCOME="success",
+                SHIM_COVERAGE_OUTCOME="", SHIM_EXPIRY_OUTCOME="",
                 RAW_HEAD="a" * 40,
                 CAPTURED_BASE="b" * 40,
                 CANDIDATE_MODE="frozen-candidate",

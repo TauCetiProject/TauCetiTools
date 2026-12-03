@@ -6,8 +6,8 @@ labels and pipeline health call readiness.py, which uses the pinned Auto-merge g
 These summary helpers must not be used to infer that a PR can enter the queue.
 
 Destructive housekeeping separately uses repo_associated_scoreboard_meta, which
-accepts only OWNER/MEMBER/COLLABORATOR comments. Ordinary review signals accept
-contributor comments. The module writes nothing and executes no PR code.
+accepts only OWNER/MEMBER/COLLABORATOR comments and the review posting App.
+Ordinary review signals accept contributor comments. The module writes nothing and executes no PR code.
 """
 
 import json
@@ -49,12 +49,14 @@ SCOREBOARD_MARKER = "<!--tauceti-scoreboard-->"
 # lazy `\{.*?\}` would stop at the first inner `}` and mis-parse it. `\s+`/`\s*` tolerate any spacing.
 _META_RE = re.compile(r"<!--tauceti-meta:v1\s+(\{.*\})\s*-->", re.S)
 _REPO_ASSOCIATED = ("OWNER", "MEMBER", "COLLABORATOR")
+# The GitHub App that posts a share of the fleet's reviews (TauCetiWorker review_app.py). Its bot
+# has no repository association, but only that App can author as `<slug>[bot]`.
+REVIEW_APP_LOGINS = frozenset({"tauceti-review-poster[bot]"})
 
 # `gh` exits nonzero on a rate limit without retrying. The sinks driven by
 # pr-status.yml, pr-labels.yml and housekeeping.yml read through gh_api against
-# ONE shared App installation budget; stuck-alerts.yml runs on GITHUB_TOKEN and so
-# has its own. Either way a burst of merges can spend the budget out from under
-# whichever read comes next.
+# ONE shared App installation budget, so a burst of merges can spend the budget
+# out from under whichever read comes next.
 #
 # `gh` writes the API's message followed by "(HTTP <status>)" to stderr, so a rate
 # limit is recognised by STATUS first and wording second. Matching on wording alone
@@ -85,15 +87,19 @@ class RateLimited(RuntimeError):
 
 
 # Once a limit is established, every later read is refused until it resets. Without
-# this a caller that catches per-item failures — stuck_alerts runs ten detectors,
-# housekeeping and label reconciliation loop per PR — would start the full wait again
+# this a caller that catches per-item failures (housekeeping and label
+# reconciliation loop per PR) would start the full wait again
 # for each one and blow the job's timeout long before doing any work.
 _BLOCKED_UNTIL = 0.0
 _BLOCK_LOCK = threading.Lock()  # batch.py calls gh_api from several threads
+transport = None  # Installed by reconciliation entrypoints, not housekeeping.
 
 
 def _rate_limited(stderr):
     """Is this stderr a rate limit? Status first, wording second."""
+    from github_api import cached_quota_refusal
+    if cached_quota_refusal(stderr):
+        return True
     found = _HTTP_STATUS.search(stderr)
     status = int(found.group(1) or found.group(2)) if found else None
     if status == 429:
@@ -207,6 +213,8 @@ def gh_api(path, jq=None, paginate=False):
     limit blocks the others meanwhile; separate workflow jobs sharing an
     installation budget do not coordinate.
     """
+    if transport is not None:
+        return transport.read(path, jq=jq, paginate=paginate)
     now = time.time()
     if now < _BLOCKED_UNTIL:
         raise RateLimited(
@@ -259,7 +267,7 @@ def gh_api(path, jq=None, paginate=False):
 
 
 def issue_comments(pr):
-    """All issue comments as `[{'body','updated','author_association'}]`.
+    """All issue comments as `[{'body','updated','author_association','login','type'}]`.
 
     One paginated fetch is reused for both status review signals below. The jq emits one compact
     object per line (valid JSONL across any number of pages). Keeping the association in the neutral
@@ -268,7 +276,8 @@ def issue_comments(pr):
     """
     out = gh_api(
         f"/repos/{REPO}/issues/{pr}/comments?per_page=100",
-        jq='.[] | {body: .body, updated: .updated_at, author_association: .author_association}',
+        jq=('.[] | {body: .body, updated: .updated_at, author_association: .author_association, '
+            'login: .user.login, type: .user.type}'),
         paginate=True,
     )
     rows = []
@@ -283,9 +292,15 @@ def issue_comments(pr):
     return rows
 
 
+def trusted_author(comment):
+    """An OWNER/MEMBER/COLLABORATOR account, or the review posting App's bot."""
+    return (comment.get("author_association") in _REPO_ASSOCIATED
+            or comment.get("type") == "Bot" and comment.get("login") in REVIEW_APP_LOGINS)
+
+
 def repo_associated_comments(pr):
-    """Only comments by OWNER/MEMBER/COLLABORATOR accounts, for destructive consumers."""
-    return [c for c in issue_comments(pr) if c.get("author_association") in _REPO_ASSOCIATED]
+    """Only comments by trusted authors (see trusted_author), for destructive consumers."""
+    return [c for c in issue_comments(pr) if trusted_author(c)]
 
 
 def scoreboard_meta_from(comments):
@@ -306,33 +321,9 @@ def scoreboard_meta_from(comments):
         return {}
 
 
-def scoreboard_meta(pr):
-    """Newest marked scoreboard from any author, matching the worker and auto-merge policy."""
-    return scoreboard_meta_from(issue_comments(pr))
-
-
 def repo_associated_scoreboard_meta(pr):
     """Newest marked scoreboard from a repo-associated author, for destructive consumers."""
     return scoreboard_meta_from(repo_associated_comments(pr))
-
-
-def newest_status(head, context):
-    """(state, updated_at) of the newest commit status for `context`, else (None, None).
-
-    per_page=100 so a burst of unrelated status events cannot push the wanted
-    context (e.g. `build` / `bump-guard`) off the first page and hide it.
-    """
-    out = gh_api(
-        f"/repos/{REPO}/commits/{head}/statuses?per_page=100",
-        jq=f'[.[] | select(.context == "{context}")] | sort_by(.updated_at)'
-           ' | last | {state: (.state // ""), updated_at: (.updated_at // "")}',
-    ).strip()
-    if not out:
-        return None, None
-    row = json.loads(out.splitlines()[0])
-    if not row.get("state"):
-        return None, None
-    return row["state"], row.get("updated_at") or None
 
 
 def review_state(meta, head):

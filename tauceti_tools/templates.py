@@ -21,7 +21,7 @@ ASSETS = HERE / "assets"
 # These consumers use local Git/Lean inputs only. Unported source-control and
 # deployment scripts must still reject qualified configuration.
 LOCAL_SCRIPTS = frozenset({"local_checks.py", "local_axioms.py", "local_lint.py", "check-expired-mathlib-shims.py"})
-MAINTENANCE_CONTROL_RUNNER = '${{ fromJSON(format(\'["nscloud-ubuntu-24.04-amd64-2x4-with-features;job.priority=0","namespace-features:github.run-id={0}"]\', github.run_id)) }}'
+MAINTENANCE_CONTROL_RUNNER = "ubuntu-24.04"
 
 # Resolve tags when updating Tools, never when generating a downstream setup PR.
 # Verified against each action's GitHub commits API on 2026-10-21.
@@ -445,7 +445,6 @@ def write_project(project: Project, checkout: Path, role: str = "content") -> li
             "api-docs.yml": "docs",
             "pages.yml": "docs",
             "prepare_docs.py": "docs",
-            "stuck-alerts.yml": "zulip",
             "toolchain-tags.yml": "security_audit",
             "nightly-verify.yml": "security_audit",
             "roadmap-label.yml": "progress",
@@ -503,7 +502,7 @@ def write_project(project: Project, checkout: Path, role: str = "content") -> li
         if relative.suffix in (".yml", ".yaml"):
             if relative.name not in ("pr-build.yml", "retry-ci-status.yml"):
                 runner = (MAINTENANCE_CONTROL_RUNNER
-                          if project.legacy and relative.name in ("update.yml", "stuck-alerts.yml", "pr-status.yml")
+                          if project.legacy and relative.name in ("update.yml", "pr-status.yml")
                           else "ubuntu-latest")
                 text = guard_app_jobs(text, runner=runner)
             text = pin_actions(text)

@@ -1,7 +1,7 @@
-import { RepositoryStore, StoreUnavailable, StoreFenced, canReplayPublication, isBackendFailure, isMemberDataFailure, WriterPurpose, WriterOperation, SQLiteStore, PostgresStore, ReadCacheStore, BufferedStore, SerialLane, columns, collectionJoin } from './repository_store';
+import { RepositoryStore, StoreUnavailable, StoreFenced, canReplayPublication, isBackendFailure, isMemberDataFailure, WriterPurpose, WriterOperation, SQLiteStore, PostgresStore, ReaderPool, ReadCacheStore, BufferedStore, SerialLane, columns, collectionJoin, HEAVY_READ, Statement } from './repository_store';
 import { repositoryHealth } from './repository_health';
 import { DurableObject } from 'cloudflare:workers';
-import { Env, EventPointer, matchesETag, Query, Result, digest, json, queryKey, repository, stub, validateQuery, parseGitHub, CI_EVENTS, NOT_MIRRORED, publicQuery, stagingStateKey, stagedPageKey } from './protocol';
+import { Env, EventPointer, matchesETag, Query, Result, digest, json, queryKey, repository, retired as retiredRepository, stub, validateQuery, parseGitHub, CI_EVENTS, NOT_MIRRORED, publicQuery, stagingStateKey, stagedPageKey } from './protocol';
 import { comment, issue, pr, status } from './normalize';
 import { equivalentPR, webhookPR } from './pr_updates';
 import { batchLimit } from './catalog';
@@ -18,7 +18,7 @@ import { controllerStep, preflight as cutoverPreflight, FREEZE_LEASE_MS } from '
 import { Migration, terminalReceipt, compatibilityStep, blocksRepairs, blocksWrites, archiveKey, beginExport, expectedTables, exportStep, generation, encodeMigration, publicReceipt, readMigration, saveMigration, targetIdentity, verifyStep } from './migration';
 import { backlog, backoff, receiptKey, controlKey, noteRepositoryFull, storageKey } from './ingress';
 import { Checkpoint, DEFAULT_POLICY, Policy, RetentionClass, R2_CLASSES, RULES, policy, sweep, sweepStore } from './retention';
-import { CapacitySample, RepairMetrics, RequestMetrics, SQLITE_ALLOWANCE, capacity, postgresCapacity, emitAlarm, timedBucket, within } from './monitoring';
+import { CapacitySample, RepairMetrics, RequestMetrics, SQLITE_ALLOWANCE, capacity, postgresCapacity, emitAlarm, timedBucket, within, bucketCounters, bucketSnapshot, countedBucket } from './monitoring';
 import { Failure, FULL_MESSAGE, AdminError, CLEANUP, PARKABLE, classify, deleteClass, faultySql, log, missingSchema, requestId, scan, summary, userTables as summaryTables } from './storage';
 
 type GroupedIngest={pointer:EventPointer,body:any,encodings:Map<string,string>,queuedAt:number,resolve:(committed:boolean)=>void,reject:(error:unknown)=>void};
@@ -26,6 +26,13 @@ type GroupedIngest={pointer:EventPointer,body:any,encodings:Map<string,string>,q
 // many such groups wait for the writer at once.
 const INGEST_GROUP_LIMIT=16,INGEST_GROUP_FLIGHTS=4;
 type IngestRepair={q:Query,priority:number,dirty?:boolean,dirtyIfMissing?:boolean,missingOnly?:boolean};
+// SQLite bills every row an UPDATE rewrites, plus each index entry on a
+// changed column, even when the new values equal the stored ones. These
+// upsert guards skip exactly the conflicts whose SET list would store the
+// values already present, so the resulting rows are unchanged.
+const UNCHANGED_ENQUEUED_JOB=' WHERE priority IS NOT excluded.priority OR lane IS NOT excluded.lane OR requested_at IS NOT excluded.requested_at OR dirty IS NOT MAX(dirty,excluded.dirty) OR generation IS NOT generation+excluded.generation OR due IS NOT (CASE WHEN excluded.generation>0 AND wait_reason IS NULL AND attempt=0 THEN MIN(due,excluded.due) ELSE due END)';
+const UNCHANGED_INGEST_JOB=' WHERE priority IS NOT excluded.priority OR due IS NOT excluded.due OR dirty IS NOT excluded.dirty OR generation IS NOT generation+excluded.generation OR lane IS NOT excluded.lane OR requested_at IS NOT excluded.requested_at';
+const UNCHANGED_META=' WHERE value IS NOT excluded.value';
 const INGEST_EVENT_TYPES=new Set(['pull_request','issues','issue_comment','pull_request_review_comment','pull_request_review','pull_request_review_thread','status','push','create','delete','repository','label','milestone','merge_group']);
 interface RepairWait {job:any;due:number;attempts:number;reason:string;event:string;installationCapacity?:boolean;memberFailure?:boolean;failure?:{category:string,request_id?:string}}
 interface PreparedRefresh {job:any;q:Query;repo:any;started:number;response:Response|null;result:any;memberRetryAt?:number;preparedNext?:string;staged?:{key:string,expires:number};objects:Map<string,string>;encodings:Map<string,string>}
@@ -79,9 +86,15 @@ function coordinationWindows(history:any,now:number):any {
     legacy_lease_upper_bound:Math.max(0,...Object.values(history.buckets).map((b:any)=>b.legacy_until || 0))};
 }
 
+// Repository reads use WebSocket sessions unless REPOSITORY_READ_TRANSPORT=http.
+function withReaders(store:PostgresStore,env:Env):PostgresStore {
+  if(env.REPOSITORY_READ_TRANSPORT!=='http' && env.REPOSITORY_DATABASE_URL)store.readers=new ReaderPool(env.REPOSITORY_DATABASE_URL);
+  return store;
+}
 export class RepositoryState extends DurableObject<Env> {
   private [ACTIVITY_CLOCK]?:number;
   private inflightQueries=new Map<string,Promise<Result>>();
+  private r2Counters=bucketCounters();
   private publicCompletedQueries=new Map<string,{result:Result,expires:number,built:number,bytes?:number}>();
   private completedQueries=new Map<string,{result:Result,expires:number,built:number,bytes?:number}>();
   private prQueryEpoch=0;
@@ -184,6 +197,13 @@ export class RepositoryState extends DurableObject<Env> {
   private logged=new Map<string,number>();
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx,env);
+    // Count outbound R2 calls for /health; every other binding is unchanged.
+    const counted=new WeakMap<R2Bucket,R2Bucket>(),counters=this.r2Counters;
+    this.env=new Proxy(env,{get:(target,key)=>{
+      const value=Reflect.get(target,key,target);
+      if(key!=='ARCHIVE' || !value || typeof value!=='object')return value;
+      let archive=counted.get(value);if(!archive){archive=countedBucket(value,counters);counted.set(value,archive);}return archive;
+    }});
     this.sql=env.FAULT_INJECTION==='true'?faultySql(ctx.storage.sql,()=>this.faultFull):ctx.storage.sql;
     const sourceSql=this.sql;this.nativeSql=sourceSql;
     this.sql=new Proxy(sourceSql,{get:(target,property)=>{
@@ -214,7 +234,7 @@ export class RepositoryState extends DurableObject<Env> {
     if(env.REPOSITORY_BACKEND==='postgres') {
       const repo=JSON.parse(env.ALLOWED_REPOSITORIES || '[]').find((r:any)=>env.REPOSITORIES.idFromName(r.id).toString()===ctx.id.toString());
       if(!repo || !env.REPOSITORY_DATABASE_URL || !env.REPOSITORY_GENERATION) throw new Error('PostgreSQL backend configuration missing');
-      this.store=new PostgresStore(env.REPOSITORY_DATABASE_URL,repo.id,env.REPOSITORY_GENERATION);
+      this.store=withReaders(new PostgresStore(env.REPOSITORY_DATABASE_URL,repo.id,env.REPOSITORY_GENERATION),env);
       return; // No schema creation, migration, bootstrap or GitHub reads.
     }
     if(env.REPOSITORY_BACKEND && env.REPOSITORY_BACKEND!=='sqlite') throw new Error('Unknown repository backend');
@@ -350,9 +370,21 @@ export class RepositoryState extends DurableObject<Env> {
     if(this.degraded || this.repairsHeld()) return;
     try {await write();} catch(error) {this.noteFailure(operation,error);}
   }
+  // A repository taken out of service keeps its object and data but does no work: it schedules
+  // no alarms and its pending alarm is cancelled when it fires (protocol.ts, retired).
+  // Configuration changes only with a deployment, which restarts the object, so the answer is kept
+  // once the object knows its repository.
+  private retiredAnswer?:boolean;
+  retired():boolean {
+    if(this.retiredAnswer!==undefined)return this.retiredAnswer;
+    let repo:any;try{repo=this.localMeta('repository');}catch{return false;} // Fresh objects have no schema yet.
+    if(!repo)return false;
+    try{return this.retiredAnswer=retiredRepository(this.env,repo);}catch{return false;}
+  }
   async setAlarm(at:number,quota=false,continuation=false,repair=false): Promise<void> {
     // PostgreSQL uses the existing cron tick, never the obsolete SQLite file.
     if(this.store.backend==='postgres')return;
+    if(this.retired())return;
     if(this.faultFull) throw new Error(FULL_MESSAGE);
     const owner=this.owner,schedule=++owner.alarmSchedule;
     if(!repair)owner.ordinaryAlarmAt=Math.min(owner.ordinaryAlarmAt ?? at,at);
@@ -485,6 +517,8 @@ export class RepositoryState extends DurableObject<Env> {
     const remote=this.store.backend==='postgres';let limit=remote?4096:256;
     // Bound transferred bytes as well as row count, without multiplying remote
     // round trips for small rows. One oversized row is allowed for progress.
+    // The bounded_page alias also marks these pages as heavy reads for the
+    // PostgreSQL outbound gate (isHeavyRead).
     const bounded=(query:string,order:string)=>remote?'SELECT * FROM (SELECT stored_page.*,SUM(octet_length(to_jsonb(stored_page)::text)) OVER (ORDER BY '+order+' ROWS UNBOUNDED PRECEDING) AS __bytes,ROW_NUMBER() OVER (ORDER BY '+order+') AS __position,COUNT(*) OVER () AS __candidate_count FROM ('+query+') AS stored_page) AS bounded_page WHERE __bytes<=2097152 OR __position=1 ORDER BY '+order:query;
     const finished=(page:any[])=>!page.length || (remote?page.length===page[0].__candidate_count && page[0].__candidate_count<limit:page.length<limit);
     // A byte cut must also reduce candidate work on subsequent pages. Otherwise
@@ -503,14 +537,16 @@ export class RepositoryState extends DurableObject<Env> {
     const selected=(where<0?sql:sql.slice(0,where)).replace(/^SELECT /,`SELECT ${identity} AS __after,`),predicate=where<0?'': '('+sql.slice(where+7)+') AND ';
     for(;;){const query=selected+' WHERE '+predicate+identity+'>? ORDER BY '+identity+' LIMIT '+limit,page=(await this.store.exec<any>(bounded(query,'__after'),...bindings,after)).toArray();rows.push(...page);if(finished(page))return rows;adapt(page);after=page.at(-1).__after;}
   }
+  // Large prefetch batches take a heavy PostgreSQL read slot (isHeavyRead).
+  heavyBatch(statements:Statement[]):Statement[] {return this.store.backend==='postgres'?statements.map(s=>({...s,sql:s.sql+HEAVY_READ})):statements;}
   async primePublication(q:Query,rows:any[]):Promise<void> {
     const cache=new ReadCacheStore(this.store);this.store=cache;
     const kind=this.kind(q),ids=rows.flatMap(row=>{const id=q.operation==='files'?String(q.args?.number)+':'+String(row.filename):this.id(q.operation,row);return kind==='pr'?[id,queryKey({operation:'pr',args:{number:row.number}})]:[id];});
     if(q.args?.number){const parent=String(q.args.number),found=(await cache.exec("SELECT id FROM resources WHERE kind='pr' AND id=?",parent)).toArray();cache.seed("SELECT id FROM resources WHERE kind='pr' AND id=?",[parent],found);}
     for(let offset=0;offset<ids.length;offset+=256) {
       const chunk=ids.slice(offset,offset+256);
-      const stored=(await cache.batch([{sql:'SELECT * FROM resources WHERE kind=? AND id IN ('+chunk.map(()=>'?').join(',')+')',bindings:[kind,...chunk]},
-        {sql:'SELECT collection,id FROM members WHERE collection IN ('+(['pr_delta','issue_delta'].includes(q.operation)?'?,?':'?')+') AND id IN ('+chunk.map(()=>'?').join(',')+')',bindings:[queryKey(q),...(['pr_delta','issue_delta'].includes(q.operation)?[queryKey({operation:q.operation==='pr_delta'?'open_prs':'open_issues'})]:[]),...chunk]}]));
+      const stored=(await cache.batch(this.heavyBatch([{sql:'SELECT * FROM resources WHERE kind=? AND id IN ('+chunk.map(()=>'?').join(',')+')',bindings:[kind,...chunk]},
+        {sql:'SELECT collection,id FROM members WHERE collection IN ('+(['pr_delta','issue_delta'].includes(q.operation)?'?,?':'?')+') AND id IN ('+chunk.map(()=>'?').join(',')+')',bindings:[queryKey(q),...(['pr_delta','issue_delta'].includes(q.operation)?[queryKey({operation:q.operation==='pr_delta'?'open_prs':'open_issues'})]:[]),...chunk]}])));
       for(const id of chunk){const found=stored[0].toArray().filter(r=>r.id===id);cache.seed('SELECT * FROM resources WHERE kind=? AND id=?',[kind,id],found);cache.seed('SELECT data,updated,observed FROM resources WHERE kind=? AND id=?',[kind,id],found);cache.seed('SELECT data,tombstone FROM resources WHERE kind=? AND id=?',[kind,id],found);for(const key of [queryKey(q),...(['pr_delta','issue_delta'].includes(q.operation)?[queryKey({operation:q.operation==='pr_delta'?'open_prs':'open_issues'})]:[])])cache.seed('SELECT id FROM members WHERE collection=? AND id=?',[key,id],stored[1].toArray().filter(r=>r.id===id && r.collection===key));}
     }
   }
@@ -557,7 +593,7 @@ export class RepositoryState extends DurableObject<Env> {
         // SQLite. Heap/index order changes would otherwise reorder rollups.
         tasks.push({sql:"SELECT * FROM resources WHERE kind='status_context' AND parent IN ("+hs.map(()=>'?').join(',')+') AND tombstone=0 ORDER BY rowid',bindings:hs});
       }
-      const results=await cache.batch(tasks.map(t=>({...t,sql:t.sql+' LIMIT 50001'})));
+      const results=await cache.batch(this.heavyBatch(tasks.map(t=>({...t,sql:t.sql+' LIMIT 50001'}))));
       if(results.some(r=>r.toArray().length>50000))throw new Error('Related repository read exceeds batch bound');
       let at=0;
       if(ns.length)for(const [table,sql] of [['survey_hydrated','SELECT contract FROM survey_hydrated WHERE number=?'],['survey_state','SELECT data FROM survey_state WHERE number=?'],['survey_dirty','SELECT number FROM survey_dirty WHERE number=?']]) {
@@ -593,7 +629,7 @@ export class RepositoryState extends DurableObject<Env> {
     const row=(await this.store.exec<any>('SELECT value FROM meta WHERE key=?',key)).toArray()[0],value=row?JSON.parse(row.value):undefined;
     if(key==='repository')this.repositoryMemo=value;return value;
   }
-  async setMeta(key:string,value:unknown): Promise<void> { await this.store.exec('INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',key,JSON.stringify(value));if(key==='revision')this.revisionState.value=Number(value);if(key==='repository')this.repositoryMemo=value; }
+  async setMeta(key:string,value:unknown): Promise<void> { await this.store.exec('INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value'+(this.store.backend==='sqlite'?UNCHANGED_META:''),key,JSON.stringify(value));if(key==='revision')this.revisionState.value=Number(value);if(key==='repository')this.repositoryMemo=value; }
   async revision():Promise<number> {
     if(this.readRevision!==undefined)return this.readRevision;
     if(this.revisionState.value!==undefined)return this.revisionState.value;
@@ -704,8 +740,8 @@ export class RepositoryState extends DurableObject<Env> {
     if(kind==='pr' && data?.number){
       const key=queryKey({operation:'pr',args:{number:data.number}});
       const textKey=queryKey({operation:'pr',args:{number:String(data.number)}});
-      await this.store.exec('UPDATE jobs SET etag=NULL WHERE key IN (?,?)',key,textKey);
-      await this.store.exec('UPDATE collections SET etag=NULL WHERE key IN (?,?)',key,textKey);
+      await this.store.exec('UPDATE jobs SET etag=NULL WHERE key IN (?,?)'+(this.store.backend==='sqlite'?' AND etag IS NOT NULL':''),key,textKey);
+      await this.store.exec('UPDATE collections SET etag=NULL WHERE key IN (?,?)'+(this.store.backend==='sqlite'?' AND etag IS NOT NULL':''),key,textKey);
       if(!fromEvent || oldStored?.headRefOid!==data.headRefOid || oldStored?.state!==data.state)this.prQueriesChanged.add(String(data.number));
     }
     if(this.store instanceof ReadCacheStore)this.store.seed('SELECT data,tombstone FROM resources WHERE kind=? AND id=?',[kind,id],[{data:encoded,tombstone:Number(deleted)}]);
@@ -725,6 +761,11 @@ export class RepositoryState extends DurableObject<Env> {
       const args=JSON.parse(key.slice(key.indexOf(':')+1));
       if(args.number) await this.dirtySurvey(String(args.number));
     }
+    // A reopened PR's stored projection was not served or rechecked while it
+    // was closed, so derive it again from current fragments before serving it.
+    // A point insert stays in PostgreSQL's buffered publication batch; a mark
+    // on a PR without a stored projection is ignored until hydration.
+    if(included && key===queryKey({operation:'open_prs'}))await this.store.exec('INSERT OR IGNORE INTO survey_dirty VALUES(?)',id);
   }
   async projectSurvey(kind:string,id:string,parent:string,data:any,deleted=false): Promise<void> {
     if(!this.store.transactional)return this.atomic(state=>RepositoryState.prototype.projectSurvey.call(state,kind,id,parent,data,deleted));
@@ -738,10 +779,23 @@ export class RepositoryState extends DurableObject<Env> {
     const read=async (kind:string)=>(await this.scanRows('SELECT f.data FROM survey_fragments f JOIN members m ON m.id=f.id AND m.collection=? WHERE f.kind=? AND f.parent=? ORDER BY CAST(f.id AS INTEGER),f.id',queryKey({operation:kind,args:{number:decimalArgument(number)}}),kind,number)).map(row=>JSON.parse(row.data));
     return JSON.stringify(summarizeFragments(await read('issue_comments'),await read('review_comments')));
   }
-  async rebuildSurvey(number:string,data?:string): Promise<void> {
-    if(!this.store.transactional)return this.atomic(state=>RepositoryState.prototype.rebuildSurvey.call(state,number,data));
+  async rebuildSurvey(number:string,ifDirty=false): Promise<void> {
+    if(!this.store.transactional)return this.atomic(state=>RepositoryState.prototype.rebuildSurvey.call(state,number,ifDirty));
+    // Derive the stored value in the transaction that clears the dirty mark.
+    // Writers are serialized, so it includes every committed invalidation and a
+    // later one marks the PR dirty again. A value derived before this
+    // transaction could predate a new comment and would be stored as clean.
+    // With ifDirty, a projection another writer rebuilt meanwhile is current.
+    const [prior,dirty]=await this.store.batch([{sql:'SELECT data FROM survey_state WHERE number=?',bindings:[number]},{sql:'SELECT number FROM survey_dirty WHERE number=?',bindings:[number]}]);
+    const clean=!dirty.toArray().length;
+    if(ifDirty && clean)return;
+    const data=await this.projectedSurvey(number);
+    // Reads serve a clean PR's stored projection. Replacing it changes what
+    // surveys serve: advance the revision (the survey ETag) and retire cached
+    // survey responses once this commits.
+    if(clean && prior.toArray()[0]?.data!==data){this.prQueriesChanged.add(number);await this.nextRevision('survey',number);}
     await this.store.batch([
-      {sql:'INSERT INTO survey_state VALUES(?,?,?) ON CONFLICT(number) DO UPDATE SET data=excluded.data,revision=excluded.revision',bindings:[number,data ?? await this.projectedSurvey(number),await this.revision()]},
+      {sql:'INSERT INTO survey_state VALUES(?,?,?) ON CONFLICT(number) DO UPDATE SET data=excluded.data,revision=excluded.revision',bindings:[number,data,await this.revision()]},
       {sql:'DELETE FROM survey_dirty WHERE number=?',bindings:[number]}
     ]);
   }
@@ -828,8 +882,9 @@ export class RepositoryState extends DurableObject<Env> {
       if(hydrated && (await this.store.exec('SELECT number FROM survey_dirty WHERE number=?',number)).toArray().length) {
         // The projection is derived: serve it from fragments even when the
         // cache cannot be written, and persist it only when storage allows.
+        // The optional write derives its own value: this one may be stale by then.
         try {projected=(await this.projectedSurvey(number));}catch {hydrated=false;await this.optionalRead('survey_invalidate',async ()=>(await this.invalidateSurvey(number)));}
-        if(hydrated) {const data=projected;await this.optionalRead('survey_projection',async ()=>(await this.rebuildSurvey(number,data)));}
+        if(hydrated)await this.optionalRead('survey_projection',async ()=>(await this.rebuildSurvey(number,true)));
       }
       // Existing v1 clients require this array. The survey projection ignores
       // coordination comments, including claims in older cached projections.
@@ -930,7 +985,7 @@ export class RepositoryState extends DurableObject<Env> {
     // inventory/history fan-out path; remote latency is bounded per batch.
     for(let offset=0;offset<values.length;offset+=writeBatch) {
       const batch=values.slice(offset,offset+writeBatch);
-      await this.store.exec('INSERT INTO jobs(key,query,priority,due,dirty,generation,lane,requested_at,created_at) VALUES '+batch.map(()=>'(?,?,?,?,?,?,?,?,?)').join(',')+' ON CONFLICT(key) DO UPDATE SET priority=excluded.priority,lane=excluded.lane,requested_at=excluded.requested_at,dirty=MAX(dirty,excluded.dirty),generation=generation+excluded.generation,due=CASE WHEN excluded.generation>0 AND wait_reason IS NULL AND attempt=0 THEN MIN(due,excluded.due) ELSE due END',...batch.flat());
+      await this.store.exec('INSERT INTO jobs(key,query,priority,due,dirty,generation,lane,requested_at,created_at) VALUES '+batch.map(()=>'(?,?,?,?,?,?,?,?,?)').join(',')+' ON CONFLICT(key) DO UPDATE SET priority=excluded.priority,lane=excluded.lane,requested_at=excluded.requested_at,dirty=MAX(dirty,excluded.dirty),generation=generation+excluded.generation,due=CASE WHEN excluded.generation>0 AND wait_reason IS NULL AND attempt=0 THEN MIN(due,excluded.due) ELSE due END'+(this.store.backend==='sqlite'?UNCHANGED_ENQUEUED_JOB:''),...batch.flat());
     }
     for(const [at,event,lane,operation,value] of metrics)this.repairMetrics.record(event,lane,operation,value,at);
     const alarm=this.store.backend==='postgres'?null:await this.ctx.storage.getAlarm();
@@ -971,7 +1026,7 @@ export class RepositoryState extends DurableObject<Env> {
     const rows=[...writes.values()],writeBatch=this.store.backend==='sqlite'?10:200;
     for(let offset=0;offset<rows.length;offset+=writeBatch) {
       const chunk=rows.slice(offset,offset+writeBatch);
-      await this.store.exec('INSERT INTO jobs(key,query,priority,due,dirty,generation,lane,requested_at,created_at) VALUES '+chunk.map(()=>'(?,?,?,?,?,?,?,?,?)').join(',')+' ON CONFLICT(key) DO UPDATE SET priority=excluded.priority,due=excluded.due,dirty=excluded.dirty,generation=generation+excluded.generation,lane=excluded.lane,requested_at=excluded.requested_at',...chunk.flat());
+      await this.store.exec('INSERT INTO jobs(key,query,priority,due,dirty,generation,lane,requested_at,created_at) VALUES '+chunk.map(()=>'(?,?,?,?,?,?,?,?,?)').join(',')+' ON CONFLICT(key) DO UPDATE SET priority=excluded.priority,due=excluded.due,dirty=excluded.dirty,generation=generation+excluded.generation,lane=excluded.lane,requested_at=excluded.requested_at'+(this.store.backend==='sqlite'?UNCHANGED_INGEST_JOB:''),...chunk.flat());
     }
     if(rows.length && this.store.backend==='sqlite') {
       const scheduled=Math.min(...rows.map(row=>Number(row[3]))),alarm=await this.ctx.storage.getAlarm();
@@ -979,7 +1034,10 @@ export class RepositoryState extends DurableObject<Env> {
       else this.noteOrdinaryAlarm(scheduled);
     }
   }
-  async complete(q:Pick<Query,'operation'|'args'>): Promise<boolean> { return (await this.store.exec('SELECT key FROM collections WHERE key=? AND complete=1',queryKey(q))).toArray().length>0; }
+  async complete(q:Pick<Query,'operation'|'args'>): Promise<boolean> {
+    if(q.operation==='refs' && q.args?.name==='main')return (await this.store.exec("SELECT id FROM resources WHERE kind='refs' AND id='refs/heads/main' AND tombstone=0")).toArray().length>0;
+    return (await this.store.exec('SELECT key FROM collections WHERE key=? AND complete=1',queryKey(q))).toArray().length>0;
+  }
   async metric(event:string,q:Query,lane:Lane,value=1): Promise<void> {try{this.repairMetrics.record(event,lane,q.operation,value);}catch(error){try{this.noteFailure('repair_metrics',error);}catch{}}}
   async lane(q:Query,dirty=false,priority=20): Promise<Lane> {
     const demanded=((await this.store.exec<any>('SELECT at FROM demand WHERE key=?',queryKey(q))).toArray()[0]?.at || 0)>Date.now()-300000;
@@ -1222,6 +1280,10 @@ export class RepositoryState extends DurableObject<Env> {
   }
   async rows(q:Query): Promise<any[] | any | null> {
     if(q.operation==='statuses')return this.statusRows(q);
+    if(q.operation==='refs' && q.args?.name==='main') {
+      const row=(await this.store.exec<any>("SELECT data FROM resources WHERE kind='refs' AND id='refs/heads/main' AND tombstone=0")).toArray()[0];
+      return row?[await this.decode(row.data)]:null;
+    }
     const key=queryKey(q), collection=(await this.store.exec<any>('SELECT * FROM collections WHERE key=? AND complete=1',key)).toArray()[0];
     if (!collection) return null;
     if (q.operation==='pr') {
@@ -1360,6 +1422,10 @@ export class RepositoryState extends DurableObject<Env> {
   // Derived results report the stored times of the collections they read:
   // the newest observation and the oldest complete verification.
   async freshness(q:Query): Promise<{observed?:number,verified?:number}> {
+    if(q.operation==='refs' && q.args?.name==='main') {
+      const row=(await this.store.exec<any>("SELECT observed FROM resources WHERE kind='refs' AND id='refs/heads/main' AND tombstone=0")).toArray()[0];
+      return {observed:row?.observed};
+    }
     const args=q.args,number=q.args?.number;
     const sources=q.operation==='survey'?[{key:queryKey({operation:'open_prs'}),kind:'pr'}]
       :q.operation==='progress'?[{key:queryKey({operation:'pr',args}),kind:'pr',id:String(number)},{key:queryKey({operation:'issue_comments',args}),kind:'issue_comments'},{key:queryKey({operation:'review_comments',args}),kind:'review_comments'}]
@@ -1699,6 +1765,8 @@ export class RepositoryState extends DurableObject<Env> {
             state.repairMetrics=metrics;
             if(!await state.publishPR(result.data,started,revision))return {accepted:false,completed:false};
             await state.store.exec('INSERT INTO collections VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET complete=1,verified=excluded.verified,revision=excluded.revision,etag=NULL',queryKey(q),'pr',JSON.stringify(q.args),1,Date.now(),await state.revision(),null);
+            // Also re-derive the PR's survey review facts from its stored comments.
+            await state.rebuildSurvey(String(input.number));
             return {accepted:true,completed:await state.finishSynchronousPR(recovery,q)};
           },'other','pr_refresh_publish'));
           try{this.repairMetrics.merge(metrics);}catch{}
@@ -1953,7 +2021,7 @@ export class RepositoryState extends DurableObject<Env> {
     pages[String(job.page)]={key:staged.key,expires:staged.expires};
     await this.setMeta(stagingStateKey(job.key),{version:1,started,pages});
     if (job.lease_id && (await this.store.exec<any>('SELECT lease_id FROM jobs WHERE key=?',job.key)).toArray()[0]?.lease_id!==job.lease_id) throw new LeaseLost();
-    await this.store.exec('UPDATE jobs SET nested=NULL,wait_reason=NULL WHERE key=?',job.key);
+    await this.store.exec('UPDATE jobs SET nested=NULL,wait_reason=NULL WHERE key=?'+(this.store.backend==='sqlite'?' AND (nested IS NOT NULL OR wait_reason IS NOT NULL)':''),job.key);
     await this.metric('page',q,job.lane || 'verification');
     const next=preparedNext;
     if (next) {
@@ -2440,8 +2508,20 @@ export class RepositoryState extends DurableObject<Env> {
         for(const row of pending) {
           try {await this.hydrateSurvey(row.id);}catch {await this.invalidateSurvey(row.id);}
         }
+        // Once: an older read-side cache write could store an obsolete
+        // projection as clean. Dirty marks make reads derive these from current
+        // fragments at once; the loop below then rebuilds 20 per pass.
+        if(await this.meta('survey_recheck_version')!==1)await this.atomic(async state=>{
+          if(await state.meta('survey_recheck_version')===1)return;
+          const open=`FROM members m ${collectionJoin(state.store)} survey_state s ON s.number=m.id WHERE m.collection=?`,key=queryKey({operation:'open_prs'});
+          // These PRs stop serving their stored projection: advance the revision
+          // (the survey ETag) and retire cached survey responses once this commits.
+          for(const row of (await state.store.exec<any>('SELECT m.id '+open,key)).toArray()){state.prQueriesChanged.add(String(row.id));await state.nextRevision('survey',String(row.id));}
+          await state.store.exec('INSERT OR IGNORE INTO survey_dirty SELECT m.id '+open,key);
+          await state.setMeta('survey_recheck_version',1);
+        });
         for(const row of (await this.store.exec<any>('SELECT number FROM survey_dirty LIMIT 20')).toArray()) {
-          try {await this.rebuildSurvey(row.number);}catch {await this.invalidateSurvey(row.number);await this.store.exec('DELETE FROM survey_dirty WHERE number=?',row.number);}
+          try {await this.rebuildSurvey(row.number,true);}catch {await this.invalidateSurvey(row.number);await this.store.exec('DELETE FROM survey_dirty WHERE number=?',row.number);}
         }
       } catch(error) {this.noteFailure('survey_hydration',error);}
     }
@@ -2698,6 +2778,7 @@ export class RepositoryState extends DurableObject<Env> {
     }
   }
   async alarm(): Promise<void> {
+    if(this.retired()){await this.ctx.storage.deleteAlarm?.();this.owner.repairAlarm=undefined;this.owner.ordinaryAlarmAt=undefined;return;}
     const owner=this.owner,tag=owner.repairAlarm;
     const ordinaryDue=owner.store.backend==='sqlite' && owner.ordinaryAlarmAt!==undefined && owner.ordinaryAlarmAt<=Date.now()+100;
     const continuation=!ordinaryDue && owner.store.backend==='sqlite' && tag?.continuation && tag.at<=Date.now() && owner.repairCoordinator;
@@ -2826,7 +2907,7 @@ export class RepositoryState extends DurableObject<Env> {
     // This position is disposable: a restart simply rescans cached facts.
     const before=this.owner.retirementAfter;
     const candidates=(await this.store.exec<any>("SELECT jobs.* FROM jobs WHERE "+(before?'key<? AND ':'')+"lease_until<=?"+omit.sql+
-      " AND NOT EXISTS (SELECT 1 FROM demand d WHERE d.key=jobs.key AND d.at>?) ORDER BY key DESC LIMIT 100",...(before?[before]:[]),now,...omit.bindings,now-300000)).toArray();
+      " AND NOT EXISTS (SELECT 1 FROM demand d WHERE d.key=jobs.key AND d.at>?) ORDER BY key DESC LIMIT 100"+(this.store.backend==='postgres'?HEAVY_READ:''),...(before?[before]:[]),now,...omit.bindings,now-300000)).toArray();
     if(!candidates.length){this.owner.retirementAfter='';return;}
     const groups=new Map<string,any[]>();
     for(const job of candidates){const operation=JSON.parse(job.query).operation,group=groups.get(operation)||[];group.push(job);groups.set(operation,group);}
@@ -2851,7 +2932,7 @@ export class RepositoryState extends DurableObject<Env> {
     const futureOnly=coordinator.full || coordinator.unproductiveStop || restricted || this.owner.mutationState.blocked || typeof this.owner.schema==='object';
     const where=futureOnly?' WHERE (due>? OR lease_until>?)':omit.sql?' WHERE (due>? OR lease_until>? OR (1=1'+omit.sql+'))':'';
     const bindings=futureOnly?[now,now]:omit.sql?[now,now,...omit.bindings]:[];
-    const row=(await this.store.exec<any>('SELECT MIN(MAX(due,lease_until)) AS due FROM jobs'+where,...bindings)).one();
+    const row:any={due:await this.earliestWake(where,bindings)};
     const retryAt=!coordinator.full?this.quotaRestriction?.retry_at:undefined,soon=Date.now()+100;
     const quotaAt=retryAt?Math.max(soon,retryAt):undefined,jobAt=row.due?Math.max(soon,row.due):undefined;
     const at=quotaAt&&jobAt?Math.min(quotaAt,jobAt):quotaAt || jobAt;if(!at)return;
@@ -2859,6 +2940,23 @@ export class RepositoryState extends DurableObject<Env> {
     const quota=Boolean(quotaAt===at && this.quotaRestriction?.category==='capacity');
     const continuation=Boolean(!quota && jobAt===at && row.due<=now);
     if(!earlier || earlier>at)await this.setAlarm(at,quota,continuation,true);
+  }
+  // MIN(MAX(due,lease_until)) over the matching jobs, without reading every
+  // job. A bounded prefix of the due index is read in due order, whether or
+  // not each row matches. Each wake is at least its due, so once a row's due
+  // reaches the earliest matching wake already seen, no later row can be
+  // earlier. Rows with a NULL due or lease contribute no wake. A short prefix
+  // usually decides; a longer one covers many leased or excluded early rows,
+  // and an undecided prefix falls back to the complete aggregate.
+  private async earliestWake(where:string,bindings:(string|number)[]):Promise<number|null> {
+    const matches=where?where.slice(' WHERE '.length):'1';
+    for(const limit of [8,256]){
+      const rows=(await this.store.exec<any>('SELECT due,MAX(due,lease_until) AS wake,'+matches+' AS matches FROM jobs WHERE due IS NOT NULL AND lease_until IS NOT NULL ORDER BY due LIMIT '+limit,...bindings)).toArray();
+      let best:number|null=null;
+      for(const row of rows)if(row.matches && (best===null || row.wake<best))best=row.wake;
+      if(rows.length<limit || best!==null && rows[rows.length-1].due>=best)return best;
+    }
+    return (await this.store.exec<any>('SELECT MIN(MAX(due,lease_until)) AS due FROM jobs'+where,...bindings)).one().due;
   }
   protected get repairHopLimit():number{return REPAIR_HOP_MS;}
   private repairEnvironment(group:RepairGroup):Env {
@@ -3003,13 +3101,13 @@ export class RepositoryState extends DurableObject<Env> {
     for(let offset=0;offset<numbers.length;offset+=128) {
       const ns=numbers.slice(offset,offset+128),ids=ns.map(String),keys=ns.map(number=>queryKey({operation:'files',args:{number}})),commentKeys=ns.map(number=>queryKey({operation:'issue_comments',args:{number}}));
       const allKeys=[...keys,...commentKeys];
-      const [resources,collections,loc,hydrated,fragments]=await cache.batch([
+      const [resources,collections,loc,hydrated,fragments]=await cache.batch(this.heavyBatch([
         {sql:"SELECT id,data,observed FROM resources WHERE kind='pr' AND tombstone=0 AND id IN ("+ids.map(()=>'?').join(',')+')',bindings:ids},
         {sql:'SELECT key,complete,revision,verified FROM collections WHERE key IN ('+allKeys.map(()=>'?').join(',')+')',bindings:allKeys},
         {sql:'SELECT number,fingerprint,data FROM activity_loc_cache WHERE number IN ('+ids.map(()=>'?').join(',')+')',bindings:ids},
         {sql:'SELECT number,contract FROM survey_hydrated WHERE number IN ('+ids.map(()=>'?').join(',')+')',bindings:ids},
         {sql:"SELECT f.parent,f.data,m.collection FROM survey_fragments f JOIN members m ON m.id=f.id WHERE f.kind='issue_comments' AND f.parent IN ("+ids.map(()=>'?').join(',')+') AND m.collection IN ('+commentKeys.map(()=>'?').join(',')+')',bindings:[...ids,...commentKeys]}
-      ]);
+      ]));
       const decoded=new Map<string,any>();
       for(const row of resources.toArray())decoded.set(row.id,await this.decode(row.data));
       const heads=ns.flatMap(number=>decoded.has(String(number))?[String(number),decoded.get(String(number)).headRefOid || '']:[]);
@@ -3260,7 +3358,7 @@ export class RepositoryState extends DurableObject<Env> {
       const url=new URL(this.env.REPOSITORY_DATABASE_URL);
       if(!['postgres:','postgresql:'].includes(url.protocol) || url.hostname!==identity.hostname || decodeURIComponent(url.pathname.slice(1))!==identity.database || decodeURIComponent(url.username)!==identity.application_role)throw 0;
     }catch {throw new AdminError('migration_target_configuration');}
-    this.store=new PostgresStore(this.env.REPOSITORY_DATABASE_URL,repo,owner.generation);
+    this.store=withReaders(new PostgresStore(this.env.REPOSITORY_DATABASE_URL,repo,owner.generation),this.env);
     this.selectedMigrationGeneration=owner.generation;this.schema='current';this.degraded=undefined;this.storageMarkerUnavailable=false;
     this.repositoryMemo=undefined;this.revisionState.value=undefined;this.completedQueries.clear();this.publicCompletedQueries.clear();
   }
@@ -3622,6 +3720,8 @@ export class RepositoryState extends DurableObject<Env> {
       req.headers.set('x-query-readonly','1');
     }
     const path=new URL(req.url).pathname;
+    // Only diagnostics reach a retired repository; anything that could schedule work is refused.
+    if(this.retired() && !['/health','/storage/summary'].includes(path))return json({error:'repository_retired'},410);
     if((path==='/tick' || path==='/migration-supervise') && this.migrationUnavailable) await this.retryMigrationControl();
     if(path==='/migration-supervise') {
       const result=this.migrationFlight.then(()=>this.superviseMigration());this.migrationFlight=result.catch(()=>{});return result;
@@ -3781,11 +3881,13 @@ export class RepositoryState extends DurableObject<Env> {
         const key=(readOnly?'public|':'authenticated|')+queryKey(q)+'|observed:'+Boolean(q.allow_observed)+'|'+(q.cursor || '')+'|pr-epoch:'+(['survey','open_prs'].includes(q.operation)?this.owner.prQueryEpoch:['pr','progress'].includes(q.operation)?this.owner.prQueryEpochs.get(String(q.args?.number)) || 0:0);
         const completed=readOnly?this.publicCompletedQueries:this.completedQueries;
         const cached=completed.get(key);
+        const checkedRevision=!q.cursor && cached && cached.expires>Date.now()?await this.revision():undefined;
         if (!q.cursor && cached && cached.expires>Date.now() &&
-          (cached.result.revision===(await this.revision()) || ['survey','open_prs','open_issues'].includes(q.operation) && Date.now()-cached.built<10000 || !await this.changedQuery(q,cached.result.revision))) {
+          (cached.result.revision===checkedRevision || ['survey','open_prs','open_issues'].includes(q.operation) && Date.now()-cached.built<10000 || !await this.changedQuery(q,cached.result.revision))) {
           requestCoverage=cached.result.coverage || 'unknown';
           if(!readOnly)this.backgroundDemand(q);
-          return json(cached.result,200,{ETag:tag(cached.result.revision),...headers});
+          return json(cached.result,200,{ETag:tag(cached.result.revision),
+            ...(!['survey','open_prs','open_issues'].includes(q.operation)?{'X-TauCeti-Checked-Revision':String(checkedRevision)}:{}),...headers});
         }
         let pending=this.inflightQueries.get(key);
         if (!pending) {
@@ -3806,7 +3908,7 @@ export class RepositoryState extends DurableObject<Env> {
       }
       if (path==='/health' && this.store.backend==='postgres') {
         const monitoring=await this.preparedObservation(),storage=monitoring.storage || {backend:'postgres',schema_version:null,expected_schema_version:1,expected_generation:this.backendGeneration(),connected:null,stale:true};
-        return json({...this.diagnostics,grouped_publication:this.owner.groupedPublication,repair_scheduler:{...this.owner.repairCoordinator?.snapshot(),lease_renewal_row_updates:this.owner.renewedLeases || 0},ingestion:[...this.owner.ingestStats].map(([event_type,row])=>({event_type,...row})),reconciliation_version:2,revision:this.revisionState.value ?? this.diagnostics.revision ?? null,repository:this.repositoryMemo ?? this.diagnostics.repository ?? null,storage,monitoring,request_id,deployment_id:this.env.CF_VERSION?.id,diagnostics_at:this.diagnosticsAt || null,diagnostics_stale:!this.diagnosticsAt || Date.now()-this.diagnosticsAt>180000});
+        return json({...this.diagnostics,grouped_publication:this.owner.groupedPublication,repair_scheduler:{...this.owner.repairCoordinator?.snapshot(),lease_renewal_row_updates:this.owner.renewedLeases || 0},ingestion:[...this.owner.ingestStats].map(([event_type,row])=>({event_type,...row})),reconciliation_version:2,revision:this.revisionState.value ?? this.diagnostics.revision ?? null,repository:this.repositoryMemo ?? this.diagnostics.repository ?? null,storage,monitoring,outbound:{...this.store.outbound?.(),r2:bucketSnapshot(this.r2Counters),active_requests:this.owner.activeOperations,inflight_queries:this.inflightQueries.size},request_id,deployment_id:this.env.CF_VERSION?.id,diagnostics_at:this.diagnosticsAt || null,diagnostics_stale:!this.diagnosticsAt || Date.now()-this.diagnosticsAt>180000});
       }
       if (path==='/health') {
         const storage={...await this.storageState(),backend:'sqlite',schema_version:SCHEMA_VERSION};
@@ -3821,7 +3923,7 @@ export class RepositoryState extends DurableObject<Env> {
         const [meta,first,changes]=await this.store.batch([
           {sql:"SELECT value FROM meta WHERE key='revision'"},
           {sql:'SELECT MIN(revision) AS revision FROM changes'},
-          {sql:'SELECT revision,at,kind,id,tombstone FROM changes WHERE revision>? ORDER BY revision LIMIT 1000',bindings:[after]}
+          {sql:'SELECT c.revision,c.at,c.kind,c.id,c.tombstone,r.parent FROM changes c LEFT JOIN resources r ON r.kind=c.kind AND r.id=c.id WHERE c.revision>? ORDER BY c.revision LIMIT 1000',bindings:[after]}
         ]);
         const revision=JSON.parse(meta.toArray()[0]?.value || '0'),oldest=first.one().revision;
         this.revisionState.value=Math.max(this.revisionState.value ?? 0,revision);

@@ -5,8 +5,11 @@ Pure logic only: the GitHub-reading helpers in core and the label writes in labe
 these run with no network and no `gh`. Run with:  python3 -m unittest test_pr_labels
 """
 
+import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import unittest
 from types import SimpleNamespace
@@ -138,7 +141,7 @@ class RateLimitBackoff(unittest.TestCase):
             self.call([self.result(1, SECONDARY_403)] * core.RATE_LIMIT_ATTEMPTS)
 
     def test_a_later_read_fails_fast_instead_of_waiting_again(self):
-        # stuck_alerts runs ten detectors catching failures individually; without
+        # Housekeeping and label reconciliation catch failures per PR; without
         # this each would start the whole wait over and blow the job timeout.
         with self.assertRaises(core.RateLimited):
             self.call([self.result(1, SECONDARY_403)] * core.RATE_LIMIT_ATTEMPTS)
@@ -290,14 +293,6 @@ class ScoreboardMeta(unittest.TestCase):
     def test_no_marker_is_empty(self):
         self.assertEqual(core.scoreboard_meta_from([{"body": "hi", "updated": "x"}]), {})
 
-    def test_status_scoreboard_accepts_newer_contributor_review(self):
-        comments = [
-            self.board(1, "2026-01-01", "MEMBER"),
-            self.board(2, "2026-02-01", "CONTRIBUTOR"),
-        ]
-        with mock.patch.object(core, "issue_comments", return_value=comments):
-            self.assertEqual(core.scoreboard_meta("9").get("n"), 2)
-
     def test_destructive_selector_keeps_repo_associated_policy(self):
         comments = [
             self.board(1, "2026-01-01", "MEMBER"),
@@ -305,6 +300,26 @@ class ScoreboardMeta(unittest.TestCase):
         ]
         with mock.patch.object(core, "issue_comments", return_value=comments):
             self.assertEqual(core.repo_associated_scoreboard_meta("9").get("n"), 1)
+
+    def test_destructive_selector_trusts_the_review_posting_app(self):
+        app = dict(self.board(2, "2026-02-01", "NONE"), login="tauceti-review-poster[bot]", type="Bot")
+        impostor = dict(self.board(3, "2026-03-01", "NONE"), login="tauceti-review-poster[bot]", type="User")
+        other = dict(self.board(4, "2026-04-01", "NONE"), login="someone-else[bot]", type="Bot")
+        comments = [self.board(1, "2026-01-01", "MEMBER"), app, impostor, other]
+        with mock.patch.object(core, "issue_comments", return_value=comments):
+            self.assertEqual(core.repo_associated_scoreboard_meta("9").get("n"), 2)
+
+    @unittest.skipUnless(shutil.which("jq"), "needs jq")
+    def test_issue_comment_projection_keeps_the_author_login_and_type(self):
+        with mock.patch.object(core, "gh_api", return_value="") as gh:
+            core.issue_comments("9")
+        rest = json.dumps([{"body": "b", "updated_at": "t", "author_association": "NONE",
+                            "user": {"login": "tauceti-review-poster[bot]", "type": "Bot"}}])
+        out = subprocess.run(["jq", "-c", gh.call_args.kwargs["jq"]], input=rest, capture_output=True,
+                             text=True, check=True).stdout
+        row = json.loads(out)
+        self.assertEqual((row["login"], row["type"]), ("tauceti-review-poster[bot]", "Bot"))
+        self.assertTrue(core.trusted_author(row))
 
     def test_issue_comment_fetch_has_no_author_filter(self):
         raw = json.dumps({
@@ -365,6 +380,15 @@ class Reconcile(unittest.TestCase):
         labels.reconcile("1")
         self.assertEqual(self.added, [])
         self.assertEqual(sorted(self.removed), ["ready-to-merge", "review-in-progress"])
+
+
+    def test_a_red_build_removes_the_self_tested_label(self):
+        self.run_with(
+            {"category": "ci-failed", "head": "h", "reason": "build failed", "drop_self_tested": True},
+            present=["ready-to-merge"])
+        labels.reconcile("1")
+        self.assertEqual(self.added, ["ci-failed"])
+        self.assertEqual(sorted(self.removed), ["ready-to-merge", "self-tested"])
 
 
 class Backfill(unittest.TestCase):
@@ -434,6 +458,43 @@ class EnsureLabel(unittest.TestCase):
             or SimpleNamespace(returncode=0, stdout="not json", stderr="")
         )
         labels.ensure_label("ci-failed")   # must not raise; presentation is cosmetic
+
+
+class ScopeFailure(unittest.TestCase):
+    """A self-tested head failing PR CI's diff guards gets PR CI's failed `scope` status."""
+
+    def reconcile(self, status, env):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs["env"]))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        with mock.patch.object(labels.readiness, "assess", return_value=status), \
+             mock.patch.object(labels, "add_label"), mock.patch.object(labels, "remove_label"), \
+             mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(labels.subprocess, "run", side_effect=fake_run), \
+             mock.patch("sys.stdout", new_callable=io.StringIO):
+            labels.reconcile("7")
+        return calls
+
+    STATUS = {"category": "ci-failed", "head": "a" * 40, "reason": "PR-level diff guards failed: x",
+              "labels": [], "scope_failure": "diff exceeds 3000 added lines, 2000 removed lines or 2000 files"}
+
+    def test_posts_with_the_workflow_status_credential(self):
+        calls = self.reconcile(self.STATUS, {"SELF_TESTED_WRITE_TOKEN": "workflow", "GITHUB_TOKEN": "app",
+                                             "GH_TOKEN": "app"})
+        (cmd, env), = calls
+        self.assertEqual(cmd[:5], ["gh", "api", "--method", "POST", f"/repos/{labels.REPO}/statuses/{'a' * 40}"])
+        self.assertIn("state=failure", cmd)
+        self.assertIn("context=scope", cmd)
+        self.assertIn("description=" + self.STATUS["scope_failure"], cmd)
+        self.assertEqual(env["GH_TOKEN"], "workflow")
+        self.assertNotIn("GITHUB_TOKEN", env)
+
+    def test_no_credential_or_no_failure_posts_nothing(self):
+        self.assertEqual(self.reconcile(self.STATUS, {}), [])
+        passing = {k: v for k, v in self.STATUS.items() if k != "scope_failure"}
+        self.assertEqual(self.reconcile(passing, {"SELF_TESTED_WRITE_TOKEN": "workflow"}), [])
 
 
 if __name__ == "__main__":

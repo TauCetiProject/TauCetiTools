@@ -110,6 +110,38 @@ Cron and repair selection do not await optional housekeeping. Stored reads can
 derive dirty survey projections from current fragments while the cache catches
 up. SQLite retains its foreground expiry path for local storage recovery.
 
+A survey cache write derives the projection again inside the transaction that
+clears the PR's dirty mark; it never stores a value a read derived earlier.
+Writers are serialized, so a comment that lands meanwhile is either in that
+projection or marks the PR dirty again after it. Earlier versions stored the
+read's value, which could predate a newer comment. Once per repository (meta key
+`survey_recheck_version`), maintenance therefore marks every open PR's stored
+projection dirty: one left stale that way is served from current fragments at
+once and rebuilt with the other dirty projections, 20 per pass. A PR entering
+the open inventory is also marked dirty, so one closed during
+that pass is rechecked when it reopens. A deferred cache write, and each
+maintenance rebuild, first checks the dirty mark again under the writer and does
+nothing if another write already rebuilt the projection.
+
+The one-time recheck and a rebuild that replaces a clean PR's stored
+projection with a different value (a refresh, or hydration) change what surveys
+serve. Both advance the revision, which is the survey ETag, so a conditional
+request gets the new body rather than a 304, and advance the PR-query epoch
+after they commit, so cached authenticated and public survey responses are not
+reused. A survey read still in flight across that commit stores its response
+under the previous epoch, which later requests do not use. Rebuilding a dirty
+projection needs neither: while the PR was dirty, reads already derived it from
+the same fragments.
+
+Cloudflare bills Durable Object SQLite per row read and written, counting each
+index entry an update touches even when the stored values do not change. On
+SQLite, re-enqueueing an existing job, repeating a webhook's repair request,
+setting metadata to its current value and clearing an already clear validator
+therefore skip the write entirely; the stored rows are identical either way.
+The next repair alarm walks the due index and stops once no later job can wake
+earlier, instead of aggregating every job on each scheduling turn, and
+installation accounting expiry reads only the expired prefix of the ledger.
+
 Snapshots paginate at 500 rows or approximately 1.49 MB per page. Continuation
 pages are written to private R2 (at most four uploads at a time), never to
 SQLite; continuation reads individual pages rather than repeatedly decoding the
@@ -148,6 +180,11 @@ and `checks`, `workflow_runs` and `workflow_jobs` queries answer
 GitHub path rather than an empty result.
 Existing CI rows are removed, without an archive, with the `ci_resources`,
 `ci_members`, `ci_collections` and `ci_meta` cleanup classes.
+Review-comment `reactions` are not mirrored either: no client read them through
+the mirror, and re-verifying every stored collection spent about 25 of the
+App's calls an hour. Their queries answer `not_mirrored`, no new reaction jobs
+are queued, and retained ones retire at the next maintenance sweep; stored
+reaction rows are kept.
 Quiet closed PRs also stop periodic history and head polling once their
 baseline is complete. Webhook updates continue, and renewed client demand
 reactivates background reconciliation while returning the stored result.
@@ -446,7 +483,8 @@ dispatch, including concurrent jobs with identical operation/page metadata.
 Authenticated consumers can report a selected-head contradiction with `POST /v1/refresh-pr`
 and `{repository, number, expected_head, observed_head?}`. The service coalesces concurrent
 requests for the same PR, performs one installation-owned full read, and commits the canonical
-PR, survey inventory and affected coverage before reporting `outcome: refreshed`. If the
+PR, survey inventory and affected coverage before reporting `outcome: refreshed`. The same
+transaction re-derives the PR's survey review facts from its stored comments. If the
 stored head already differs from the reported expectation, `outcome: already-changed` returns
 that committed record without claiming a new validation. Re-select work from current facts;
 a successful refresh does not prevent a later push.
@@ -465,7 +503,42 @@ PR writes invalidate saved targeted ETags; an automatic one-time validator reset
 older poisoned records. Head corrections invalidate affected cached PR queries and aggregate
 survey grace entries without decoding unrelated histories.
 
+## PostgreSQL CI budget and timings
+
+`npm run test:postgres` runs the contract suite against isolated test credentials,
+with `POSTGRES_TEST_CONCURRENCY` test files (default two) running concurrently. Each
+fixture creates and removes its own database schema, and the tests exercise real
+database connections and SQL requests, so end-to-end time against Neon depends
+strongly on runner-to-database latency. The `github-state-postgres` workflow runs
+it in two places:
+
+- Pull requests that change `services/github-state/` (or the workflow) run it
+  against a disposable PostgreSQL 18 behind Neon's own proxy, started by
+  `scripts/local-neon.sh` with the roles in `scripts/local-neon.sql`. The driver
+  and connection code are unchanged: the proxy answers for a `*.neon.tech` test
+  hostname on the runner. This needs no secrets, so fork pull requests run it too.
+- Every `main` push runs it against the isolated Neon test branch, with a 60-minute
+  limit. Only this run checks Neon itself: its compute and connection limits, its
+  real role grants and settings, and the network between GitHub and Neon.
+
+CI keeps the normal console reporter and also uploads per-test durations in the
+`postgres-test-results-<run>-<attempt>` JUnit artifact, retained for seven days.
+To produce the same report locally, set `POSTGRES_TEST_REPORT` to an output path.
+The report does not change test concurrency or failure handling. An interrupted
+run may leave an incomplete report; console transaction telemetry still records
+connection and SQL-phase times up to cancellation.
+
 ## Client behavior
+
+Authenticated consumers may send `X-TauCeti-Observe-Only: true` to use the
+existing observation-only query path without the public query rate limit.
+Authentication and repository scope still apply. These reads do not create
+repair demand or revive dormant verification; consumers can request bounded
+repair separately through an ordinary authenticated query when coverage is
+missing. Cached selected-resource responses expose
+`X-TauCeti-Checked-Revision`, the boundary through which their unchanged evidence
+was revalidated. The JSON representation and ETag remain unchanged. Inventory
+grace responses do not claim a newer verified boundary.
 
 Clients request the newest available service data, including conditional reads.
 They do not impose an age threshold or validate with GitHub before spending.
@@ -562,6 +635,77 @@ mirror before comparing it. No arbitrary API paths or queries are proxied. Catal
 batches (up to 100 aliases and twenty initial review threads) use this same
 owner, returning only cost/latency/overflow summaries. `measure.py` no longer
 mints an independent installation token or spends quota outside that owner.
+
+### Pausing and resuming the test deployment
+
+The test deployment (`tauceti-github-state-test`) is paused while no migration
+or release rehearsal needs it. Run continuously, it cost about $70 a month in
+Worker requests and R2 operations, almost all of it from the test App's
+webhooks for every TauCeti event. It was paused on 2026-11-25 by:
+
+- detaching the `github-state-test.taucetiproject.org` custom domain, so the
+  test App's webhook deliveries fail at GitHub and never reach Cloudflare;
+- clearing the test script's cron schedule and removing the Worker consumers
+  of `tauceti-github-state-test-events` and its dead letter queue;
+- stopping and disabling the `tauceti-github-state-shadow` user unit on
+  chungus2, which compared the two mirrors every five minutes.
+
+**Do not suspend or uninstall the `tauceti-github-state-test` App to pause
+this deployment.** TauCeti CI mints installation tokens from the same App
+(`pr-build / sandboxed-build`, "Select CI API credentials" and "Refresh CI
+reporting credentials"), so suspending its installation fails every PR build.
+For the same reason, leave the App's webhook settings and credentials alone.
+
+The Worker script, its secrets, its Durable Objects and the
+`tauceti-github-state-test` R2 bucket are kept. The paused script has no
+route, cron or queue consumer. Durable Object alarms that were already
+scheduled can still wake retained objects until their repair work runs out,
+so confirm with the GraphQL Analytics API that the script's requests and the
+bucket's R2 operations have fallen to near zero. The production Worker
+(`tauceti-github-state`) is unaffected.
+
+To resume, from `services/github-state` on current `main`:
+
+1. `npm ci && npm run deploy -- --env test` restores the custom domain, the
+   cron trigger and both queue consumers from `wrangler.jsonc`. Check that its
+   output names `tauceti-github-state-test`, never `tauceti-github-state`.
+   Webhook deliveries resume once the domain resolves again.
+2. Webhooks sent during the pause failed and GitHub does not retry them, so
+   the mirror is stale. Failed deliveries can be redelivered manually for
+   three days, which may suit a short pause.
+   `python3 scripts/setup.py bootstrap --environment test` re-enqueues the
+   repository inventories over the retained state; it does not reset the
+   mirror or wait for completion. A rehearsal that needs a clean, complete
+   source should start from a fresh test import (see the
+   [migration runbook](../../docs/github-state-migration.md)) and check
+   coverage before relying on it.
+3. If the comparison sampler is wanted again, run
+   `systemctl --user enable --now tauceti-github-state-shadow.service` on
+   chungus2.
+
+### Retiring a repository
+
+Removing a repository from `ALLOWED_REPOSITORIES` is not enough to stop it: its
+retained object keeps its stored configuration and alarms, and its repair jobs
+reschedule themselves. List it in `RETIRED_REPOSITORIES` (in `wrangler.jsonc`,
+by name or id) instead and deploy. A retired repository leaves every
+configured-repository lookup, so `/v1` reads answer `repository_unavailable`,
+its webhooks are ignored, the cron skips it and raw-delivery reconciliation
+passes over its retained deliveries. Its object cancels its pending alarm when
+it next fires, schedules no others, and answers `410 repository_retired` to
+everything except `/health` and `/storage/summary`; the installation scheduler
+refuses its reads. An object still running the previous version may finish
+work for a few minutes after the deploy. Its SQLite data and canonical R2
+resource blobs are kept; its temporary pages and raw webhook bodies expire
+under the ordinary retention rules.
+
+To bring it back, set the entry's list to `[]` (or remove the name) and deploy;
+because of `keep_vars`, deleting the variable would leave the deployed value in
+place. The next cron tick wakes the object, which resumes from its retained data,
+and delta reconciliation catches up the webhooks it missed.
+
+Production retires `TauCetiProject/TauCetiRoadmap`. Its only reader, the
+worker's intentions board, reads GitHub directly.
 
 
 ## Measurements and worker rollout

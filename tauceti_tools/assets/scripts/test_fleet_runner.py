@@ -116,9 +116,9 @@ class Selection(unittest.TestCase):
         self.assertEqual(select("staging", 0, 0)["pool"], "chris")
         for r in pages[0]["runners"]:
             r["busy"] = True
-        self.assertEqual(select("staging", 0, 19)["pool"], "namespace")
+        self.assertEqual(select("staging", 0, 19)["pool"], "github")
         self.assertEqual(select("staging", 0, 20)["pool"], "github")
-        self.assertEqual(select("pr", 19, 19)["pool"], "namespace")
+        self.assertEqual(select("pr", 19, 19)["pool"], "github")
         self.assertEqual(select("pr", 19, 20), dict(pool="github", waiting=True))
 
     def test_expanded_brett_capacity_keeps_other_ready_machines_available(self):
@@ -157,7 +157,7 @@ class Selection(unittest.TestCase):
         selected = route(kind="pr", order=["github", "chris", "namespace"], machines={m["name"]: m for m in machines},
                          runner_pages=pages, observed=dict(github_busy=19, namespace_busy=0, queued_fleet=queued),
                          github_budget=18, namespace_cap=20)
-        self.assertEqual(selected["pool"], "namespace")
+        self.assertEqual(selected["pool"], "github")
 
     def test_enrollment_label_resolves_one_permanent_machine_and_ambiguity_disables_it(self):
         _, pages = self.ranked_fixture()
@@ -210,6 +210,8 @@ class Selection(unittest.TestCase):
                          observed=dict(github_busy=0, namespace_busy=0, queued_fleet=[]),
                          github_budget=18, namespace_cap=20, excluded=excluded)
         self.assertEqual(selected["pool"], "chris")
+        failed["name"] = "pr-build / sandboxed-build"
+        self.assertEqual(failed_placements(read, "Test/code", 42, 2), {"a" * 32})
         failed["runner_id"] = 1
         self.assertFalse(failed_placements(read, "Test/code", 42, 2))
 
@@ -233,32 +235,144 @@ class LiveMembership(unittest.TestCase):
         replacement=self.select([self.guest('b'*32,2)])
         self.assertEqual(replacement['machine_id'],'b'*32)
         self.assertIn('fleet-instance-0000000000000002',replacement['labels'])
-        self.assertEqual(self.select([])['pool'],'namespace')
+        self.assertEqual(self.select([])['pool'],"github")
+
+    def test_small_pr_backlog_uses_busy_online_pool_until_observed_limit(self):
+        guest = self.guest()
+        guest['busy'] = True
+        target = {'self-hosted', 'linux', 'x64', 'tauceti-fleet-pr'}
+
+        def pick(queued, *, guests=None, kind='pr', limit=3, excluded=(), **observed):
+            guests = [guest] if guests is None else guests
+            return route(kind=kind, order=['github', 'fleet'], machines={},
+                         runner_pages=[dict(total_count=len(guests), runners=guests)],
+                         observed=dict(github_busy=19, queued_fleet=queued, **({'fleet_queue_complete': True} | observed)),
+                         github_budget=18, namespace_cap=20, pr_queue_limit=limit, excluded=excluded)
+
+        for count in range(3):
+            selected = pick([target] * count)
+            self.assertEqual(selected['pool'], 'fleet')
+            self.assertEqual(set(selected['labels']), target)
+            self.assertEqual(selected['queued_pr'], count)
+        self.assertEqual(pick([target] * 3), dict(pool='github', waiting=True))
+        self.assertEqual(pick([], limit=0)['pool'], 'github')
+        self.assertEqual(pick(None)['pool'], 'github')
+        self.assertEqual(pick([], fleet_queue_complete=False)['pool'], 'github')
+        self.assertEqual(pick([], placement_unavailable='capacity_queue_pagination')['pool'], 'github')
+        self.assertEqual(pick([], guests=[])['pool'], 'github')
+        offline = dict(guest, status='offline')
+        self.assertEqual(pick([], guests=[offline])['pool'], 'github')
+        self.assertEqual(pick([], guests=[self.guest(kinds=('staging',))])['pool'], 'github')
+        self.assertEqual(pick([], guests=[self.guest(kinds=('queue-control',))])['pool'], 'github')
+        self.assertEqual(pick([], kind='staging')['pool'], 'github')
+        self.assertEqual(pick([], excluded=('a' * 32,))['pool'], 'github')
+        for invalid in (-1, True, '3', 11):
+            with self.assertRaises(ValueError):
+                pick([], limit=invalid)
+
+    def test_fleet_overflow_routes_saturated_pr_work_to_online_fleet_not_github(self):
+        guest = self.guest()
+        guest['busy'] = True
+        target = ['self-hosted', 'linux', 'x64', 'tauceti-fleet-pr']
+
+        def pick(*, order=None, guests=None, kind='pr', gh=19, ns=8, ns_enabled=True, queued=None,
+                 limit=3, overflow='fleet', excluded=(), total=None):
+            guests = [guest] if guests is None else guests
+            return route(
+                kind=kind,
+                order=order or ['fleet', 'namespace', 'github'],
+                machines={},
+                runner_pages=[dict(total_count=len(guests) if total is None else total, runners=guests)],
+                observed=dict(github_busy=gh, namespace_busy=ns,
+                              queued_fleet=[set(target)] * limit if queued is None else queued,
+                              fleet_queue_complete=True),
+                github_budget=12, namespace_cap=8, pr_queue_limit=limit,
+                namespace_enabled=ns_enabled, pr_overflow_pool=overflow, excluded=excluded)
+
+        # Spare Namespace or GitHub still takes work before overflowing.
+        self.assertEqual(pick(ns=7, gh=19)['pool'], 'namespace')
+        self.assertEqual(pick(ns=8, gh=12)['pool'], 'github')
+        # Once every pool is saturated, overflow waits on the shared fleet PR pool.
+        overflowed = pick(ns=8, gh=13)
+        self.assertEqual(overflowed, dict(pool='fleet', labels=target, waiting=True))
+        # Unknown cloud counts with online PR fleet runners also avoid flooding GitHub.
+        self.assertEqual(pick(ns=None, gh=None), dict(pool='fleet', labels=target, waiting=True))
+        # Default overflow retains GitHub fallback for existing callers.
+        self.assertEqual(pick(ns=8, gh=13, overflow='github'), dict(pool='github', waiting=True))
+        # Offline, empty, staging-only, incomplete, excluded, or non-PR safely fall back to GitHub.
+        self.assertEqual(pick(guests=[])['pool'], 'github')
+        self.assertEqual(pick(guests=[dict(guest, status='offline')])['pool'], 'github')
+        self.assertEqual(pick(guests=[self.guest(kinds=('staging',))])['pool'], 'github')
+        self.assertEqual(pick(guests=[guest], total=2)['pool'], 'github')
+        self.assertEqual(pick(excluded=('a' * 32,))['pool'], 'github')
+        self.assertEqual(pick(excluded=('fleet',))['pool'], 'github')
+        self.assertEqual(pick(order=['namespace', 'github'])['pool'], 'github')
+        self.assertEqual(pick(kind='staging')['pool'], 'github')
+        self.assertEqual(pick(kind='other')['pool'], 'github')
+        for invalid in ('namespace', '', True, 1, None):
+            with self.assertRaises(ValueError):
+                pick(overflow=invalid)
+
+    def test_backlog_counts_legacy_and_machine_specific_pr_targets_without_staging(self):
+        guest = self.guest()
+        guest['busy'] = True
+        guest['labels'] += [dict(name='tauceti-fleet'), dict(name='tauceti-fleet-staging'),
+                            dict(name='tauceti-fleet-queue-control')]
+        labels = {v['name'] for v in guest['labels']}
+        staging = {'self-hosted', 'tauceti-fleet-staging'}
+        for queued, expected in (([staging] * 4, 'fleet'),
+                                 ([{'self-hosted', 'tauceti-fleet-queue-control'}] * 4, 'fleet'),
+                                 ([{'self-hosted', 'linux', 'x64', 'tauceti-fleet'}] * 3, 'github'),
+                                 ([{'self-hosted', 'linux', 'x64'}] * 3, 'github'),
+                                 ([labels] * 3, 'github'),
+                                 ([{'self-hosted', 'tauceti-fleet-pr', 'fleet-' + 'b' * 32}] * 3, 'github')):
+            selected = route(kind='pr', order=['fleet', 'github'], machines={},
+                             runner_pages=[dict(total_count=1, runners=[guest])],
+                             observed=dict(github_busy=19, queued_fleet=queued, fleet_queue_complete=True),
+                             github_budget=18, namespace_cap=20, pr_queue_limit=3)
+            self.assertEqual(selected['pool'], expected)
+        # A partial inventory never justifies creating waiting work.
+        selected = route(kind='pr', order=['fleet'], machines={},
+                         runner_pages=[dict(total_count=2, runners=[guest])],
+                         observed=dict(github_busy=19, queued_fleet=[], fleet_queue_complete=True),
+                         github_budget=18, namespace_cap=20, pr_queue_limit=3)
+        self.assertEqual(selected['pool'], 'github')
+
+    def test_pr_queue_settings_and_backlog_do_not_change_staging_reservations(self):
+        mixed = self.guest(kinds=('pr', 'staging'))
+        staging = self.guest('b' * 32, 2, ('staging',))
+        queued = [{'self-hosted', 'linux', 'x64', 'tauceti-fleet-pr'}] * 3
+        for limit in (3, True, 'invalid', -1):
+            selected = route(kind='staging', order=['fleet'], machines={},
+                             runner_pages=[dict(total_count=2, runners=[mixed, staging])],
+                             observed=dict(github_busy=19, queued_fleet=queued, fleet_queue_complete=True),
+                             github_budget=18, namespace_cap=20, pr_queue_limit=limit)
+            self.assertEqual(selected['runner_id'], 2)
 
     def test_busy_offline_and_queued_slots_do_not_advertise_capacity(self):
         for field,value in [('busy',True),('status','offline')]:
             guest=self.guest();guest[field]=value
-            self.assertEqual(self.select([guest])['pool'],'namespace')
+            self.assertEqual(self.select([guest])['pool'],"github")
         guest=self.guest()
         labels={v['name'] for v in guest['labels']}
-        self.assertEqual(self.select([guest],queued=[labels])['pool'],'namespace')
+        self.assertEqual(self.select([guest],queued=[labels])['pool'],"github")
 
     def test_class_labels_and_staging_reservation_priority_are_preserved(self):
         pr=self.guest();mixed=self.guest('b'*32,2,('pr','staging'));staging=self.guest('c'*32,3,('staging',))
-        self.assertEqual(self.select([pr],kind='staging')['pool'],'namespace')
-        self.assertEqual(self.select([staging],kind='pr')['pool'],'namespace')
+        self.assertEqual(self.select([pr],kind='staging')['pool'],"github")
+        self.assertEqual(self.select([staging],kind='pr')['pool'],"github")
         self.assertEqual(self.select([mixed,staging],kind='staging')['runner_id'],3)
-        self.assertEqual(self.select([pr],kind='other')['pool'],'namespace')
+        self.assertEqual(self.select([pr],kind='other')['pool'],"github")
 
     def test_retry_exclusions_apply_to_individual_discovered_hosts(self):
         guests=[self.guest(),self.guest('b'*32,2)]
         self.assertEqual(self.select(guests,excluded={'a'*32})['machine_id'],'b'*32)
-        self.assertEqual(self.select(guests,excluded={'a'*32,'b'*32})['pool'],'namespace')
-        self.assertEqual(self.select(guests,excluded={'fleet'})['pool'],'namespace')
+        self.assertEqual(self.select(guests,excluded={'a'*32,'b'*32})['pool'],"github")
+        self.assertEqual(self.select(guests,excluded={'fleet'})['pool'],"github")
 
     def test_incomplete_or_ambiguous_inventory_cannot_select_a_runner(self):
-        self.assertEqual(self.select([self.guest()],total=2)['pool'],'namespace')
-        self.assertEqual(self.select([self.guest(),self.guest()])['pool'],'namespace')
+        self.assertEqual(self.select([self.guest()],total=2)['pool'],"github")
+        self.assertEqual(self.select([self.guest(),self.guest()])['pool'],"github")
         for label in ['fleet-'+'b'*32,'fleet-instance-0000000000000002']:
             ambiguous=self.guest();ambiguous['labels'].append(dict(name=label))
             # Include a valid peer on the same machine so discovery alone cannot mask ambiguity.
@@ -266,7 +380,7 @@ class LiveMembership(unittest.TestCase):
             self.assertEqual(selected['runner_id'],3)
 
     def test_generic_membership_is_opt_in(self):
-        self.assertEqual(self.select([self.guest()],order=['github','namespace'])['pool'],'namespace')
+        self.assertEqual(self.select([self.guest()],order=['github','namespace'])['pool'],"github")
 
 
 class CapacityScan(unittest.TestCase):
@@ -286,7 +400,7 @@ class CapacityScan(unittest.TestCase):
                 dict(name="sandboxed-build", status="queued", labels=ns)]),
         }
         result = scan_capacity(fixtures.__getitem__, repository="Test/code")
-        self.assertEqual(result, dict(github_busy=1, namespace_busy=2, queued_fleet=[]))
+        self.assertEqual(result, dict(github_busy=1, namespace_busy=2, queued_fleet=[], fleet_queue_complete=True))
         fixtures["repos/Test/code/actions/runs/2/jobs?per_page=100&page=1"]["total_count"] = 2
         fixtures["repos/Test/code/actions/runs/2/jobs?per_page=100&page=2"] = dict(total_count=2, jobs=[])
         with self.assertRaises(ValueError):
@@ -311,8 +425,11 @@ class RoutingEntrypoint(unittest.TestCase):
             headers = {}
         class Opener:
             def open(self, request, timeout):
-                token = request.get_header("Authorization").removeprefix("Bearer ")
+                token = (request.get_header("Authorization") or "").removeprefix("Bearer ")
                 path = "shared" if request.full_url.startswith("https://github-state.taucetiproject.org/") else request.full_url.removeprefix("https://api.github.com/")
+                if request.full_url.startswith("https://git.taucetiproject.org/"):
+                    # The forge serves PR labels publicly: no credential is sent.
+                    token, path = "forgejo" if not token else "forgejo-with-credential", request.full_url.removeprefix("https://git.taucetiproject.org/")
                 calls.append((token, path))
                 if path == "shared":
                     shared_urls.append(request.full_url)
@@ -371,6 +488,72 @@ class RoutingEntrypoint(unittest.TestCase):
         self.assertEqual([p for token,p in calls if token=='fleet'],[endpoint])
         self.assertFalse(any(token in ('app','repository') for token,_ in calls))
 
+    def test_busy_pr_pool_waits_without_cloud_scan_and_stops_at_queue_limit(self):
+        guest = LiveMembership().guest()
+        guest['busy'] = True
+        endpoint = 'orgs/Test/actions/runner-groups/3/runners?per_page=100&page=1'
+        target = ['self-hosted', 'linux', 'x64', 'tauceti-fleet-pr']
+        config = '[services.fleet]\npr_order=["github","fleet"]\npr_queue_limit=3\n'
+        for count, expected in ((0, 'fleet'), (2, 'fleet'), (3, 'github')):
+            output, calls = self.pick(dict(fleet={endpoint: dict(total_count=1, runners=[guest])},
+                state=dict(shared=self.shared(busy=20, routing_version=2, namespace_busy=0,
+                                              fleet_queue_version=1, queued_fleet=[target] * count))), config=config,
+                FLEET_CI_ENABLED='true', FLEET_READ_TOKEN='fleet', FLEET_RUNNER_GROUP_ID='3',
+                GITHUB_STATE_TOKEN='state')
+            self.assertEqual(output['pool'], expected)
+            if expected == 'fleet':
+                self.assertEqual(json.loads(output['runner']), dict(group='TauCetiFleet', labels=target))
+                self.assertIn('waiting for shared fleet PR capacity', self.last_log)
+                self.assertIn('queue observation age=', self.last_log)
+            self.assertFalse(any(token in ('app', 'repository') for token, _ in calls))
+
+        # Old complete snapshots omit non-queued waiting states. They remain
+        # useful for running capacity, but cannot authorize a new backlog.
+        for capability in (None, True, 0, 2, '1'):
+            output, _ = self.pick(dict(fleet={endpoint: dict(total_count=1, runners=[guest])},
+                state=dict(shared=self.shared(busy=20, routing_version=2, namespace_busy=0,
+                                              fleet_queue_version=capability, queued_fleet=[]))), config=config,
+                FLEET_CI_ENABLED='true', FLEET_READ_TOKEN='fleet', FLEET_RUNNER_GROUP_ID='3',
+                GITHUB_STATE_TOKEN='state')
+            self.assertEqual(output['pool'], 'github')
+
+    def test_pr_overflow_pool_fleet_queues_on_fleet_when_all_pools_are_saturated(self):
+        guest = LiveMembership().guest()
+        guest['busy'] = True
+        endpoint = 'orgs/Test/actions/runner-groups/3/runners?per_page=100&page=1'
+        target = ['self-hosted', 'linux', 'x64', 'tauceti-fleet-pr']
+        config = ('[services.fleet]\nnamespace_enabled=true\nnamespace_build_cap=8\n'
+                  'pr_order=["fleet","namespace","github"]\npr_queue_limit=3\npr_overflow_pool="fleet"\n')
+        saturated = self.shared(busy=15, routing_version=2, namespace_busy=8,
+                                fleet_queue_version=1, queued_fleet=[target] * 3)
+        output, calls = self.pick(dict(fleet={endpoint: dict(total_count=1, runners=[guest])},
+            state=dict(shared=saturated)), config=config, BUDGET='12',
+            FLEET_CI_ENABLED='true', FLEET_READ_TOKEN='fleet', FLEET_RUNNER_GROUP_ID='3',
+            GITHUB_STATE_TOKEN='state')
+        self.assertEqual(output['pool'], 'fleet')
+        self.assertEqual(json.loads(output['runner']), dict(group='TauCetiFleet', labels=target))
+        self.assertIn('all pools saturated; waiting for shared fleet PR capacity', self.last_log)
+        self.assertFalse(any(token in ('app', 'repository') for token, _ in calls))
+        # Spare Namespace or GitHub still wins before overflowing to busy fleet.
+        spare_ns = self.shared(busy=15, routing_version=2, namespace_busy=7,
+                               fleet_queue_version=1, queued_fleet=[target] * 3)
+        output, _ = self.pick(dict(fleet={endpoint: dict(total_count=1, runners=[guest])},
+            state=dict(shared=spare_ns)), config=config, BUDGET='12',
+            FLEET_CI_ENABLED='true', FLEET_READ_TOKEN='fleet', FLEET_RUNNER_GROUP_ID='3',
+            GITHUB_STATE_TOKEN='state')
+        self.assertEqual(output['pool'], 'namespace')
+        spare_gh = self.shared(busy=10, routing_version=2, namespace_busy=8,
+                               fleet_queue_version=1, queued_fleet=[target] * 3)
+        output, _ = self.pick(dict(fleet={endpoint: dict(total_count=1, runners=[guest])},
+            state=dict(shared=spare_gh)), config=config, BUDGET='12',
+            FLEET_CI_ENABLED='true', FLEET_READ_TOKEN='fleet', FLEET_RUNNER_GROUP_ID='3',
+            GITHUB_STATE_TOKEN='state')
+        self.assertEqual(output['pool'], 'github')
+        # If Fleet CI is disabled, overflow still falls back to GitHub.
+        output, _ = self.pick(dict(state=dict(shared=saturated)), config=config, BUDGET='12',
+            GITHUB_STATE_TOKEN='state')
+        self.assertEqual(output['pool'], 'github')
+
     def test_pr_pool_retry_needs_no_cancelled_placement_history(self):
         guest = LiveMembership().guest()
         endpoint = 'orgs/Test/actions/runner-groups/3/runners?per_page=100&page=1'
@@ -388,7 +571,7 @@ class RoutingEntrypoint(unittest.TestCase):
         config='[services.fleet]\npr_order=["fleet","namespace","github"]\n'
         output,calls=self.pick(dict(state=dict(shared=self.shared(routing_version=2,namespace_busy=0,queued_fleet=[]))),
             config=config,GITHUB_STATE_TOKEN='state')
-        self.assertEqual(output['pool'],'namespace')
+        self.assertEqual(output['pool'],"github")
         self.assertFalse(any('runner-groups' in path for _,path in calls))
 
     def test_staging_v1_and_missing_shared_state_choose_fleet_without_cloud_scans(self):
@@ -514,7 +697,7 @@ class RoutingEntrypoint(unittest.TestCase):
                 self.assertIn(("fleet", "orgs/Test/actions/runner-groups/3/runners?per_page=100&page=1"), calls)
                 self.assertFalse(any("orgs/Test/repos" in path for _, path in calls))
 
-    def test_staging_busy_offline_mislabeled_or_unavailable_inventory_retains_cloud_fallback(self):
+    def test_staging_busy_offline_mislabeled_or_unavailable_inventory_retains_github_fallback(self):
         config, inventory = self.staging_fixture()
         for failure in ("busy", "offline", "labels", "unavailable"):
             current = json.loads(json.dumps(inventory))
@@ -524,7 +707,7 @@ class RoutingEntrypoint(unittest.TestCase):
                 if failure == "labels": guest["labels"] = []
             if failure == "unavailable": current = OSError("inventory offline")
             output, calls = self.pick(dict(fleet={"orgs/Test/actions/runner-groups/3/runners?per_page=100&page=1": current}, state=dict(shared=self.shared(routing_version=2, namespace_busy=0, queued_fleet=[]))), config=config, FLEET_JOB_KIND="staging", FLEET_CI_ENABLED="true", FLEET_READ_TOKEN="fleet", FLEET_RUNNER_GROUP_ID="3", GITHUB_STATE_TOKEN="state")
-            self.assertEqual(output["pool"], "namespace", failure)
+            self.assertEqual(output["pool"], "github", failure)
 
     def shared(self, **changes):
         now = time.time() * 1000
@@ -574,7 +757,7 @@ class RoutingEntrypoint(unittest.TestCase):
         for count in (0, 16, 19):
             snapshot = self.shared(busy=20, routing_version=2, namespace_busy=count, queued_fleet=[])
             output, calls = self.pick(dict(state=dict(shared=snapshot)), GITHUB_STATE_TOKEN="state", BUDGET="12")
-            self.assertEqual(output["pool"], "namespace")
+            self.assertEqual(output["pool"], "github")
             self.assertIn(f"{count}/20; inventory=complete; capacity available", self.last_log)
             self.assertEqual(calls, [("state", "shared")])
 
@@ -591,13 +774,92 @@ class RoutingEntrypoint(unittest.TestCase):
         self.assertIn(">=22/20; inventory=partial; cap reached; reason=capacity_namespace_target", self.last_log)
         self.assertFalse(any(token in ("app", "repository") for token, _ in calls))
 
-    def test_requested_cap_is_used_for_discovery_and_admission(self):
-        for cap, count, expected in [(8, 7, "namespace"), (8, 8, "github"), (30, 20, "namespace"), (30, 30, "github")]:
+    def test_historical_namespace_counts_never_authorize_namespace_dispatch(self):
+        for cap, count, expected in [(8, 7, "github"), (8, 8, "github"), (30, 20, "github"), (30, 30, "github")]:
             snapshot = self.shared(busy=20, routing_version=2, namespace_busy=count, queued_fleet=[])
             output, _ = self.pick(dict(state=dict(shared=snapshot)), GITHUB_STATE_TOKEN="state", BUDGET="12", NAMESPACE_BUILD_CAP=str(cap))
             self.assertEqual(output["pool"], expected)
             self.assertIn(f"namespace_cap={cap}", self.last_shared_urls[0])
             self.assertIn(f"{count}/{cap}; inventory=complete", self.last_log)
+
+    def test_explicit_namespace_opt_in_respects_eight_build_boundary(self):
+        config='[services.fleet]\nnamespace_enabled=true\nnamespace_build_cap=8\npr_order=["namespace","github"]\n'
+        for count,expected in ((0,'namespace'),(7,'namespace'),(8,'github'),(9,'github')):
+            with self.subTest(count=count):
+                snapshot=self.shared(busy=20,routing_version=2,namespace_busy=count,queued_fleet=[])
+                output,_=self.pick(dict(state=dict(shared=snapshot)),config=config,GITHUB_STATE_TOKEN='state',FLEET_JOB_KIND='pr')
+                self.assertEqual(output['pool'],expected)
+                if expected=='namespace':
+                    self.assertIn('nscloud-ubuntu-24.04-amd64-8x16-with-features',json.loads(output['runner']))
+                    self.assertEqual(output['fleet'],'false')
+                    self.assertEqual(output['github'],'false')
+
+    def test_namespace_opt_in_cannot_use_partial_capacity_as_spare(self):
+        config='[services.fleet]\nnamespace_enabled=true\nnamespace_build_cap=8\npr_order=["namespace","github"]\n'
+        snapshot=self.shared(busy=20,namespace_busy_lower_bound=0)
+        output,_=self.pick(dict(state=dict(shared=snapshot)),config=config,GITHUB_STATE_TOKEN='state')
+        self.assertEqual(output['pool'],'github')
+
+    def test_runtime_namespace_switch_overrides_project_default(self):
+        snapshot = self.shared(busy=20, routing_version=2, namespace_busy=0, queued_fleet=[])
+        for default, override, expected in ((False, 'true', 'namespace'), (True, 'false', 'github'),
+                                            (True, ' FALSE ', 'github'), (False, 'TRUE', 'namespace')):
+            with self.subTest(default=default, override=override):
+                config = ('[services.fleet]\nnamespace_enabled=' + str(default).lower()
+                          + '\npr_order=["namespace","github"]\n')
+                output, _ = self.pick(dict(state=dict(shared=snapshot)), config=config,
+                                      GITHUB_STATE_TOKEN='state', NAMESPACE_ENABLED=override)
+                self.assertEqual(output['pool'], expected)
+                self.assertEqual(output['namespace_enabled'], str(expected == 'namespace').lower())
+
+    def test_runtime_namespace_caps_control_admission_and_stable_slot_prefix(self):
+        config = '[services.fleet]\nnamespace_enabled=true\nnamespace_build_cap=8\npr_order=["namespace","github"]\n'
+        for cap in (1, 4, 8, 20, 64):
+            for busy in (cap - 1, cap):
+                with self.subTest(cap=cap, busy=busy):
+                    snapshot = self.shared(busy=20, routing_version=2, namespace_busy=busy, queued_fleet=[])
+                    output, _ = self.pick(dict(state=dict(shared=snapshot)), config=config,
+                                          GITHUB_STATE_TOKEN='state', NAMESPACE_BUILD_CAP=str(cap))
+                    self.assertEqual(output['pool'], 'namespace' if busy < cap else 'github')
+                    self.assertEqual(output['namespace_cap'], str(cap))
+                    self.assertEqual(output['namespace_slot'], str(5 % cap))
+
+    def test_zero_or_invalid_namespace_controls_preserve_fleet_routing(self):
+        config, inventory = self.staging_fixture()
+        config = config.replace('[services.fleet]\n', '[services.fleet]\nnamespace_enabled=true\n')
+        config = config.replace('staging_order=', 'pr_order=')
+        endpoint = 'orgs/Test/actions/runner-groups/3/runners?per_page=100&page=1'
+        snapshot = self.shared(busy=20, routing_version=2, namespace_busy=0, queued_fleet=[])
+        for overrides in ({'NAMESPACE_BUILD_CAP': '0'}, {'NAMESPACE_BUILD_CAP': '-1'},
+                          {'NAMESPACE_BUILD_CAP': '65'}, {'NAMESPACE_BUILD_CAP': 'many'},
+                          {'NAMESPACE_ENABLED': 'yes'}, {'NAMESPACE_BUILD_CAP': '8\nrunner=evil'}):
+            with self.subTest(overrides=overrides):
+                output, _ = self.pick(dict(state=dict(shared=snapshot), fleet={endpoint: inventory}),
+                                      config=config, GITHUB_STATE_TOKEN='state', FLEET_CI_ENABLED='true',
+                                      FLEET_READ_TOKEN='fleet', FLEET_RUNNER_GROUP_ID='3', **overrides)
+                self.assertEqual(output['pool'], 'chris')
+                self.assertEqual(output['namespace_cap'], '0')
+                self.assertEqual(output['namespace_slot'], '0')
+                self.assertEqual(output['namespace_enabled'], 'false')
+
+    def test_runtime_namespace_enable_still_requires_complete_capacity(self):
+        snapshot = self.shared(busy=20, namespace_busy_lower_bound=0)
+        output, _ = self.pick(dict(state=dict(shared=snapshot)), GITHUB_STATE_TOKEN='state',
+                              NAMESPACE_ENABLED='true', NAMESPACE_BUILD_CAP='8')
+        self.assertEqual(output['pool'], 'github')
+
+    def test_namespace_cap_normalizes_operator_whitespace_and_leading_zeroes(self):
+        for cap in (' 8 ', '08', '008'):
+            with self.subTest(cap=cap):
+                self.assertEqual(fleet_runner.namespace_policy({}, dict(NAMESPACE_ENABLED='true', NAMESPACE_BUILD_CAP=cap)),
+                                 (True, 8))
+
+    def test_invalid_project_namespace_defaults_fail_closed(self):
+        for cap in (True, 65, -1, 8.5):
+            with self.subTest(cap=cap), redirect_stdout(io.StringIO()):
+                self.assertEqual(fleet_runner.namespace_policy(dict(namespace_enabled=True, namespace_build_cap=cap),
+                                                              dict(NAMESPACE_ENABLED='', NAMESPACE_BUILD_CAP='')),
+                                 (False, 0))
 
     def test_partial_fleet_reservations_exclude_observed_targets(self):
         config, inventory = self.staging_fixture()
@@ -644,7 +906,7 @@ class RoutingEntrypoint(unittest.TestCase):
         app = self.fixture(busy=0)
         app["repos/Test/code/actions/runs/3/jobs?per_page=100&page=1"] = OSError("unavailable")
         output, calls = self.pick(dict(app=app, repository=self.fixture(busy=19)))
-        self.assertEqual(output["pool"], "namespace")
+        self.assertEqual(output["pool"], "github")
         self.assertEqual(output["busy"], "19")
         self.assertEqual(output["namespace_cap"], "20")
         self.assertIn(("repository", "orgs/Test/repos?per_page=100&page=1"), calls)
@@ -660,11 +922,11 @@ class RoutingEntrypoint(unittest.TestCase):
         self.assertEqual(output["pool"], "github")
         self.assertFalse(any("actions/runs" in path for token, path in calls))
 
-    def test_namespace_staging_shape_priority_assignment_and_attempt_are_preserved(self):
+    def test_legacy_namespace_preference_cannot_emit_namespace_labels(self):
         output, _ = self.pick(dict(app=self.fixture()), FLEET_JOB_KIND="staging")
-        self.assertEqual(output["pool"], "namespace")
+        self.assertEqual(output["pool"], "github")
         self.assertEqual(output["attempt"], "1")
-        self.assertEqual(json.loads(output["runner"]), ["nscloud-ubuntu-24.04-amd64-16x32-with-features;job.priority=1", "namespace-features:container.privileged=true;github.run-id=5"])
+        self.assertEqual(json.loads(output["runner"]), "ubuntu-24.04")
 
 
 class Recovery(unittest.TestCase):
@@ -700,7 +962,7 @@ class Recovery(unittest.TestCase):
                 result["jobs"] = [dict(self.job, labels=[])]
             return result
         self.assertEqual(recover(42, fetch=delayed, clock=lambda: self.now, sleep=self.advance),
-                         "rerun-on-namespace-requested")
+                         "rerun-on-github-requested")
         self.assertEqual(when, [1520])
 
     def test_transient_read_failure_is_retried_without_abandoning_recovery(self):
@@ -713,7 +975,7 @@ class Recovery(unittest.TestCase):
                 raise OSError("temporary 502")
             return fetch(path, data)
         self.assertEqual(recover(42, fetch=transient, clock=lambda: self.now, sleep=self.advance),
-                         "rerun-on-namespace-requested")
+                         "rerun-on-github-requested")
         self.assertTrue(failed)
 
     def test_definite_force_cancel_rejection_uses_ordinary_cancellation(self):
@@ -727,7 +989,7 @@ class Recovery(unittest.TestCase):
                 return {}
             return fetch(path, data)
         self.assertEqual(recover(42, fetch=rejected, clock=lambda: self.now, sleep=self.advance),
-                         "rerun-on-namespace-requested")
+                         "rerun-on-github-requested")
         self.assertTrue(any(p.endswith("/cancel") for p, d in self.calls))
 
     def fixture(self, *, acquired=False):
@@ -782,7 +1044,7 @@ class Recovery(unittest.TestCase):
             clock=lambda: self.now,
             sleep=self.advance,
         )
-        self.assertEqual(result, "rerun-on-namespace-requested")
+        self.assertEqual(result, "rerun-on-github-requested")
         self.assertEqual(
             [p for p, d in self.calls if d is not None],
             ["/actions/runs/42/force-cancel", "/actions/runs/42/rerun"],
@@ -821,7 +1083,7 @@ class Recovery(unittest.TestCase):
                 self.run["run_attempt"] = 2
                 raise OSError("lost response")
             return fetch(path, data)
-        self.assertEqual(recover(42, fetch=lost, clock=lambda: self.now, sleep=self.advance), "rerun-on-namespace-observed")
+        self.assertEqual(recover(42, fetch=lost, clock=lambda: self.now, sleep=self.advance), "rerun-on-github-observed")
         self.assertFalse(any("/statuses/" in p for p, d in self.calls))
 
     def test_cancellation_timeout_posts_failure_and_does_not_start_overlapping_retry(self):
@@ -872,5 +1134,270 @@ class Recovery(unittest.TestCase):
         self.assertFalse(self.canceled)
 
 
+
+class MainIntegration(unittest.TestCase):
+    """The queue's main-integration build uses only idle Fleet PR capacity, and fails closed."""
+
+    def route(self, idle, busy=0, queued=(), **observed):
+        guests = [LiveMembership().guest(f"{n:032x}", n) for n in range(1, idle + busy + 1)]
+        for guest in guests[idle:]:
+            guest["busy"] = True
+        value = dict(queued_fleet=[set(labels) for labels in queued], fleet_queue_complete=True, placement_unavailable=None)
+        value.update(observed)
+        return fleet_runner.main_integration_route([dict(total_count=len(guests), runners=guests)], value, 3)
+
+    def test_runs_on_the_fleet_pr_class_only_when_enough_runners_are_idle(self):
+        chosen = self.route(3, busy=5)
+        self.assertEqual(chosen["pool"], "fleet")
+        self.assertEqual(chosen["idle"], 3)
+        self.assertEqual(set(chosen["labels"]), {"self-hosted", "linux", "x64", "tauceti-fleet-pr"})
+        self.assertEqual(self.route(2, busy=5), dict(pool="busy", idle=2))
+
+    def test_waiting_pr_jobs_unknown_queues_and_bad_inventories_mean_busy(self):
+        self.assertEqual(self.route(9, queued=[["self-hosted", "tauceti-fleet-pr"]])["pool"], "busy")
+        self.assertEqual(self.route(9, queued=[["self-hosted", "tauceti-fleet-staging"]])["pool"], "fleet")
+        self.assertEqual(self.route(9, queued_fleet=None)["pool"], "busy")
+        self.assertEqual(self.route(9, fleet_queue_complete=False)["pool"], "busy")
+        self.assertEqual(self.route(9, placement_unavailable="capacity_queue_pagination")["pool"], "busy")
+        complete = dict(queued_fleet=[], fleet_queue_complete=True)
+        self.assertEqual(fleet_runner.main_integration_route([dict(total_count=2, runners=[])], complete, 1)["pool"], "busy")
+        self.assertEqual(fleet_runner.main_integration_route([], complete, 1)["pool"], "busy")
+        with self.assertRaises(fleet_runner.ObservationError):
+            fleet_runner.main_integration_route([], dict(queued_fleet=[]), 0)
+
+    def test_entrypoint_never_names_a_cloud_runner(self):
+        entry = RoutingEntrypoint()
+        endpoint = "orgs/Test/actions/runner-groups/3/runners?per_page=100&page=1"
+        guests = [LiveMembership().guest(f"{n:032x}", n) for n in range(1, 9)]
+        common = dict(FLEET_JOB_KIND="main-integration", FLEET_CI_ENABLED="true", FLEET_READ_TOKEN="fleet",
+                      FLEET_RUNNER_GROUP_ID="3", GITHUB_STATE_TOKEN="state")
+        output, calls = entry.pick(dict(fleet={endpoint: dict(total_count=8, runners=guests)},
+                                        state=dict(shared=entry.shared(queued_fleet=[], routing_version=2, fleet_queue_version=1, namespace_busy=0))), **common)
+        self.assertEqual(output["pool"], "fleet")
+        self.assertEqual(json.loads(output["runner"]), dict(group="TauCetiFleet", labels=["self-hosted", "linux", "x64", "tauceti-fleet-pr"]))
+        self.assertFalse(any(token in ("app", "repository") for token, _ in calls))
+        output, _ = entry.pick(dict(fleet={endpoint: dict(total_count=8, runners=guests)},
+                                    state=dict(shared=entry.shared(queued_fleet=[], routing_version=2, fleet_queue_version=1, namespace_busy=0))), MAIN_INTEGRATION_MIN_IDLE="9", **common)
+        self.assertEqual((output["pool"], output["runner"], output["idle"]), ("busy", "", "8"))
+        output, _ = entry.pick(dict(fleet={endpoint: OSError("down")}, state=dict(shared=OSError("down"))), **common)
+        self.assertEqual((output["pool"], output["runner"]), ("busy", ""))
+
+    def test_pr_priority_queues_on_the_fleet_pr_class_without_reading_capacity(self):
+        # The queue's build of a Forgejo PR waits for the Fleet PR class like any PR build, however
+        # busy it is; only the exact value `pr` does that, and it still never names a cloud runner.
+        entry = RoutingEntrypoint()
+        endpoint = "orgs/Test/actions/runner-groups/3/runners?per_page=100&page=1"
+        common = dict(FLEET_JOB_KIND="main-integration", FLEET_CI_ENABLED="true", FLEET_READ_TOKEN="fleet",
+                      FLEET_RUNNER_GROUP_ID="3", GITHUB_STATE_TOKEN="state")
+        down = dict(fleet={endpoint: OSError("down")}, state=dict(shared=OSError("down")))
+        output, calls = entry.pick(down, MAIN_INTEGRATION_PRIORITY="pr", **common)
+        self.assertEqual(output["pool"], "fleet")
+        self.assertEqual(json.loads(output["runner"]), dict(group="TauCetiFleet", labels=["self-hosted", "linux", "x64", "tauceti-fleet-pr"]))
+        self.assertEqual(calls, [])
+        for other in ("", "idle", "PR", "pr "):
+            with self.subTest(priority=other):
+                output, _ = entry.pick(down, MAIN_INTEGRATION_PRIORITY=other, **common)
+                self.assertEqual((output["pool"], output["runner"]), ("busy", ""))
+
+
+class PriorityLabel(unittest.TestCase):
+    """While a priority label is configured, PR builds of PRs carrying it wait on their own class."""
+
+    endpoint = "orgs/Test/actions/runner-groups/3/runners?per_page=100&page=1"
+    common = dict(FLEET_CI_ENABLED="true", FLEET_READ_TOKEN="fleet", FLEET_RUNNER_GROUP_ID="3", GITHUB_STATE_TOKEN="state")
+    config = ('[services.fleet]\nnamespace_enabled=true\nnamespace_build_cap=8\n'
+              'pr_order=["fleet","namespace","github"]\npr_queue_limit=3\n')
+    ordinary = ["self-hosted", "linux", "x64", "tauceti-fleet-pr"]
+
+    def guests(self, kinds=("pr", "pr-priority")):
+        guests = [LiveMembership().guest(f"{n:032x}", n, kinds) for n in range(1, 4)]
+        for guest in guests:
+            guest["busy"] = True
+        return guests
+
+    def pick(self, fixtures=None, guests=None, **overrides):
+        entry = RoutingEntrypoint()
+        # A backlog of ordinary PR builds already at the queue limit, and spare Namespace capacity.
+        shared = entry.shared(busy=20, routing_version=2, namespace_busy=0, fleet_queue_version=1,
+                              queued_fleet=[self.ordinary] * 3)
+        values = dict(fleet={self.endpoint: dict(total_count=3, runners=self.guests() if guests is None else guests)},
+                      state=dict(shared=shared))
+        values.update(fixtures or {})
+        output, calls = entry.pick(values, config=self.config, **{**self.common, **overrides})
+        return output, calls, entry.last_log
+
+    def test_labelled_pr_build_jumps_the_ordinary_backlog(self):
+        output, calls, log = self.pick(PRIORITY_LABEL=" GRH ", PR_LABELS='["ready","grh"]')
+        self.assertEqual(output["pool"], "fleet")
+        self.assertEqual(json.loads(output["runner"]), dict(group="TauCetiFleet", labels=fleet_runner.PRIORITY_LABELS))
+        self.assertIn("PR labelled grh: queued on the Fleet PR priority class", log)
+        # The event's labels suffice: no PR read.
+        self.assertFalse(any(token in ("app", "repository") for token, _ in calls))
+
+    def test_unlabelled_unconfigured_and_older_runners_route_as_before(self):
+        unlabelled = dict(app={"repos/Test/code/pulls/7": dict(labels=[dict(name="ready")])})
+        cases = (dict(PRIORITY_LABEL="grh", PR_LABELS='["ready"]', PR_NUMBER="7"), dict(PRIORITY_LABEL="", PR_LABELS='["grh"]'),
+                 dict(PR_LABELS='["grh"]'))
+        for overrides in cases:
+            with self.subTest(**overrides):
+                output, _, _ = self.pick(unlabelled, **overrides)
+                self.assertEqual(output["pool"], "namespace")
+        # Runners that do not offer the priority class yet (an older broker) cannot strand the build.
+        output, _, _ = self.pick(guests=self.guests(("pr",)), PRIORITY_LABEL="grh", PR_LABELS='["grh"]')
+        self.assertEqual(output["pool"], "namespace")
+
+    def test_an_event_snapshot_without_the_label_is_rechecked_once(self):
+        # An `opened` event usually predates the PR's labelling.
+        labelled = dict(app={"repos/Test/code/pulls/7": dict(labels=[dict(name="grh")])})
+        output, calls, _ = self.pick(labelled, PRIORITY_LABEL="grh", PR_LABELS="[]", PR_NUMBER="7")
+        self.assertEqual(json.loads(output["runner"])["labels"], fleet_runner.PRIORITY_LABELS)
+        self.assertEqual([path for token, path in calls if token == "app"], ["repos/Test/code/pulls/7"])
+        import http.client
+        failures = (OSError("down"), TimeoutError(), http.client.IncompleteRead(b"{"),
+                    urllib.error.HTTPError("u", 403, "forbidden", {}, None), dict(labels=None))
+        for failure in failures:
+            with self.subTest(failure=type(failure).__name__):
+                output, calls, log = self.pick(dict(app={"repos/Test/code/pulls/7": failure}),
+                                               PRIORITY_LABEL="grh", PR_LABELS="[]", PR_NUMBER="7")
+                self.assertEqual(output["pool"], "namespace")
+                self.assertIn("Labels of PR 7 unavailable", log)
+                self.assertEqual([path for token, path in calls if token == "app"], ["repos/Test/code/pulls/7"])
+
+    def test_dispatched_builds_read_the_pr_labels_once(self):
+        pr = dict(number=7, labels=[dict(name="GRH")])
+        output, calls, _ = self.pick(dict(app={"repos/Test/code/pulls/7": pr}), PRIORITY_LABEL="grh", PR_NUMBER="7")
+        self.assertEqual(json.loads(output["runner"])["labels"], fleet_runner.PRIORITY_LABELS)
+        self.assertEqual([path for token, path in calls if token == "app"], ["repos/Test/code/pulls/7"])
+        for failure in (OSError("down"), dict(labels="grh"), dict(message="Not Found")):
+            with self.subTest(failure=failure):
+                output, _, log = self.pick(dict(app={"repos/Test/code/pulls/7": failure}), PRIORITY_LABEL="grh", PR_NUMBER="7")
+                self.assertEqual(output["pool"], "namespace")
+                self.assertIn("Labels of PR 7 unavailable", log)
+        output, calls, _ = self.pick(PRIORITY_LABEL="grh", PR_NUMBER="")
+        self.assertEqual(output["pool"], "namespace")
+
+    def test_forgejo_pr_builds_read_their_labels_from_the_forge(self):
+        entry = RoutingEntrypoint()
+        common = dict(self.common, FLEET_JOB_KIND="main-integration", MAIN_INTEGRATION_PRIORITY="pr",
+                      PR_SOURCE="forgejo", PR_NUMBER="5295", PRIORITY_LABEL="grh")
+        labels = "api/v1/repos/Test/code/issues/5295/labels"
+        fleet = {self.endpoint: dict(total_count=3, runners=self.guests())}
+        output, calls = entry.pick(dict(fleet=fleet, forgejo={labels: [dict(name="annals"), dict(name="grh")]}), **common)
+        self.assertEqual(json.loads(output["runner"]), dict(group="TauCetiFleet", labels=fleet_runner.PRIORITY_LABELS))
+        self.assertIn(("forgejo", labels), calls)
+        self.assertIn("PR labelled grh", entry.last_log)
+        # A Forgejo number is never looked up on GitHub.
+        self.assertFalse(any(token in ("app", "repository") for token, _ in calls))
+        for forge in ([dict(name="annals")], OSError("down")):
+            with self.subTest(forge=forge):
+                output, _ = entry.pick(dict(fleet=fleet, forgejo={labels: forge}), **common)
+                self.assertEqual(json.loads(output["runner"])["labels"], fleet_runner.MAIN_INTEGRATION_LABELS)
+        output, _ = entry.pick(dict(fleet={self.endpoint: dict(total_count=3, runners=self.guests(("pr",)))},
+                                    forgejo={labels: [dict(name="grh")]}), **common)
+        self.assertEqual(json.loads(output["runner"])["labels"], fleet_runner.MAIN_INTEGRATION_LABELS)
+
+    def test_waiting_priority_builds_count_as_fleet_pr_backlog(self):
+        priority = fleet_runner.PRIORITY_LABELS
+        # Ordinary builds see the priority builds ahead of them in the backlog.
+        entry = RoutingEntrypoint()
+        guests = self.guests()
+        shared = entry.shared(busy=20, routing_version=2, namespace_busy=0, fleet_queue_version=1,
+                              queued_fleet=[priority] * 2)
+        output, _ = entry.pick(dict(fleet={self.endpoint: dict(total_count=3, runners=guests)}, state=dict(shared=shared)),
+                               config=self.config, **self.common)
+        self.assertEqual((output["pool"], output["queued_pr"]), ("fleet", "2"))
+        guests = [LiveMembership().guest(f"{n:032x}", n) for n in range(1, 10)]
+        value = dict(queued_fleet=[set(priority)], fleet_queue_complete=True, placement_unavailable=None)
+        self.assertEqual(fleet_runner.main_integration_route([dict(total_count=9, runners=guests)], value, 3)["pool"], "busy")
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class HostedSlot(unittest.TestCase):
+    """A hosted build takes the least loaded of a few concurrency groups, never a stranded one."""
+
+    def reader(self, loads, calls=None):
+        def read(path):
+            if calls is not None:
+                calls.append(path)
+            slot = int(path.rsplit("-", 1)[1])
+            value = loads.get(slot, 0)
+            if isinstance(value, Exception):
+                raise value
+            if value == 0:
+                raise urllib.error.HTTPError(path, 404, "Not Found", {}, None)
+            return fleet_runner.APIPage(dict(total_count=value, group_members=[]), False)
+        return read
+
+    def test_candidates_start_with_the_fixed_group_and_are_distinct_and_spread(self):
+        for slots in range(1, 20):
+            for run_id in range(200):
+                candidates = fleet_runner.hosted_slot_candidates(run_id, slots)
+                self.assertEqual(candidates[0], run_id % slots)
+                self.assertEqual(len(candidates), min(3, slots))
+                self.assertEqual(len(set(candidates)), len(candidates))
+                self.assertTrue(all(0 <= c < slots for c in candidates))
+        seconds = {fleet_runner.hosted_slot_candidates(run_id, 12)[1] for run_id in range(0, 1200, 12)}
+        self.assertEqual(seconds, set(range(1, 12)))
+
+    def test_the_least_loaded_candidate_wins_and_ties_keep_the_earlier(self):
+        run_id = 46140246463
+        first, second, third = fleet_runner.hosted_slot_candidates(run_id, 12)
+        loads = {first: 28, second: 13, third: 5}
+        self.assertEqual(fleet_runner.choose_hosted_slot(self.reader(loads), "o/r", run_id, 12)[0], third)
+        loads = {first: 5, second: 5, third: 5}
+        self.assertEqual(fleet_runner.choose_hosted_slot(self.reader(loads), "o/r", run_id, 12)[0], first)
+
+    def test_an_inactive_group_is_taken_without_reading_the_rest(self):
+        run_id = 46140246463
+        first, second, _ = fleet_runner.hosted_slot_candidates(run_id, 12)
+        calls = []
+        slot, loads = fleet_runner.choose_hosted_slot(self.reader({first: 40, second: 0}, calls), "o/r", run_id, 12)
+        self.assertEqual(slot, second)
+        self.assertEqual(loads, {first: 40, second: 0})
+        self.assertEqual(calls, [f"repos/o/r/actions/concurrency_groups/tauceti-hosted-bulk-{first}",
+                                 f"repos/o/r/actions/concurrency_groups/tauceti-hosted-bulk-{second}"])
+
+    def test_an_unreadable_or_invalid_group_is_an_error(self):
+        first = fleet_runner.hosted_slot_candidates(7, 12)[0]
+        for value in (urllib.error.HTTPError("x", 403, "Forbidden", {}, None), OSError("down")):
+            with self.assertRaises(OSError):
+                fleet_runner.choose_hosted_slot(self.reader({first: value}), "o/r", 7, 12)
+        read = lambda path: fleet_runner.APIPage(dict(total_count="many"), False)
+        with self.assertRaises(fleet_runner.ObservationError):
+            fleet_runner.choose_hosted_slot(read, "o/r", 7, 12)
+
+    def test_budget_is_clamped_like_the_fixed_group(self):
+        for raw, expected in (("", 12), (None, 12), ("abc", 12), ("0", 1), ("12", 12), ("40", 19), (" 16 ", 16)):
+            self.assertEqual(fleet_runner.hosted_budget(raw), expected)
+
+    def entry(self, read=None, preflight=None, **environment):
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "output"
+            values = dict(GITHUB_REPOSITORY="Test/code", GITHUB_RUN_ID="46140246463", GITHUB_OUTPUT=str(output),
+                          GH_TOKEN="token", BUDGET="12")
+            values.update(environment)
+            with patch.dict(os.environ, values, clear=True), \
+                    patch.object(fleet_runner.GitHubRead, "preflight", preflight or (lambda self: None)), \
+                    patch.object(fleet_runner.GitHubRead, "read", lambda self, path: read(path)), \
+                    redirect_stdout(io.StringIO()) as captured:
+                fleet_runner.hosted_slot_main()
+            return output.read_text(), captured.getvalue()
+
+    def test_entrypoint_writes_the_balanced_slot(self):
+        first, second, third = fleet_runner.hosted_slot_candidates(46140246463, 12)
+        output, log = self.entry(self.reader({first: 28, second: 13, third: 5}))
+        self.assertEqual(output, f"slot={third}\n")
+        self.assertIn(f"Hosted bulk group {third} of 12", log)
+
+    def test_entrypoint_falls_back_to_the_fixed_group(self):
+        def protected(self):
+            raise fleet_runner.ObservationError("API quota reserve protected")
+        for kwargs in (dict(read=self.reader({7: OSError("down"), 1: 3, 5: 3})), dict(read=None, preflight=protected),
+                       dict(read=self.reader({}), GITHUB_REPOSITORY="bad repo")):
+            with self.subTest(kwargs=kwargs):
+                output, log = self.entry(**kwargs)
+                self.assertEqual(output, f"slot={46140246463 % 12}\n")
+                self.assertIn("using the fixed group", log)

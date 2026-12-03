@@ -145,6 +145,28 @@ class DuplicateDeclarationsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("phase audit-import", result.stdout)
 
+    def test_match_congruence_equations_are_allowed(self):
+        # Lean realizes `<matcher>.congr_eq_<i>` on demand in each module that needs it (rc1's
+        # `simp [g]` does so); naming it forces the same realization on every toolchain.
+        uses = "public theorem {} : True := by have := @g.match_1.congr_eq_1.{{0}}; trivial\n"
+        result = self.fixture({
+            "TauCeti.Base": "module\n@[expose] public def g (p : Nat × Nat) : Nat :=\n"
+                            "  match p with | (a, b) => a + b\n",
+            "TauCeti.A": "module\npublic import TauCeti.Base\n" + uses.format("usesA"),
+            "TauCeti.B": "module\npublic import TauCeti.Base\n" + uses.format("usesB"),
+        })
+        # The metadata scan accepts them; the fixture's full audit covers the import checker.
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("phase audit-import", result.stdout)
+
+    def test_user_theorem_named_like_a_match_congruence_equation_is_not_exempt(self):
+        self.assert_collision(self.fixture({
+            "TauCeti.A": "module\npublic theorem g.match_1.congr_eq_1 : True := True.intro\n",
+            "TauCeti.B": "module\npublic theorem g.match_1.congr_eq_1 : True := True.intro\n",
+            "TauCeti.Base": "module\n@[expose] public def g (p : Nat × Nat) : Nat :=\n"
+                            "  match p with | (a, b) => a + b\n",
+        }), "g.match_1.congr_eq_1")
+
     def test_user_congruence_theorem_is_not_a_generated_name_exception(self):
         self.assert_collision(self.fixture({
             "TauCeti.Base": "module\n@[expose] public def f (n : Nat) := n\n",
@@ -224,6 +246,68 @@ class DuplicateDeclarationsTest(unittest.TestCase):
             "TauCeti.A": "module\npublic import Dependency\n",
             "TauCeti.B": "module\npublic def Collision := 1\n",
         }), first="Dependency")
+
+    def test_failed_import_reports_every_collision(self):
+        # Lean's importer stops at the first incompatible constant; every collision is still
+        # reported, one parseable line each, and the audit fails (a dependency bump, batch 459).
+        for full in (False, True):
+            with self.subTest(full=full):
+                result = self.fixture({
+                    "Dependency": "module\npublic def First := 1\npublic def Second := 2\n"
+                                  "public def Third := 3\n",
+                    "TauCeti.A": "module\npublic import Dependency\n",
+                    "TauCeti.B": "module\npublic def First := true\n",
+                    "TauCeti.C": "module\npublic def Second := true\n"
+                                 "public structure Third where\n  x : Nat\n",
+                }, full=full)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("environment already contains", result.stderr)
+                lines = [line for line in result.stderr.splitlines()
+                         if line.startswith("duplicate-declarations: ")]
+                self.assertEqual(sorted(lines), [
+                    "duplicate-declarations: First is declared in both TauCeti.B and Dependency",
+                    "duplicate-declarations: Second is declared in both TauCeti.C and Dependency",
+                    "duplicate-declarations: Third is declared in both TauCeti.C and Dependency",
+                ])
+                self.assertNotIn("phase audit-axioms", result.stdout)
+                self.assertEqual("axioms were not checked" in result.stderr, full)
+
+    def test_full_audit_reports_duplicates_and_axioms(self):
+        # A duplicate does not hide the axiom findings; the audit fails after reporting both.
+        result = self.fixture({
+            "TauCeti.A": "module\npublic theorem Collision : True := True.intro\n",
+            "TauCeti.B": "module\npublic theorem Collision : True := True.intro\n",
+            "TauCeti.Orphan": "module\npublic theorem bad : False := by sorry\n",
+        }, full=True)
+        self.assert_collision(result)
+        self.assertIn("duplicate-declarations: Collision is declared in both", result.stderr)
+        self.assertIn("phase audit-axioms", result.stdout)
+        self.assertIn("bad → [sorryAx]", result.stderr)
+
+    def test_failed_import_reports_collisions_without_source_ranges(self):
+        # Declarations a metaprogram adds have no source range and are still reported,
+        # including a name that looks like a reserved equation.
+        def module(imports, body, name, ty):
+            return ("module\npublic import Lean\n" + imports + body
+                    + "open Lean Elab Command in\nrun_cmd liftTermElabM <| addDecl <| .axiomDecl "
+                    + f"{{ name := `{name}, levelParams := [], type := mkConst ``{ty}, "
+                    + "isUnsafe := false }\n")
+        base = "public import TauCeti.Base\n"
+        result = self.fixture({
+            "TauCeti.Base": "module\n@[expose] public def f (n : Nat) := n\n",
+            "TauCeti.A": module("", "public def Clash := 1\n", "Hidden", "Nat"),
+            "TauCeti.B": module("", "public def Clash := true\n", "Hidden", "Bool"),
+            "TauCeti.C": module(base, "", "f.eq_1", "Nat"),
+            "TauCeti.D": module(base, "", "f.eq_1", "Bool"),
+        }, full=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        lines = [line for line in result.stderr.splitlines()
+                 if line.startswith("duplicate-declarations: ")]
+        # The driver names the two modules in the order its directory listing met them.
+        for name in ("Clash", "Hidden"):
+            both = f"duplicate-declarations: {name} is declared in both "
+            self.assertTrue({both + "TauCeti.A and TauCeti.B", both + "TauCeti.B and TauCeti.A"}
+                            & set(lines), lines)
 
     def test_dependency_only_collision_is_out_of_scope(self):
         result = self.fixture({

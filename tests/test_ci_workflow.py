@@ -24,6 +24,27 @@ def shell_for(name, workflow=WORKFLOW):
     return "\n".join(line[10:] for line in lines[run + 1 : end]) + "\n"
 
 
+def env_for(name, values, workflow=WORKFLOW):
+    """The step's (and its job's) environment, each `${{ expr }}` value taken from `values`.
+
+    An expression missing from `values` evaluates to the empty string, as an unset output does.
+    """
+    jobs = yaml.safe_load(workflow.read_text())["jobs"]
+    for job in jobs.values():
+        for step in job.get("steps", []):
+            if step.get("name") == name:
+                merged = {**job.get("env", {}), **step.get("env", {})}
+                result = {}
+                for key, value in merged.items():
+                    match = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", str(value))
+                    if match is None:
+                        result[key] = str(value)
+                    else:
+                        result[key] = values.get(match[1], "")
+                return result
+    raise KeyError(name)
+
+
 class WorkflowIdentityTests(unittest.TestCase):
     def test_failed_batch_reports_without_waiting_for_a_finalizer(self):
         report = shell_for("Report build and bump-guard statuses to the PR head commit")
@@ -32,7 +53,7 @@ class WorkflowIdentityTests(unittest.TestCase):
         for batch in ("true", "false"):
             for state in ("failure", "success"):
                 with self.subTest(batch=batch, state=state):
-                    shell = block.replace("${{ env.IS_BATCH }}", batch)
+                    shell = block
                     result = subprocess.run(
                         [
                             "bash",
@@ -45,6 +66,7 @@ class WorkflowIdentityTests(unittest.TestCase):
                         ],
                         capture_output=True,
                         text=True,
+                        env={**os.environ, "IS_BATCH": batch},
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
                     expected = "" if batch == "true" and state == "success" else f"build={state}\n"
@@ -53,7 +75,7 @@ class WorkflowIdentityTests(unittest.TestCase):
     def test_required_batch_status_failure_remains_visible_to_retry_workflow(self):
         report = shell_for("Report build and bump-guard statuses to the PR head commit")
         start = report.index('if [ "${SOURCE_CANDIDATE:-false}" != true ]; then\n  # Scope')
-        tail = report[start:].replace("${{ env.IS_BATCH }}", "true")
+        tail = report[start:]
         self.assertIn("CI_STATUS_MAX_WAIT=600", tail)
         with tempfile.TemporaryDirectory() as directory:
             executable = Path(directory) / "python3"
@@ -64,6 +86,7 @@ class WorkflowIdentityTests(unittest.TestCase):
                     os.environ,
                     PATH=directory + os.pathsep + os.environ["PATH"],
                     STATUS_RC=str(rc),
+                    IS_BATCH="true",
                     RUNNER_TEMP=directory,
                     SOURCE_CANDIDATE="false",
                 )
@@ -79,7 +102,7 @@ class WorkflowIdentityTests(unittest.TestCase):
         self.assertIn("workflow_run.conclusion == 'success'", trigger)
         self.assertIn("startsWith(github.event.workflow_run.display_title, 'bors branch=')", trigger)
 
-    def resolve(self, event, *, git_fails=False, requested_pr="123"):
+    def resolve(self, event, *, git_fails=False, requested_pr="123", overrides=None):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
@@ -112,8 +135,12 @@ else:
             "github.event.pull_request.base.ref": "main",
             "github.event.pull_request.user.login": "author",
             "inputs.lean_root": "Project",
+            "inputs.roadmap_dir": "ProjectRoadmap",
+            **(overrides or {}),
         }
-        shell = re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda m: values[m[1]], shell_for("Resolve PR head"))
+        shell = shell_for("Resolve PR head")
+        self.assertNotIn("${{", shell)
+        step_env = env_for("Resolve PR head", values)
         output, environment = root / "output", root / "environment"
         result = subprocess.run(
             ["bash", "-euo", "pipefail", "-c", shell],
@@ -122,6 +149,7 @@ else:
             capture_output=True,
             env={
                 **os.environ,
+                **step_env,
                 "GITHUB_OUTPUT": str(output),
                 "GITHUB_ENV": str(environment),
                 "RUNNER_TEMP": str(root),
@@ -185,7 +213,7 @@ else:
         self.assertIn("exec python3 gate/scripts/ci_checkout.py fetch", shell)
         self.assertNotIn("$(python3", shell)
         report = shell_for("Report build and bump-guard statuses to the PR head commit")
-        self.assertLess(report.index("steps.source_fetch.outcome"), report.index('elif [ "$identity_ok" != 1 ]'))
+        self.assertLess(report.index("$SOURCE_FETCH_OUTCOME"), report.index('elif [ "$identity_ok" != 1 ]'))
         for failed in (False, True):
             with self.subTest(failed=failed), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -227,13 +255,15 @@ else:
 
     def test_all_sandboxes_mount_source_objects_for_frozen_and_ordinary_candidates(self):
         steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["sandboxed-build"]["steps"]
-        build = next(s["run"] for s in steps if s.get("id") == "build")
+        phases = {s["run"] for s in steps if "SANDBOX_PHASE" in s.get("env", {})}
+        self.assertEqual(len(phases), 1)
+        (build,) = phases
         probes = [s["run"] for s in steps if "probe_mounts=(" in s.get("run", "")]
         self.assertEqual(len(probes), 2)
         for batch in ("true", "false"):
             for text, name, end in [
                 (build, "object_mounts", "progress_observer=()"),
-                *((probe, "probe_mounts", "env -i /usr/bin/bwrap") for probe in probes),
+                *((probe, "probe_mounts", "# Sandbox output is candidate output") for probe in probes),
             ]:
                 with self.subTest(batch=batch, name=name), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
@@ -247,7 +277,7 @@ else:
                     # YAML has already removed indentation from the shell body.
                     stop = text.find(end.strip(), start)
                     self.assertGreater(stop, start)
-                    snippet = text[start:stop].replace("${{ env.IS_BATCH }}", batch)
+                    snippet = text[start:stop]
                     snippet += f'\nprintf "%s\\0" "${{{name}[@]}}"\n'
                     result = subprocess.run(
                         ["bash", "-euo", "pipefail", "-c", snippet],
@@ -255,6 +285,7 @@ else:
                         env={
                             **os.environ,
                             "CI_SOURCE_OBJECTS": str(root / ".ci-source.git/objects"),
+                            "IS_BATCH": batch,
                             "CI_RESOURCE_EXPERIMENT": "0",
                             "RUNNER_TEMP": str(root),
                             "BASE_SHIM_REGISTRY": "",
@@ -394,7 +425,7 @@ else:
         self.assertNotIn("TOOLS_CI_REVISION", source)
         self.assertIn("uses: ./.tauceti-tools/.github/actions/ci-credentials", source)
         self.assertNotIn("gh api", source)
-        self.assertIn("runs-on: ubuntu-24.04", source)
+        self.assertIn("inputs.source_candidate_enabled && fromJSON(inputs.source_candidate_control_runner)", source)
         retry = (ROOT / "tauceti_tools/assets/project/.github/workflows/retry-ci-status.yml").read_text()
         self.assertIn("workflows: [pr-build]", retry)
         self.assertIn("__TOOLS_REPO__/.github/workflows/retry-ci-status.yml@__TOOLS_REF__", retry)
@@ -440,6 +471,106 @@ class DotContextProducerTests(unittest.TestCase):
         self.assertNotIn("Save main's dot-notation parsing context", WORKFLOW.read_text())
 
 
+class UntrustedValueTests(unittest.TestCase):
+    """Scripts never paste expressions into shell, and candidate output cannot issue workflow commands."""
+
+    FILES = sorted(
+        [
+            *(ROOT / ".github/workflows").glob("*.yml"),
+            *(ROOT / ".github/actions").glob("*/action.yml"),
+            *(ROOT / "tauceti_tools/assets/project/.github/workflows").glob("*.yml"),
+        ]
+    )
+
+    def runs(self, path):
+        document = yaml.safe_load(path.read_text())
+        steps = [step for job in (document.get("jobs") or {}).values() for step in job.get("steps", [])]
+        steps += (document.get("runs") or {}).get("steps", [])
+        return [(step.get("id") or step.get("name"), step["run"]) for step in steps if "run" in step]
+
+    def test_no_run_script_contains_an_expression(self):
+        self.assertTrue(self.FILES)
+        for path in self.FILES:
+            for name, run in self.runs(path):
+                with self.subTest(file=path.name, step=name):
+                    self.assertNotIn("${{", run)
+
+    def test_candidate_output_runs_without_workflow_commands(self):
+        steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["sandboxed-build"]["steps"]
+        wrapper = "bash gate/scripts/without-workflow-commands.sh "
+        # Every sandbox that mounts the candidate tree.
+        sandboxes = [s for s in steps if "env -i /usr/bin/bwrap" in s.get("run", "")
+                     and '--ro-bind "$PWD/pr" "$PWD/pr"' in s["run"]]
+        self.assertEqual(len({s["run"] for s in sandboxes}), 3)
+        for step in sandboxes:
+            with self.subTest(step=step.get("id")):
+                run = step["run"]
+                self.assertRegex(run, re.escape(wrapper) + r'(?:"\$\{time_limit\[@\]\}" .*)?env -i /usr/bin/bwrap')
+        # Host steps that print candidate text or read what the sandbox wrote.
+        for name, command in (
+            ("Scope guard", "cat \"$RUNNER_TEMP/scope-files\""),
+            ("Import-boundary guard", "grep -rIn"),
+            ("Reject option overrides", "python3 gate/scripts/check_source_options.py"),
+            ("Preflight exact-candidate import headers", "python3 gate/scripts/check-imports.py"),
+            ("Dot-notation namespace lint", "python3 gate/scripts/lint-dot-notation.py"),
+            ("Attest exact-head Lake configuration", "bash gate/scripts/attest-pr-config.sh"),
+            ("Attest integrated Lake configuration", "bash gate/scripts/attest-pr-config.sh"),
+            ("Decide the environment-lint scope", "bash gate/scripts/lint-scope.sh"),
+            ("Prepare merge-group cache artifact metadata", "python3 gate/scripts/lake_cache_publish.py stage"),
+            ("Prepare merge-group cache artifact metadata", "python3 gate/scripts/lake_cache_publish.py split"),
+            ("Summarise CI telemetry", "python3 gate/scripts/ci_telemetry.py"),
+            ("Prepare raw failure logs", "python3 gate/scripts/ci_failure_logs.py"),
+        ):
+            with self.subTest(step=name, command=command):
+                (run,) = [s["run"] for s in steps if s.get("name", "").startswith(name)]
+                self.assertIn(wrapper + command, run)
+        self.assertNotIn("stop-commands", WORKFLOW.read_text())
+
+    def test_wrapper_stops_commands_for_both_streams_and_keeps_the_status(self):
+        script = ROOT / "tauceti_tools/assets/scripts/without-workflow-commands.sh"
+        result = subprocess.run(
+            ["bash", str(script), "bash", "-c", 'echo "::set-output name=x::y"; echo "##[add-mask]z" >&2; exit 3'],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 3)
+        self.assertEqual(result.stderr, "")
+        lines = result.stdout.splitlines()
+        token = lines[0].removeprefix("::stop-commands::")
+        self.assertRegex(token, r"^[0-9a-f]{32}$")
+        self.assertEqual(lines[1:], ["::set-output name=x::y", "##[add-mask]z", f"::{token}::"])
+        self.assertNotIn(token, os.environ.values())
+
+    def test_thread_exhaustion_verdict_is_a_host_file_not_a_step_output(self):
+        text = WORKFLOW.read_text()
+        self.assertNotIn("outputs.infra", text)
+        self.assertNotIn("infra=thread-exhaustion", text)
+        report = shell_for("Report build and bump-guard statuses to the PR head commit")
+        self.assertIn('[ -s "$RUNNER_TEMP/thread-exhaustion" ]', report)
+        (build,) = {s["run"] for s in yaml.safe_load(text)["jobs"]["sandboxed-build"]["steps"]
+                    if "SANDBOX_PHASE" in s.get("env", {})}
+        self.assertIn('echo thread-exhaustion > "$threads_marker"', build)
+
+    def test_resolved_identifiers_are_checked_before_they_become_outputs(self):
+        for field, value, output in (
+            ("github.event.pull_request.head.repo.full_name", "fork/x;id", "repo"),
+            ("github.event.pull_request.base.ref", "main..x", "base_ref"),
+            ("github.event.pull_request.user.login", "a'b", "author"),
+            ("github.event.pull_request.number", "1 2", "num"),
+        ):
+            with self.subTest(field=field):
+                result, calls, outputs = WorkflowIdentityTests.resolve(
+                    self, "pull_request_target", overrides={field: value})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(calls, [])
+                self.assertEqual(outputs[output], "")
+                self.assertEqual(outputs["status_sha"], "a" * 40)
+        # Git accepts shell syntax in branch names; it stays inert text.
+        result, _, outputs = WorkflowIdentityTests.resolve(
+            self, "pull_request_target", overrides={"github.event.pull_request.base.ref": "main$(id)`id`;x"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(outputs["base_ref"], "main$(id)`id`;x")
+
+
 class PreflightScopeTests(unittest.TestCase):
     def test_pr_scope_and_full_gate_fallbacks(self):
         for batch, bump, scoped, unmatched in [
@@ -458,9 +589,7 @@ class PreflightScopeTests(unittest.TestCase):
                     if unmatched is not None:
                         (root / "unmatched.txt").write_text(unmatched)
                     envfile = root / "env"
-                    shell = shell_for("Decide the audit scope").replace(
-                        "${{ env.IS_BATCH }}", "true" if batch else "false"
-                    )
+                    shell = shell_for("Decide the audit scope")
                     out = subprocess.run(
                         ["bash", "-euo", "pipefail", "-c", shell],
                         text=True,
@@ -468,6 +597,7 @@ class PreflightScopeTests(unittest.TestCase):
                         env={
                             **os.environ,
                             "GITHUB_ENV": str(envfile),
+                            "IS_BATCH": "true" if batch else "false",
                             "LINT_SCOPE_DIR": str(root),
                             "LINT_ONLY_MODULES": str(modules) if scoped else "",
                             "BUMP": "1" if bump else "0",
@@ -482,6 +612,162 @@ class PreflightScopeTests(unittest.TestCase):
                     # Preserve the inventory for staging's downstream driver and
                     # advisory declaration-name records, even when preflight is disabled.
                     self.assertNotIn("LINT_ONLY_MODULES", values)
+
+
+
+def evaluate(expression, context):
+    """Evaluate a GitHub Actions expression built from `==`, `!=`, `&&`, `||`, `!`, string literals
+    and dotted context names, with GitHub's value-returning `&&`/`||` and case-insensitive `==`."""
+
+    class Text(str):
+        def __eq__(self, other):
+            return str(self).lower() == str(other).lower()
+
+        def __ne__(self, other):
+            return not self == other
+
+        __hash__ = str.__hash__
+
+    names = {}
+
+    def name(match):
+        key = f"_v{len(names)}"
+        names[key] = Text(context.get(match[0], ""))
+        return key
+
+    python = re.sub(r"'([^']*)'", lambda m: f"Text({m[1]!r})", expression)
+    python = re.sub(r"(?<![\w.'])(github|inputs|vars|needs|steps|env)\.[\w.-]+", name, python)
+    python = python.replace("&&", " and ").replace("||", " or ")
+    python = re.sub(r"!(?!=)", " not ", python)
+    return eval(python, {"Text": Text, **names})  # noqa: S307 - trusted workflow text
+
+
+class PickerJobKindTests(unittest.TestCase):
+    """A dispatched PR build routes through the Fleet PR picker like a pull_request_target build."""
+
+    def setUp(self):
+        job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["pick-runner"]
+        step = next(s for s in job["steps"] if s.get("id") == "pick")
+        self.kind = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", step["env"]["FLEET_JOB_KIND"])[1]
+        self.runs_on = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", job["runs-on"])[1]
+
+    def classify(self, **context):
+        kind = evaluate(self.kind, context)
+        # The picker's own runner: the control runner, the Fleet PR runner, or GitHub-hosted.
+        control = evaluate(self.runs_on.replace("fromJSON(inputs.control_runner)", "'control'")
+                           .replace("fromJSON(inputs.fleet_pr_runner)", "'fleet'"), context)
+        return kind, control
+
+    def test_a_recovery_or_manual_dispatch_of_a_pr_is_a_pr_job(self):
+        dispatch = {"github.event_name": "workflow_dispatch", "inputs.pr": "7"}
+        # Its picker keeps the Fleet PR runner, which PICKER_GITHUB_FALLBACK can send to hosted.
+        self.assertEqual(self.classify(**dispatch, **{"vars.FLEET_CI_ENABLED": "true"}), ("pr", "fleet"))
+        self.assertEqual(self.classify(**dispatch, **{"vars.FLEET_CI_ENABLED": "true",
+                                                      "vars.PICKER_GITHUB_FALLBACK": "true"}),
+                         ("pr", "ubuntu-24.04"))
+
+    def test_a_label_dispatch_and_a_pull_request_event_stay_pr_jobs(self):
+        self.assertEqual(self.classify(**{"github.event_name": "workflow_dispatch", "inputs.pr": "7",
+                                          "inputs.label_head": "a" * 40}), ("pr", "control"))
+        self.assertEqual(self.classify(**{"github.event_name": "pull_request_target"}), ("pr", "control"))
+
+    def test_other_events_keep_their_kinds(self):
+        self.assertEqual(self.classify(**{"github.event_name": "merge_group"})[0], "other")
+        self.assertEqual(self.classify(**{"github.event_name": "workflow_dispatch"})[0], "other")
+        self.assertEqual(self.classify(**{"github.event_name": "repository_dispatch",
+                                          "github.event.action": "tauceti-bors-staging"})[0], "staging")
+        self.assertEqual(self.classify(**{"github.event_name": "repository_dispatch",
+                                          "github.event.action": "tauceti-main-integration"})[0], "main-integration")
+
+
+# Each runner setup step's id, and the name the classifier gives it when it fails.
+SETUP_STEPS = {
+    "install_elan": "elan install",
+    "install_bwrap": "bubblewrap install",
+    "lean_toolchain": "Lean toolchain install",
+    "watchdog_toolchain": "watchdog toolchain",
+    "mathlib_ltars": "Mathlib cache restore",
+    "mathlib_fetch": "Mathlib fetch",
+    "root_cache": "Lake cache fetch",
+}
+CLASSIFIER = "Name the runner setup step that failed, if any"
+
+
+class SetupFailureTests(unittest.TestCase):
+    """A failed runner setup step is reported as infrastructure, never as the candidate's failure."""
+
+    def setUp(self):
+        self.steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["sandboxed-build"]["steps"]
+        self.index = {step.get("id") or step["name"]: i for i, step in enumerate(self.steps)}
+
+    def test_the_classifier_runs_after_every_setup_step_and_before_the_build(self):
+        classifier = self.index[CLASSIFIER]
+        self.assertTrue(all(self.index[step] < classifier for step in SETUP_STEPS))
+        self.assertLess(classifier, self.index["sandbox_build"])
+        self.assertTrue(self.steps[classifier]["if"].startswith("${{ always() "))
+
+    def test_the_classifier_names_the_failed_step(self):
+        expression = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", self.steps[self.index[CLASSIFIER]]["env"]["FAILED_SETUP"])[1]
+        for failed, label in SETUP_STEPS.items():
+            with self.subTest(failed=failed):
+                # A failed step skips every later one.
+                order = list(SETUP_STEPS)
+                outcomes = {f"steps.{step}.outcome": "success" if order.index(step) < order.index(failed) else "skipped"
+                            for step in order}
+                outcomes[f"steps.{failed}.outcome"] = "failure"
+                self.assertEqual(evaluate(expression, outcomes), label)
+        self.assertEqual(evaluate(expression, {f"steps.{step}.outcome": "success" for step in SETUP_STEPS}), "")
+
+    def test_the_shim_probe_is_skipped_after_a_setup_failure(self):
+        # It runs `lake` under bwrap, so without them it exits 127 and reads as a probe failure.
+        self.assertIn("&& !env.SETUP_FAILED }}", self.steps[self.index["shim_expiry"]]["if"])
+
+    def verdict(self, identity_ok, **env):
+        report = shell_for("Report build and bump-guard statuses to the PR head commit")
+        chain = report[report.index("source_check=success\n") : report.index("# Say whether the build started")]
+        result = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", f"identity_ok={identity_ok}\n{chain}echo \"$state|$desc\""],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "SOURCE_FETCH_OUTCOME": "success", "IMPORT_HEADERS_OUTCOME": "", "DOT_NOTATION_OUTCOME": "",
+                 "SANDBOX_BUILD_OUTCOME": "", "BUILD_OUTCOME": "", "SHIM_COVERAGE_OUTCOME": "success",
+                 "SHIM_EXPIRY_OUTCOME": "", "IS_BATCH": "false", **env},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return tuple(result.stdout.strip().split("|", 1))
+
+    def test_a_pr_gets_the_failure_ci_recovery_retries_once(self):
+        from tauceti_tools.self_tested import INFRASTRUCTURE_DESCRIPTIONS, SETUP_DESCRIPTION
+        self.assertIn(SETUP_DESCRIPTION, INFRASTRUCTURE_DESCRIPTIONS)
+        # elan and bwrap install before the tested identity is recorded; the cache fetches after.
+        for identity_ok, failed in ((0, "elan install"), (1, "Mathlib fetch")):
+            with self.subTest(failed=failed):
+                self.assertEqual(self.verdict(identity_ok, SETUP_FAILED=failed), ("failure", SETUP_DESCRIPTION))
+
+    def test_a_batch_gets_a_terminal_failure_naming_the_step(self):
+        from tauceti_tools.self_tested import INFRASTRUCTURE_DESCRIPTIONS
+        state, desc = self.verdict(1, SETUP_FAILED="Mathlib fetch", IS_BATCH="true")
+        self.assertEqual((state, desc), ("failure", "build not run \u2014 runner setup failed (Mathlib fetch)"))
+        self.assertFalse(desc.startswith(INFRASTRUCTURE_DESCRIPTIONS))
+
+    def test_a_candidate_rejected_before_the_setup_failure_keeps_its_verdict(self):
+        # The source guards and the shim metadata check run before the toolchain and cache downloads.
+        for failed in ("Lean toolchain install", "Mathlib fetch", "Lake cache fetch"):
+            with self.subTest(failed=failed):
+                self.assertEqual(self.verdict(1, SETUP_FAILED=failed, SHIM_COVERAGE_OUTCOME="failure"),
+                                 ("failure", "shim expiry metadata invalid \u2014 see failed checker step"))
+                self.assertEqual(self.verdict(1, SETUP_FAILED=failed, SHIM_COVERAGE_RC="1"),
+                                 ("failure", "shim expiry metadata invalid \u2014 see failed checker step"))
+                self.assertEqual(self.verdict(1, SETUP_FAILED=failed, SOURCE_REJECTED="1"),
+                                 ("failure", "a pre-build source check failed; see the failed guard step"))
+                self.assertEqual(self.verdict(1, SETUP_FAILED=failed, SOURCE_REJECTED="1", IS_BATCH="true"),
+                                 ("failure", "a pre-build source check failed; see the failed guard step"))
+
+    def test_without_a_setup_failure_the_verdicts_are_unchanged(self):
+        from tauceti_tools.self_tested import CUT_OFF_DESCRIPTION
+        self.assertEqual(self.verdict(0), ("failure", CUT_OFF_DESCRIPTION))
+        self.assertEqual(self.verdict(1, SHIM_EXPIRY_OUTCOME="failure"),
+                         ("failure", "shim expiry probe failed \u2014 see failed checker step"))
 
 
 if __name__ == "__main__":

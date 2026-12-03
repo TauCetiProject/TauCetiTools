@@ -42,6 +42,12 @@ class ReviewSources(unittest.TestCase):
         self.api._token = "two-token"
         self.assertNotEqual(first.cache_key, old)
 
+    def test_review_leases_may_take_ninety_seconds_to_acquire(self):
+        source = ForgejoReviewSource(self.identity, self.api)
+        with patch("tauceti_tools.claims.ForgejoGitClaim") as claim:
+            source.claim(12, "a" * 40, "worker-nonce", 1800)
+        self.assertEqual(claim.call_args.kwargs["acquire_timeout"], 90)
+
     def test_status_observations_do_not_supply_execution_authority(self):
         self.api.pull.return_value = dict(head=dict(sha="a" * 40))
         source = ForgejoReviewSource(self.identity, self.api)

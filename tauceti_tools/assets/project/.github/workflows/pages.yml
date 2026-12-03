@@ -233,7 +233,7 @@ jobs:
           # Reads the restored snapshot and overwrites it with the new one. The generator loads
           # it fully before writing anything, so naming one path for both is safe.
           python3 scripts/pr_stats_graphs.py \
-            --repo "${{ github.repository }}" \
+            --repo "$GITHUB_REPOSITORY" \
             --roadmap-dir /tmp/roadmap \
             --out-dir web/static_files \
             --since-data "$RUNNER_TEMP/pr-snapshot.json" \
@@ -293,9 +293,10 @@ jobs:
       - name: Derive pipeline health from the same snapshot
         env:
           GH_TOKEN: ${{ github.token }}
+          MERGE_POLICY_OUTCOME: ${{ steps.merge-policy.outcome }}
         working-directory: ${{ github.workspace }}
         run: |
-          if [ "${{ steps.merge-policy.outcome }}" != "success" ]; then
+          if [ "$MERGE_POLICY_OUTCOME" != "success" ]; then
             echo "::warning::merge policy unavailable; publishing unverified readiness"
             echo "merge readiness policy" >> "$RUNNER_TEMP/data-failures"
           fi
@@ -337,7 +338,7 @@ jobs:
           fi
           python3 scripts/roadmap_progress.py \
             --roadmap-dir /tmp/roadmap \
-            --repo "${{ github.repository }}" \
+            --repo "$GITHUB_REPOSITORY" \
             "${data_arg[@]}" \
             --out web/static_files/progress.json \
           || {
@@ -860,8 +861,7 @@ jobs:
   # that a GitHub hiccup costs a stale chart rather than a whole missed site publish. What was
   # missing is the other half. A warning annotation notifies nobody, so the PR-statistics step
   # failed on every run for two days, pipeline-health.json was never published at all, and every
-  # run was green. Running after `deploy` keeps the site publishing while making the run red, and
-  # a red scheduled run is what stuck_alerts.py's failing-scheduler detector watches for.
+  # run was green. Running after `deploy` keeps the site publishing while making the run red.
   # Data can go stale two independent ways, and this job reports both. A generator can fail, which
   # is what it was originally written for. Or every generator can succeed and the results never get
   # published, which is what happened across 2026-09-22: pipeline-health.json was derived cleanly on

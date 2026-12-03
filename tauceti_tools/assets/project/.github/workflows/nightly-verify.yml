@@ -38,7 +38,7 @@ name: Nightly verification
 
 on:
   schedule:
-  - cron: "25 15 * * *"   # daily, offset from stuck-alerts (:50), merge-sweep (:40), housekeeping (:20)
+  - cron: "25 15 * * *"   # daily, offset from merge-sweep (:40) and housekeeping (:20)
   workflow_dispatch: {}
 
 permissions:
@@ -73,23 +73,8 @@ jobs:
   verify:
     needs: pick-runner
     if: ${{ !cancelled() && github.repository == 'TauCetiProject/TauCeti' }}
-    # `container.privileged` is required and documented by Namespace for this case: without it
-    # the job container's seccomp profile denies `pivot_root`, and bwrap cannot build its sandbox
-    # at all, for root as well as for the job user. The `-with-features` suffix on the machine
-    # label is what makes the feature label apply.
-    #
-    # Both the provisioning and the feature are per-organisation configuration. A job whose
-    # labels this organisation does not serve is not rejected: it sits queued with an empty
-    # runner name until it expires, taking the required builds with it. Before changing these
-    # labels, confirm them in the organisation that will run the job.
-    #
-    # The pick-runner job chooses between GitHub and Namespace; see pick-runner.yml. Anything but
-    # an explicit `true` from it, including a picker that failed or never ran, means Namespace.
-    runs-on: >-
-      ${{ needs.pick-runner.outputs.github == 'true' && 'ubuntu-24.04' || fromJSON('[
-        "nscloud-ubuntu-24.04-amd64-8x16-with-features",
-        "namespace-features:container.privileged=true"
-      ]') }}
+    # Use a fresh GitHub-hosted runner for the reference build.
+    runs-on: ubuntu-24.04
     # The from-scratch build alone ran about 49 minutes as ci.yml's Build step before #3715, and the
     # cache-restored build adds roughly 15. Generous headroom, but bounded; a run that hits this
     # still reports, because the report job keys off the job result.
@@ -407,12 +392,15 @@ jobs:
       # next step, which is why this is a step of its own.
       - name: Confirm the reference workspace really restored from the cache
         id: restored
+        env:
+          CACHE_ENABLED: ${{ steps.refcfg.outputs.enabled }}
+          RESTORE_OUTCOME: ${{ steps.restore.outcome }}
         run: |
           set -euo pipefail
-          if [ "${{ steps.refcfg.outputs.enabled }}" != "true" ]; then
+          if [ "$CACHE_ENABLED" != "true" ]; then
             echo "restored=false" >> "$GITHUB_OUTPUT"
             echo "why=the Lake cache endpoints are not configured" >> "$GITHUB_OUTPUT"
-          elif [ "${{ steps.restore.outcome }}" != "success" ]; then
+          elif [ "$RESTORE_OUTCOME" != "success" ]; then
             # `outcome` is the pre-continue-on-error result. Without this, a fetch that died
             # after leaving a partial cache but before writing its fallback flags would look
             # like a successful restore, and Lake rebuilding the gaps would look like agreement.
@@ -456,6 +444,13 @@ jobs:
           # would let candidate code drop a `lake` or `bash` earlier on PATH than the real one and
           # have the later audits run it. The explicit PATH below is the other half of that: it
           # never contains a directory the sandbox can write.
+          # Code the restored artifacts run can print anything: no workflow commands until it exits.
+          # The runner reads stderr separately from stdout, so join them to keep the order.
+          exec 2>&1
+          stop_token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+          [[ "$stop_token" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::could not draw a stop-commands token"; exit 1; }
+          echo "::stop-commands::$stop_token"
+          rc=0
           env -i /usr/bin/bwrap --tmpfs / \
             --ro-bind /usr /usr --ro-bind /etc /etc \
             --symlink usr/bin /bin --symlink usr/sbin /sbin \
@@ -473,7 +468,9 @@ jobs:
             --chdir "$PWD/reference" \
             --unshare-user --unshare-ipc --unshare-pid --unshare-net --unshare-uts \
             --unshare-cgroup --disable-userns --die-with-parent --new-session \
-            -- bash -euo pipefail -c 'export TMPDIR="$PWD/.lake/tmp" && exec lake build'
+            -- bash -euo pipefail -c 'export TMPDIR="$PWD/.lake/tmp" && exec lake build' || rc=$?
+          echo "::$stop_token::"
+          exit "$rc"
 
       # Outside the sandbox: the digests must be taken by code the build could not touch.
       - name: Record what the cache-restored build produced
@@ -485,24 +482,30 @@ jobs:
       - name: Compare the two builds
         id: compare
         if: ${{ !cancelled() }}
+        env:
+          RESTORED: ${{ steps.restored.outputs.restored }}
+          RESTORED_WHY: ${{ steps.restored.outputs.why }}
+          REFERENCE_BUILD_OUTCOME: ${{ steps.reference_build.outcome }}
         run: |
           set -euo pipefail
-          if [ "${{ steps.restored.outputs.restored }}" != "true" ]; then
+          if [ "$RESTORED" != "true" ]; then
             {
               echo "status=inconclusive"
-              echo "detail=nothing was compared: ${{ steps.restored.outputs.why }}"
+              echo "detail=nothing was compared: $RESTORED_WHY"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [ "${{ steps.reference_build.outcome }}" != "success" ]; then
+          if [ "$REFERENCE_BUILD_OUTCOME" != "success" ]; then
             {
               echo "status=inconclusive"
               echo "detail=the cache-restored build failed, which is itself what a poisoned or incomplete artifact looks like"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # The cache-restored tree is passed so a differing .olean.private can be checked against
+          # its Lake trace and decoded; the script only reads it.
           python3 fresh/scripts/compare-build-outputs.py compare \
-            "$RUNNER_TEMP/clean-manifest.txt" "$RUNNER_TEMP/cached-manifest.txt"
+            "$RUNNER_TEMP/clean-manifest.txt" "$RUNNER_TEMP/cached-manifest.txt" reference/.lake/build
 
   # Reporting is a separate job on a fresh runner with no checkout, so the Zulip credential never
   # shares a machine with repository code, a cache-restored olean, or anything either could have
@@ -526,8 +529,7 @@ jobs:
           ZULIP_EMAIL: ${{ secrets.ZULIP_EMAIL }}
           ZULIP_SITE: https://leanprover.zulipchat.com
           ZULIP_CHANNEL: Tau Ceti
-          # A topic of its own, not "Stuck PRs": stuck_alerts.py reconciles that topic by marker and
-          # edits messages it recognises, so an unrelated post would sit inside its bookkeeping.
+          # A topic of its own, so these posts stay together and apart from other announcements.
           ZULIP_TOPIC: Nightly verification
           RESULT: ${{ needs.verify.result }}
           SHA: ${{ needs.verify.outputs.sha }}

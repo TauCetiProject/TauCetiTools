@@ -3,7 +3,7 @@
 
 Temporary workaround for https://github.com/leanprover/lean4/pull/15868.
 Native Lake remains responsible for input/output validity and publication. Retain
-the original archive beside each module so the final native output map reuses it
+the original archive at each module's `ltarFile` so the final native output map reuses it
 without repacking. Run inside the offline PR sandbox before library code.
 """
 
@@ -47,19 +47,67 @@ def layout(project):
         raise ValueError("unsupported Lake layout")
 
 
+HASHER = Path(__file__).resolve().parent / "CacheHash.lean"
+# Lake's module trace output keys (`ModuleOutputDescrs.toJson`) and their extensions.
+DESCRIPTORS = {"o": ("olean", "olean.server", "olean.private"), "i": ("ilean",),
+               "rs": ("ir.sig",), "r": ("ir",), "c": ("c",), "b": ("bc",)}
+PREFERRED = "repair-revisions"
+UNRANKED = 1 << 30
+# The oldest ilean format whose "module" field this script relies on.
+ILEAN_VERSION = 5
+
+
+def preferred_inputs(project):
+    """Rank input hashes by the candidate revisions repair-cache-get.sh fetched.
+
+    ``.lake/cache/repair-revisions`` lists those revisions, the candidate's own
+    tip first; each names a native revision map ``revisions/TauCeti/<rev>.jsonl``
+    of ``[input hash, archive]`` rows. A record from an earlier revision ranks
+    first. Without the list every record ranks equally, as before.
+    """
+    cache = project / ".lake/cache"
+    try:
+        revisions = (cache / PREFERRED).read_text().split()
+    except OSError:
+        return {}
+    ranks = {}
+    for rank, revision in enumerate(revisions):
+        if not re.fullmatch(r"[0-9a-f]{40}", revision):
+            continue
+        try:
+            lines = regular(cache / "revisions/TauCeti" / (revision + ".jsonl")).read_text().splitlines()
+        except (OSError, ValueError):
+            continue
+        for line in lines[1:]:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, list) and row and isinstance(row[0], str) and HASH.fullmatch(row[0]):
+                ranks.setdefault(row[0], rank)
+    return ranks
+
+
 def selected_records(project):
     """Read native archive-only selections and retain original mapping bytes.
 
-    Reject unsupported schemas and unsafe archive names. Prepare the first
-    selection for each archive; every alternative mapping stays available to Lake.
+    Reject unsupported schemas and unsafe archive names. Prepare one selection
+    for each archive and module; every alternative mapping stays available to Lake.
     This reads existing native selections; it does not select another ancestor.
     """
     outputs = project / ".lake/cache/outputs/TauCeti"
     artifacts = project / ".lake/cache/artifacts"
     records, archives = [], set()
-    # Base-cache records arrive before repair history. Prefer them for unchanged
-    # modules; this affects speed only, since Lake still selects the current input.
-    paths = sorted(outputs.glob("*.json"), key=lambda path: (path.stat().st_mtime_ns, path.name))
+    # An archive carries no input hash: extraction stamps the selected record's
+    # hash into the trace, and Lake restores the module again, one leantar per
+    # module, when that hash is not the current input. Archives are shared by
+    # every input whose outputs are byte-identical, so the record chosen for a
+    # shared archive matters as much as the version chosen for a module. Prefer
+    # the candidate revisions' own records, the candidate's tip first, then the
+    # base cache's records, which arrive first, in arrival order.
+    ranks = preferred_inputs(project)
+    paths = sorted(outputs.glob("*.json"),
+                   key=lambda path: (ranks.get(path.stem, UNRANKED), path.stat().st_mtime_ns, path.name))
     for path in paths:
         if not HASH.fullmatch(path.stem):
             raise ValueError("unexpected cache record")
@@ -99,6 +147,16 @@ def source_present(project, module):
     return source.is_file() and not source.is_symlink()
 
 
+def raise_stack_limit():
+    """leantar 0.1.21 overflows the default 8 MiB stack on a large olean; lift it to the hard limit."""
+    try:
+        import resource
+        _, hard = resource.getrlimit(resource.RLIMIT_STACK)
+        resource.setrlimit(resource.RLIMIT_STACK, (hard, hard))
+    except (ImportError, OSError, ValueError):
+        pass
+
+
 def extract_records(records, staging):
     """One native extraction for all selected archives, never into a live build."""
     if not records:
@@ -113,8 +171,15 @@ def extract_records(records, staging):
     env = dict(os.environ)
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
     env.setdefault("RAYON_NUM_THREADS", str(min(16, cpus)))
+    # The rlimit raised below sizes only leantar's main thread. A `-j` batch unpacks on Rust worker
+    # threads, whose stacks default to 2 MiB whatever the rlimit: on Lean v4.37.0-rc1 (leantar
+    # 0.1.21) every staging run's batch aborted with "has overflowed its stack" (23 Nov 2026), and
+    # Lake then restored the 39,000 modules one process each. RUST_MIN_STACK sizes those threads;
+    # it reserves address space, and only touched pages use memory (TauCetiWorker does the same).
+    env.setdefault("RUST_MIN_STACK", str(256 * 1024 * 1024))
     print(f"bulk-unpack-cache: restoring {len(records)} archives in one invocation", flush=True)
-    subprocess.run([str(leantar), "-x", "-j", "-"], input=json.dumps(requests), text=True, check=True, env=env)
+    subprocess.run([str(leantar), "-x", "-j", "-"], input=json.dumps(requests), text=True, check=True, env=env,
+                   preexec_fn=raise_stack_limit)
     extracted = []
     for record in records:
         base = staging / record["hash"]
@@ -125,7 +190,13 @@ def extract_records(records, staging):
         info = json.loads(regular(ilean).read_text())
         module = info.get("module")
         allowed = module_paths(module)
-        if info.get("version") != 5 or ilean.name != module.split(".")[-1] + ".ilean":
+        # Only the ilean's "module" field is read. Lean bumps the ilean version when other
+        # fields change (5 through v4.36, 6 from v4.37.0-rc1) and keeps "module" the module
+        # name; an exact version check sent every rc1 build to stock Lake's per-module
+        # restore. module_paths and the file name below still validate the name itself.
+        version = info.get("version")
+        if (not isinstance(version, int) or isinstance(version, bool) or version < ILEAN_VERSION
+                or ilean.name != module.split(".")[-1] + ".ilean"):
             raise ValueError("unknown archive module layout")
         files = []
         for directory, destination, _ in OUTPUTS:
@@ -138,14 +209,117 @@ def extract_records(records, staging):
     return extracted
 
 
+def expanded_artifacts(record, module, files):
+    """Name each restored output by the content hash its archive's own trace records.
+
+    Lake's writable artifact cache first resolves a module's trace outputs against
+    `.lake/cache/artifacts`. When they are absent, Lake reads, hashes and caches
+    every output of every restored module itself, which dominates a fully cached
+    build. Return `(extracted file, build-relative path, artifact name)` triples, or
+    nothing when the trace and the outputs do not correspond one to one in the
+    shape Lake writes for the trace's module mode.
+    """
+    parts = module.split(".")
+    stem = Path(*parts[:-1], parts[-1])
+    by_relative = {relative: source for source, relative in files}
+    trace_relative = str(Path("lib/lean", stem)) + ".trace"
+    try:
+        trace = json.loads(regular(by_relative[trace_relative]).read_text())
+    except (KeyError, OSError, ValueError):
+        return []
+    outputs = trace.get("outputs") if isinstance(trace, dict) else None
+    if (not isinstance(outputs, dict) or trace.get("depHash") != record["hash"]
+            or not set(outputs) <= set(DESCRIPTORS) | {"m", "l"}
+            or outputs.get("l", record["archive"]) != record["archive"]):
+        return []
+    # Lake reads the module mode from "m" and the IR from "c" alone. Accept only the
+    # complete shapes it caches for compiled modules: a module-system build has
+    # three olean parts, the IR signature, IR and C; any other has one olean and C.
+    # Postponed compilation and anything else stays with stock Lake.
+    module_system = outputs.get("m")
+    if (not isinstance(module_system, bool) or not isinstance(outputs.get("o"), list)
+            or len(outputs["o"]) != (3 if module_system else 1)
+            or set(outputs) - {"b", "l"} != ({"m", "o", "i", "rs", "r", "c"} if module_system
+                                             else {"m", "o", "i", "c"})):
+        return []
+    named = {}
+    for key, extensions in DESCRIPTORS.items():
+        if key not in outputs:
+            continue
+        values = outputs[key] if key == "o" else [outputs[key]]
+        if not isinstance(values, list) or len(values) > len(extensions):
+            return []
+        for extension, name in zip(extensions, values):
+            if not isinstance(name, str) or not re.fullmatch(r"[0-9a-f]{16}\." + re.escape(extension), name):
+                return []
+            directory = "ir" if extension in ("c", "bc") else "lib/lean"
+            named[str(Path(directory, stem)) + "." + extension] = name
+    if set(named) != set(by_relative) - {trace_relative}:
+        return []
+    return [(by_relative[relative], relative, name) for relative, name in sorted(named.items())]
+
+
+def verified(groups, staging):
+    """Return the indices of the modules whose every output hashes to its name.
+
+    Stock Lake names cached outputs by hashing them. Hash the same bytes with the
+    toolchain's own Lake hash (CacheHash.lean, as TauCetiWorker does) so a cache
+    entry never names other bytes. Return None when the helper fails.
+    """
+    paths = [str(source) for group in groups for source, _, _ in group]
+    if not paths:
+        return set()
+    helpers = []
+    try:
+        lean = Path(subprocess.check_output(["lean", "--print-prefix"], text=True).strip()) / "bin/lean"
+        cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+        for index in range(min(16, cpus, len(paths))):
+            request = staging / f"hash-request-{index}.json"
+            request.write_text(json.dumps(paths[index::min(16, cpus, len(paths))]))
+            helpers.append(subprocess.Popen([str(lean), "--run", str(HASHER), str(request)],
+                                            stdout=subprocess.PIPE, text=True))
+        hashes = {}
+        for helper in helpers:
+            output, _ = helper.communicate(timeout=1800)
+            if helper.returncode != 0:
+                raise subprocess.CalledProcessError(helper.returncode, "CacheHash.lean")
+            for line in output.splitlines():
+                path, value = json.loads(line)
+                hashes[path] = f"{value:016x}"
+        if len(hashes) != len(paths):
+            raise ValueError("incomplete artifact hashes")
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
+        for helper in helpers:
+            helper.kill()
+            helper.wait()
+        print(f"::warning::bulk-unpack-cache: cannot verify expanded artifacts ({error}); "
+              "Lake will cache every module itself", flush=True)
+        return None
+    return {index for index, group in enumerate(groups)
+            if group and all(hashes[str(source)] == name.split(".", 1)[0] for source, _, name in group)}
+
+
+def install(project, expanded):
+    """Hard-link restored outputs into the artifact cache under their trace names.
+
+    Lake's own `cacheArtifact` makes both names read-only and keeps an existing
+    cache entry. A failure leaves the remaining modules to stock Lake.
+    """
+    build, artifacts = project / ".lake/build", project / ".lake/cache/artifacts"
+    for relative, name in expanded:
+        os.chmod(build / relative, 0o444)
+        try:
+            os.link(build / relative, artifacts / name)
+        except FileExistsError:
+            os.chmod(artifacts / name, 0o444)
+
+
 def assemble(project, records, staging):
     """Validate one native bulk extraction and assemble a private build tree."""
     extracted = extract_records(records, staging / "unpacked")
     combined = staging / "build"
     combined.mkdir()
-    modules, targets, satisfied = set(), set(), []
-    archives = []
-    plans = []
+    modules, candidates = set(), []
     for record, module, files in extracted:
         # Prepare one version, retaining every alternative mapping. A different
         # current input still hits its original record and Lake restores that
@@ -153,16 +327,28 @@ def assemble(project, records, staging):
         if module in modules:
             continue
         modules.add(module)
-        if not source_present(project, module):
+        if source_present(project, module):
+            candidates.append((record, module, files, expanded_artifacts(record, module, files)))
+    # None installs nothing and keeps every module, exactly as before expansion.
+    accepted = verified([group for *_, group in candidates], staging) or None
+    targets, satisfied, archives, plans, expanded = set(), [], [], [], []
+    for index, (record, module, files, group) in enumerate(candidates):
+        # Once any module's names are installed, a module that failed verification
+        # could resolve through them; leave its mapping to stock Lake's restoration,
+        # which hashes what it extracts.
+        if accepted is not None and index not in accepted:
             continue
         for source, relative in files:
             if relative in targets:
                 raise ValueError("overlapping module output")
             targets.add(relative)
             plans.append((source, combined / relative))
-        archive_target = combined / "lib/lean" / Path(*module.split(".")).with_suffix(".ltar")
+        # Lake's `Module.ltarFile` is the IR path, `ir/<module>.ltar`.
+        archive_target = combined / "ir" / Path(*module.split(".")).with_suffix(".ltar")
         archives.append((Path(record["file"]), archive_target))
         satisfied.append(record)
+        if accepted is not None:
+            expanded.extend((relative, name) for _, relative, name in group)
     # Validate all modules before publishing or changing any selected mappings.
     for source, target in plans:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -170,15 +356,20 @@ def assemble(project, records, staging):
     for source, target in archives:
         target.parent.mkdir(parents=True, exist_ok=True)
         os.link(source, target)
-    return combined, satisfied, dict(bulk_archives=len(records), satisfied_records=len(satisfied),
-                                    historical_archives=len(extracted) - len(modules))
+        if accepted is not None:
+            os.chmod(target, 0o444)  # Lake's own caching makes the archive read-only too.
+    return combined, satisfied, expanded, dict(
+        bulk_archives=len(records), satisfied_records=len(satisfied),
+        historical_archives=len(extracted) - len(modules), expanded_artifacts=len(expanded),
+        unverified_modules=0 if accepted is None else len(candidates) - len(accepted))
 
 
-def publish(project, combined, satisfied):
-    """Publish a complete private tree, then remove only satisfied mappings.
+def publish(project, combined, satisfied, expanded=()):
+    """Publish a complete private tree, install its expanded artifacts, then remove
+    only satisfied mappings.
 
     Recheck captured mapping bytes before the atomic rename. Archive bytes and
-    publication snapshots remain untouched. If a later unlink fails, the complete
+    publication snapshots remain untouched. If a later step fails, the complete
     tree stays published and remaining mappings permit native Lake restoration;
     mapping cleanup is not a single atomic transaction with tree publication.
     """
@@ -188,6 +379,7 @@ def publish(project, combined, satisfied):
         if regular(record["path"]).read_bytes() != record["original"]:
             raise ValueError("selected cache record changed during preparation")
     combined.rename(project / ".lake/build")
+    install(project, expanded)
     for record in satisfied:
         record["path"].unlink()
 
@@ -206,11 +398,11 @@ def unpack(project: Path) -> int:
         if not records:
             return 0
         with tempfile.TemporaryDirectory(prefix="bulk-unpack-", dir=project / ".lake") as temporary:
-            combined, satisfied, result = assemble(project, records, Path(temporary))
+            combined, satisfied, expanded, result = assemble(project, records, Path(temporary))
             if not satisfied:
                 print("bulk-unpack-cache: no unambiguous current sources; using stock Lake restoration")
                 return 0
-            publish(project, combined, satisfied)
+            publish(project, combined, satisfied, expanded)
         result["seconds"] = time.monotonic() - started
         print("bulk-unpack-cache: " + json.dumps(result, sort_keys=True), flush=True)
         return len(satisfied)

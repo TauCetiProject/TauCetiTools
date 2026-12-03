@@ -9,11 +9,15 @@ Requires authenticated gh and TAUCETI_REVIEW_RUNNER pointing to the pinned engin
 """
 
 import json
+import os
 import subprocess
 import sys
 
 import core
 import readiness
+from github_api import Deferred
+from tauceti_tools.github_state import Unavailable
+from tauceti_tools.git_inputs import PreparationUnavailable
 
 REPO = core.REPO
 
@@ -43,6 +47,8 @@ def log(msg):
 # ----- GitHub label writes (via gh; core.gh_api handles reads) ----------------
 
 def _run(args):
+    if core.transport is not None:
+        return core.transport.run(args)
     return subprocess.run(["gh", "api", *args], capture_output=True, text=True)
 
 
@@ -65,6 +71,16 @@ def ensure_label(name):
     LABELS would otherwise never reach GitHub and the live label would keep describing behaviour
     this file no longer has. The probe already fetched it, so the comparison is free and only a
     genuine mismatch costs a PATCH."""
+    if core.transport is not None:
+        with core.transport.label_lock:
+            if name not in core.transport.known_labels:
+                _ensure_label(name)
+                core.transport.known_labels.add(name)
+        return
+    _ensure_label(name)
+
+
+def _ensure_label(name):
     probe = _run([f"/repos/{REPO}/labels/{name}"])
     if probe.returncode == 0:
         _reconcile_label_presentation(name, probe.stdout)
@@ -123,8 +139,12 @@ def reconcile(pr):
     status = readiness.assess(pr)
     if status.get("clear_deprecation_request"):
         remove_label(pr, "needs-rebase")
+    if status.get("drop_self_tested"):
+        # A PR build ran on this head and failed: the label skips PR CI, it does not overrule it.
+        remove_label(pr, "self-tested")
     desired = status["category"]          # one of STATUS_LABELS, or None (terminal)
-    current = set(current_status_labels(pr))
+    current = (set(status['labels']) & set(STATUS_LABELS) if 'labels' in status
+               else set(current_status_labels(pr)))
 
     for name in current:
         if name != desired:
@@ -132,7 +152,31 @@ def reconcile(pr):
     if desired is not None and desired not in current:
         add_label(pr, desired)
 
+    if status.get("scope_failure"):
+        post_scope_failure(status["head"], status["scope_failure"])
     log(f"PR #{pr}@{status['head']}: {status['reason']} -> label={desired or '(none)'}")
+
+
+def post_scope_failure(head, description):
+    """Post PR CI's failed `scope` status for a self-tested head PR CI skipped.
+
+    The App token that writes labels holds no statuses permission, so this uses the
+    workflow token the job already receives as SELF_TESTED_WRITE_TOKEN. Without it, or on
+    a refused write, the label still tells the author and admission still refuses the head.
+    """
+    token = os.environ.get("SELF_TESTED_WRITE_TOKEN")
+    if not token:
+        log("note: no status credential; the failed scope status was not posted")
+        return
+    env = {**os.environ, "GH_TOKEN": token}
+    env.pop("GITHUB_TOKEN", None)
+    r = subprocess.run(["gh", "api", "--method", "POST", f"/repos/{REPO}/statuses/{head}",
+                        "-f", "state=failure", "-f", "context=scope", "-f", f"description={description}"],
+                       env=env, capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        log(f"note: could not post the failed scope status: {r.stderr.strip()}")
+    else:
+        log("posted scope=failure")
 
 
 
@@ -157,6 +201,22 @@ def reconcile_all():
 
 
 def main(argv):
+    from transport import ReconciliationAPI
+    previous = core.transport
+    core.transport = ReconciliationAPI()
+    try:
+        return _main(argv)
+    except (Deferred, Unavailable, PreparationUnavailable) as exc:
+        log(f'PR status reconciliation deferred: {exc}')
+        return 75
+    finally:
+        try:
+            core.transport.report()
+        finally:
+            core.transport = previous
+
+
+def _main(argv):
     if argv[1:] == ["reconcile-all"]:
         return reconcile_all()
     if len(argv) != 3 or argv[1] != "reconcile":

@@ -14,6 +14,8 @@ The properties that matter:
   records exactly as the base cache left them and does not fail the job;
 * when the base cache was discarded, the fetch still runs, into an empty cache, and turns the
   artifact cache back on only when it contributed;
+* a revision neither cache has is looked up in the unaudited scope (`<repository>-unaudited` on the
+  public service), where failed staging runs publish what they built, only when the caller asks;
 * an unconfigured repair cache says so with a warning naming the services file;
 * a completed fetch reports how many module outputs it contributed.
 """
@@ -59,8 +61,14 @@ case "$FAKE_LAKE_MODE" in
   revs)
     # One mapping file per published revision, lines `<record> <artifact> <content>`; Lake
     # downloads only the artifacts not already in the cache.
+    # The public service's revisions are published under `public/`.
     rev="${*: -1}"; rev="${rev#--rev=}"
-    [ -f "$FAKE_REPAIR/$rev" ] || { echo "error: one/Project: outputs not found for revision $rev"; exit 1; }
+    published="$FAKE_REPAIR"
+    case " $* " in
+      *" --service tauceti-public --repo one/Project-unaudited "*) published="$FAKE_REPAIR/unaudited" ;;
+      *" --service tauceti-public "*) published="$FAKE_REPAIR/public" ;;
+    esac
+    [ -f "$published/$rev" ] || { echo "error: one/Project: outputs not found for revision $rev"; exit 1; }
     mkdir -p "$out" "$LAKE_CACHE_DIR/artifacts"
     while read -r record artifact content; do
       if [ ! -e "$LAKE_CACHE_DIR/artifacts/$artifact" ]; then
@@ -69,7 +77,7 @@ case "$FAKE_LAKE_MODE" in
         echo "info: Project: downloaded artifact $artifact"
       fi
       echo "$content" > "$out/$record.json"
-    done < "$FAKE_REPAIR/$rev"
+    done < "$published/$rev"
     exit 0 ;;
 esac
 """
@@ -100,7 +108,7 @@ class RepairCacheConfig(unittest.TestCase):
         self.assertIn('name = "project-repair"', cfg)
         self.assertIn('artifactEndpoint = "https://repair.example.org/artifacts"', cfg)
         self.assertIn('revisionEndpoint = "https://repair.example.org/revisions"', cfg)
-        self.assertIn("--repo one/Project", script)
+        self.assertIn('CACHE_REPO="one/Project"', script)
 
     def test_default_name_and_absent_service(self):
         cfg, _ = self.services({"mode": "hosted", "url": "https://repair.example.org"})
@@ -138,6 +146,7 @@ class FetchHarness(unittest.TestCase):
                         FAKE_REPAIR=str(self.root / "published"))
         self.env.pop("LAKE_ARTIFACT_CACHE", None)
         self.env.pop("REPAIR_OUTPUTS_REVS", None)
+        self.env.pop("TAUCETI_CACHE_REPOSITORY", None)
         (self.root / "published").mkdir()
 
     def tearDown(self):
@@ -163,8 +172,9 @@ class RepairCacheFetch(FetchHarness):
         self.assertEqual(env, {"REPAIR_OUTPUTS_STATE": "absent", "REPAIR_OUTPUTS_REUSED": "0"})
         self.assertEqual(self.records(), before)
         argv = (self.root / "argv").read_text().splitlines()
-        self.assertEqual(argv, [f"cache get --service tauceti-repair --repo one/Project --rev={HEAD}"])
-        config = Path((self.root / "argv.config").read_text().strip()).read_text()
+        self.assertEqual(argv, [f"cache get --service tauceti-repair --repo one/Project --rev={HEAD}",
+                                f"cache get --service tauceti-public --repo one/Project --rev={HEAD}"])
+        config = Path((self.root / "argv.config").read_text().split()[0]).read_text()
         self.assertIn('artifactEndpoint = "https://repair.example.org/artifacts"', config)
         self.assertIn("no repair outputs", (self.root / "summary").read_text())
 
@@ -188,7 +198,8 @@ class RepairCacheFetch(FetchHarness):
                 (self.root / "argv").unlink(missing_ok=True)
                 out, env = self.fetch(mode)
                 self.assertEqual(env["REPAIR_OUTPUTS_STATE"], "absent")
-                self.assertEqual(len((self.root / "argv").read_text().splitlines()), 1)
+                # One question per service: the repair cache, then the public one.
+                self.assertEqual(len((self.root / "argv").read_text().splitlines()), 2)
                 self.assertNotIn("::warning::", out)
                 self.assertNotIn("retrying", out)
 
@@ -236,11 +247,58 @@ class DiscardedBaseCache(FetchHarness):
 class RepairCacheCandidates(FetchHarness):
     """Several candidate revisions: the staging head, the queue's earlier tips, the base."""
 
-    def publish(self, rev, *mapping):
-        (self.root / "published" / rev).write_text("".join(" ".join(m) + "\n" for m in mapping))
+    def publish(self, rev, *mapping, service="published"):
+        directory = self.root / "published" / (service if service in ("public", "unaudited") else "")
+        directory.mkdir(exist_ok=True)
+        (directory / rev).write_text("".join(" ".join(m) + "\n" for m in mapping))
 
-    def requested(self):
-        return [line.rsplit("--rev=", 1)[1] for line in (self.root / "argv").read_text().splitlines()]
+    def requested(self, service="tauceti-repair", repo="one/Project"):
+        return [line.rsplit("--rev=", 1)[1] for line in (self.root / "argv").read_text().splitlines()
+                if f"--service {service} --repo {repo} " in line]
+
+    def test_unaudited_scope_is_read_only_when_asked(self):
+        self.publish(HEAD, ("1111111111111111", "aaaa", "failed-attempt-1"), service="unaudited")
+        out, env = self.fetch("revs", revs=(HEAD,))
+        self.assertEqual(env["REPAIR_OUTPUTS_STATE"], "absent")
+        self.assertEqual(self.requested("tauceti-public", "one/Project-unaudited"), [])
+        (self.root / "argv").unlink()
+        out, env = self.fetch("revs", revs=(HEAD,), REPAIR_UNAUDITED_OUTPUTS="1")
+        self.assertEqual(env, {"REPAIR_OUTPUTS_STATE": "used", "REPAIR_OUTPUTS_REUSED": "1",
+                               "REPAIR_OUTPUTS_REVS_USED": HEAD})
+        self.assertEqual(self.requested(), [HEAD])
+        self.assertEqual(self.requested("tauceti-public"), [HEAD])
+        self.assertEqual(self.requested("tauceti-public", "one/Project-unaudited"), [HEAD])
+        self.assertEqual(self.records()["1111111111111111.json"], "failed-attempt-1\n")
+
+    def test_a_source_candidate_reads_the_unaudited_scope_of_its_execution_repository(self):
+        out, env = self.fetch("revs", revs=(HEAD,), REPAIR_UNAUDITED_OUTPUTS="1", TAUCETI_CACHE_REPOSITORY="team/Execution")
+        self.assertEqual(self.requested("tauceti-public", "team/Execution-unaudited"), [HEAD])
+        self.assertEqual(self.requested("tauceti-public", "one/Project-unaudited"), [])
+        self.assertEqual(self.requested(), [HEAD], "the repair cache keeps the content repository's scope")
+
+    def test_audited_outputs_are_preferred_over_the_unaudited_scope(self):
+        self.publish(HEAD, ("1111111111111111", "aaaa", "repair-1"))
+        self.publish(REV_B, ("2222222222222222", "bbbb", "public-2"), service="public")
+        self.publish(HEAD, ("1111111111111111", "dddd", "unaudited-1"), service="unaudited")
+        self.publish(REV_B, ("2222222222222222", "eeee", "unaudited-2"), service="unaudited")
+        out, env = self.fetch("revs", revs=(HEAD, REV_B), REPAIR_UNAUDITED_OUTPUTS="1")
+        self.assertEqual(self.requested("tauceti-public", "one/Project-unaudited"), [])
+        self.assertEqual(self.records()["1111111111111111.json"], "repair-1\n")
+        self.assertEqual(self.records()["2222222222222222.json"], "public-2\n")
+
+    def test_revision_missing_from_the_repair_cache_is_fetched_from_staging_publication(self):
+        self.publish(HEAD, ("1111111111111111", "aaaa", "staged-1"), service="public")
+        out, env = self.fetch("revs", revs=(HEAD,))
+        self.assertEqual(env, {"REPAIR_OUTPUTS_STATE": "used", "REPAIR_OUTPUTS_REUSED": "1",
+                               "REPAIR_OUTPUTS_REVS_USED": HEAD})
+        self.assertEqual(self.requested(), [HEAD])
+        self.assertEqual(self.requested("tauceti-public"), [HEAD])
+        self.assertEqual(self.records()["1111111111111111.json"], "staged-1\n")
+
+    def test_a_revision_in_the_repair_cache_is_not_asked_of_the_public_one(self):
+        self.publish(HEAD, ("1111111111111111", "aaaa", "head-1"))
+        self.fetch("revs", revs=(HEAD,))
+        self.assertEqual(self.requested("tauceti-public"), [])
 
     def downloads(self):
         path = self.root / "argv.downloads"
@@ -256,6 +314,8 @@ class RepairCacheCandidates(FetchHarness):
         self.assertEqual(self.records()["1111111111111111.json"], "head-1\n")
         self.assertEqual(self.records()["2222222222222222.json"], "b-2\n")
         self.assertIn("2 artifacts downloaded", out)
+        preferred = self.root / "pr/.lake/cache/repair-revisions"
+        self.assertEqual(preferred.read_text().split(), [HEAD, REV_B])
 
     def test_first_absent_second_present_from_the_environment(self):
         self.publish(REV_B, ("2222222222222222", "bbbb", "b-2"))
@@ -271,6 +331,7 @@ class RepairCacheCandidates(FetchHarness):
         self.assertEqual(env, {"REPAIR_OUTPUTS_STATE": "absent", "REPAIR_OUTPUTS_REUSED": "0"})
         self.assertEqual(self.requested(), [HEAD, REV_B, REV_C])
         self.assertEqual(self.records(), before)
+        self.assertFalse((self.root / "pr/.lake/cache/repair-revisions").exists())
 
     def test_duplicate_artifact_is_fetched_once_and_earlier_records_win(self):
         self.publish(HEAD, ("1111111111111111", "aaaa", "head-1"), ("2222222222222222", "5eed", "head-2"))
