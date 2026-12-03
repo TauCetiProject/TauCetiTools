@@ -48,6 +48,46 @@ class ReviewSources(unittest.TestCase):
             source.claim(12, "a" * 40, "worker-nonce", 1800)
         self.assertEqual(claim.call_args.kwargs["acquire_timeout"], 90)
 
+    def test_review_leases_go_to_the_shared_lease_repository_and_read_the_old_one(self):
+        from tauceti_tools import claims
+
+        self.addCleanup(claims._lease_repository_ids.clear)
+        claims._lease_repository_ids.clear()
+        with patch("tauceti_tools.claims.ForgejoGitClaim") as claim, patch.dict(os.environ):
+            os.environ.pop("TAUCETI_FORGEJO_CLAIM_REPO", None)
+            ForgejoReviewSource(self.identity, self.api).claim(12, "a" * 40, "worker-nonce", 1800)
+            self.assertEqual(claim.call_args.args[0], self.identity, "other content repositories lease in themselves")
+            self.assertIsNone(claim.call_args.kwargs["legacy"])
+            tauceti = RepositoryIdentity(RepositoryRef(self.repo.forge, "TauCetiProject/TauCeti"), 1)
+            self.api.repository.side_effect = lambda ref: dict(
+                id=1 if ref.name == "TauCetiProject/TauCeti" else 4, full_name=ref.name
+            )
+            source = ForgejoReviewSource(tauceti, self.api)
+            source.claim(12, "a" * 40, "worker-nonce", 1800)
+            source.claim(13, "b" * 40, "worker-nonce", 1800)
+        lease = claim.call_args.args[0]
+        self.assertEqual(lease, RepositoryIdentity(RepositoryRef(self.repo.forge, "TauCetiProject/tauceti-claims"), 4))
+        self.assertEqual(claim.call_args.kwargs["source"], tauceti, "keys stay qualified by the PR's repository")
+        self.assertEqual(claim.call_args.kwargs["legacy"], tauceti, "old clients' leases there are still read")
+        self.assertEqual(claim.call_args.kwargs["acquire_timeout"], 90)
+        lookups = [c for c in self.api.repository.call_args_list if c.args[0].name == "TauCetiProject/tauceti-claims"]
+        self.assertEqual(len(lookups), 1, "the lease repository's ID is read once per process")
+
+    def test_an_unreadable_or_malformed_lease_repository_is_an_unavailable_lease(self):
+        from tauceti_tools import claims
+
+        self.addCleanup(claims._lease_repository_ids.clear)
+        claims._lease_repository_ids.clear()
+        source = ForgejoReviewSource(self.identity, self.api)
+        self.api.repository.side_effect = Incomplete("down")
+        with patch("tauceti_tools.claims.ForgejoGitClaim") as claim:
+            for value in ("team/leases", "https://git.example.org/team/leases", "leases", " "):
+                with patch.dict(os.environ, {"TAUCETI_FORGEJO_CLAIM_REPO": value}):
+                    lease = source.claim(12, "a" * 40, "worker-nonce", 1800)
+                    self.assertEqual(lease.acquire(), 2)
+                    self.assertFalse(lease.held)
+        claim.assert_not_called()
+
     def test_status_observations_do_not_supply_execution_authority(self):
         self.api.pull.return_value = dict(head=dict(sha="a" * 40))
         source = ForgejoReviewSource(self.identity, self.api)

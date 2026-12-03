@@ -222,14 +222,14 @@ class ForgejoReviewSource:
             raise Incomplete("review source actor changed")
 
     def claim(self, number, head, owner, ttl, cache_base=None):
-        from .claims import ForgejoGitClaim
+        from .claims import forgejo_lease
 
-        return ForgejoGitClaim(
+        # In the shared lease repository (decision 308); an unresolvable one is an unavailable lease.
+        return forgejo_lease(
             self.identity,
             f"review/{number}/{head}",
             owner,
             ttl,
-            source=self.identity,
             client=self.api,
             token=self.api._token,
             credential_origin=self.repository.forge,
