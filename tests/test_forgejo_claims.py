@@ -203,6 +203,31 @@ class NativeClaims(unittest.TestCase):
                     self.assertEqual(claim.last_error, "native claim cache setup unavailable")
                     run.assert_not_called()
 
+    def test_only_acquire_takes_the_longer_limit(self):
+        self.assertIsNone(self.claim().acquire_timeout, "other leases keep the usual limit")
+        for value in (0, 601, 1.5, True, "90"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.claim(acquire_timeout=value)
+        claim = self.claim(acquire_timeout=90)
+        limits = []
+
+        class Process:
+            pid, returncode = 0, 0
+
+            def communicate(self, timeout=None):
+                limits.append(timeout)
+                return b"", b""
+
+        with patch("tauceti_tools.claims.subprocess.Popen", return_value=Process()):
+            for verb in ("acquire", "renew", "release"):
+                self.assertEqual(claim._run(verb), 0)
+        self.assertEqual(limits, [90, 30, 30])
+        claim = self.claim()
+        limits.clear()
+        with patch("tauceti_tools.claims.subprocess.Popen", return_value=Process()):
+            claim._run("acquire")
+        self.assertEqual(limits, [30])
+
     def test_timeout_stops_children_even_after_their_pipes_are_closed(self):
         claim = self.claim()
         claim.command_timeout = 0.2
