@@ -157,6 +157,58 @@ class LocalChecks(unittest.TestCase):
                 self.assertEqual(checks.main(["style", "--policy", policy]), 0)
                 self.assertEqual(run.call_args.kwargs["env"]["LINT_CHANGED_ONLY"], changed_only)
 
+    def test_module_system_audits_the_library_unless_scoped_to_a_list(self):
+        modules = self.root / "modules.txt"
+        modules.write_text("TauCeti.A\n")
+        with patch.object(checks.subprocess, "call", return_value=0) as call, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(checks.main(["module-system", "--modules", str(modules)]), 0)
+            self.assertEqual(call.call_args.args[0][:4], ["lake", "env", "lean", "--run"])
+            self.assertEqual(len(call.call_args.args[0]), 5)  # the whole library, as before: no list is passed
+            self.assertEqual(checks.main(["module-system", "--scoped", "--modules", str(modules)]), 0)
+            self.assertEqual(call.call_args.args[0][5:], ["--modules", str(modules.resolve())])
+            with self.assertRaisesRegex(ValueError, "--scoped needs --modules"):
+                checks.main(["module-system", "--scoped"])
+            with self.assertRaisesRegex(ValueError, "module-system phase only"):
+                checks.main(["axioms", "--scoped", "--modules", str(modules)])
+
+    @unittest.skipUnless(os.environ.get("TAUCETI_LAKE_FIXTURE"), "set TAUCETI_LAKE_FIXTURE for real Lake drivers")
+    def test_real_module_system_scoped_to_the_restored_modules(self):
+        toolchain = os.environ.get("ELAN_TOOLCHAIN", "leanprover/lean4:v4.36.0-rc2")
+        (self.root / "lean-toolchain").write_text(toolchain + "\n")
+        (self.root / "lakefile.toml").write_text(
+            'name = "fixture"\ndefaultTargets = ["TauCeti"]\n[[lean_lib]]\nname = "TauCeti"\nglobs = ["TauCeti.*"]\n'
+        )
+        (self.root / "TauCeti/Z.lean").write_text("module\n")
+        (self.root / "TauCeti/Plain.lean").write_text("theorem plain : True := trivial\n")
+        env = dict(os.environ, LAKE_ARTIFACT_CACHE="false", LAKE_NO_CACHE="true")
+        built = subprocess.run(
+            ["lake", "build", "--iofail", "+TauCeti.A", "+TauCeti.Plain"], env=env, capture_output=True, text=True
+        )
+        self.assertEqual(built.returncode, 0, built.stdout + built.stderr)  # the root and Z stay unbuilt
+
+        def audit(*names, scoped=True):
+            listing = self.root / "audited.txt"
+            listing.write_text("".join(f"{name}\n" for name in names))
+            argv = ["module-system", *(["--scoped"] if scoped else []), "--modules", str(listing)]
+            ran = subprocess.run(
+                [sys.executable, str(SCRIPTS / "local_checks.py"), *argv],
+                cwd=self.root,
+                env=dict(env, TAUCETI_PROJECT_ROOT=str(self.root)),
+                capture_output=True,
+                text=True,
+            )
+            return ran.returncode, ran.stdout + ran.stderr
+
+        self.assertEqual(audit("TauCeti.A")[0], 0)
+        self.assertEqual(audit()[0], 0)  # an empty list is a valid, empty audit
+        code, message = audit("TauCeti.A", "TauCeti.Z")
+        self.assertEqual(code, 1)
+        self.assertIn("no `.olean` for TauCeti.Z", message)
+        code, message = audit("TauCeti.Plain")
+        self.assertEqual(code, 1)
+        self.assertIn("TauCeti.Plain", message)
+        self.assertEqual(audit("TauCeti.A", scoped=False)[0], 1)  # the whole library needs every output
+
     @unittest.skipUnless(os.environ.get("TAUCETI_LAKE_FIXTURE"), "set TAUCETI_LAKE_FIXTURE for real Lake drivers")
     def test_real_lake_drivers_and_failure_exits(self):
         toolchain = os.environ.get("ELAN_TOOLCHAIN", "leanprover/lean4:v4.36.0-rc2")

@@ -19,6 +19,11 @@ the transitive Mathlib closure. This is the same way Lean's own `readModuleDataP
 and Lake's builtin linter obtain `isModule`. A module-system `.olean` is split into parts
 (`.olean`, `.olean.private`, `.olean.server`), but `isModule` lives in the main `.olean`
 part, which `readModuleData` loads on its own; we copy the `Bool` out and free the region.
+
+With `--modules FILE` (one dotted module name per line) only the listed modules are audited, so a
+build that restored just those modules' outputs, as a lazy local verification does, can be checked.
+The flag is a scope, not a skip: a listed module without an `.olean` is still a violation, and an
+empty list is a valid, empty audit. Without it every module in the library is audited as before.
 -/
 
 open Lean
@@ -63,10 +68,20 @@ def moduleIsOptedIn (m : Name) : IO (Option Bool) := do
   unsafe region.free
   return some isModule
 
+/-- The modules named by `--modules FILE`, or `none` for the whole library. -/
+def selectedModules : List String → IO (Option (Array Name))
+  | [] => return none
+  | ["--modules", file] => do
+    return some ((← IO.FS.lines file).filter (!·.isEmpty) |>.map String.toName)
+  | _ => throw <| IO.userError "usage: module-system [--modules FILE]"
+
 -- Return the exit code rather than calling `IO.Process.exit`, matching `scripts/Axioms.lean`.
-def main : IO UInt32 := do
+def main (args : List String) : IO UInt32 := do
   initSearchPath (← findSysroot)
-  let modules ← auditedModules
+  let selected ← selectedModules args
+  let modules ← match selected with
+    | some names => pure names
+    | none => auditedModules
   let mut bad : Array Name := #[]
   for m in modules do
     match ← moduleIsOptedIn m with
@@ -75,6 +90,9 @@ def main : IO UInt32 := do
     | none => IO.eprintln s!"module-system: no `.olean` for {m} (did `lake build` run?)"
               bad := bad.push m
   if modules.isEmpty then
+    if selected.isSome then
+      IO.println "module-system: no modules selected; nothing to audit."
+      return 0
     IO.eprintln s!"module-system: found 0 modules under {auditedRoot}: the audit is miswired."
     return 1
   if bad.isEmpty then
