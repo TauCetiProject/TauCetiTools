@@ -40,6 +40,12 @@ interface PreparedRefresh {job:any;q:Query;repo:any;started:number;response:Resp
 // transport/backend failures, and an unclassified unavailable response.
 const memberUnavailable=(result:any):boolean=>!result.deferred && result.unavailable && result.failure_kind==='member';
 const PUBLICATION_ITEMS=8,PUBLICATION_BYTES=256*1024,PUBLICATION_ROWS=128;
+// Completed first pages kept for repeat reads, per cache (authenticated and
+// public). An open_prs first page is about 1.5 MB of JSON and twice that as
+// live objects; survey and open_prs keys change with every PR epoch, so a
+// count limit alone kept up to 16 such pages, most unreachable, in the one
+// object's 128 MB isolate. Discovery reuse lasts 10 s, so a few pages suffice.
+const QUERY_CACHE_BYTES=8*1024*1024;
 // Historical associations are retained in head_prs. An open PR keeps only its
 // current head active; unknown head data must never retire a status obligation.
 const statusHeadDormant=(state:unknown,head:unknown,sha:string):boolean=>state==='CLOSED' || state==='MERGED'
@@ -3899,8 +3905,8 @@ export class RepositoryState extends DurableObject<Env> {
         finally { if (this.inflightQueries.get(key)===pending) this.inflightQueries.delete(key); }
         if (!q.cursor && result.status==='ok') {
           completed.delete(key);
-          completed.set(key,{result,expires:Date.now()+540000,built:Date.now(),...(readOnly?{bytes:new TextEncoder().encode(JSON.stringify(result)).length}:{})});
-          while (completed.size>16 || readOnly && [...completed.values()].reduce((n,e)=>n+(e.bytes || 0),0)>12*1024*1024) completed.delete(completed.keys().next().value!);
+          completed.set(key,{result,expires:Date.now()+540000,built:Date.now(),bytes:new TextEncoder().encode(JSON.stringify(result)).length});
+          while (completed.size>16 || [...completed.values()].reduce((n,e)=>n+(e.bytes || 0),0)>QUERY_CACHE_BYTES) completed.delete(completed.keys().next().value!);
         }
         requestUnavailable=result.status==='unavailable';
         requestCoverage=result.coverage || 'unknown';
