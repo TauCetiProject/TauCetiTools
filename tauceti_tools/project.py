@@ -485,9 +485,14 @@ def _validate(raw: dict, source: str) -> Project:
     return Project(raw, source)
 
 
+WINDOWS_DRIVE_PATH_RE = re.compile(r"[A-Za-z]:[\\/]")
+
+
 def read_source(source: str) -> bytes:
     url = urllib.parse.urlsplit(source)
-    if url.scheme:
+    # urlsplit reads the drive letter of an absolute Windows path (C:\... or C:/...) as a
+    # one-letter scheme; such a source is a local file, not online configuration.
+    if url.scheme and not WINDOWS_DRIVE_PATH_RE.match(source):
         if url.scheme != "https" or not url.hostname or url.username or url.password:
             raise ConfigError("Online configuration must use HTTPS without embedded credentials")
         if url.hostname == "github.com" and "/blob/" in url.path:

@@ -234,6 +234,21 @@ class ProjectTests(unittest.TestCase):
         self.assertIn("Roadmap authoring (WIP)", output.getvalue())
         self.assertIn(finding.verify, output.getvalue())
 
+    def test_windows_drive_paths_are_local_configuration_files(self):
+        from tauceti_tools.project import read_source
+
+        for source in (r"C:\Users\me\project\tauceti.toml", "C:/Users/me/project/tauceti.toml",
+                       r"d:\tauceti.toml"):
+            with self.subTest(source=source), \
+                    patch("tauceti_tools.project.Path.read_bytes", return_value=b"local") as read, \
+                    patch("urllib.request.urlopen") as urlopen:
+                self.assertEqual(read_source(source), b"local")
+                read.assert_called_once()
+                urlopen.assert_not_called()
+        for source in ("c:relative.toml", "http://example.org/tauceti.toml", "ftp://example.org/tauceti.toml"):
+            with self.subTest(source=source), self.assertRaisesRegex(ConfigError, "HTTPS"):
+                read_source(source)
+
     def test_roadmap_authoring_config_url_is_public_https(self):
         text = initial_configuration("one/Project", "human")
         for value in ('"http://example.org/config"', '"https://token@example.org/config"',
