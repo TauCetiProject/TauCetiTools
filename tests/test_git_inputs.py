@@ -1,0 +1,244 @@
+"""Exact Git snapshots reuse objects and handle filenames through machine output."""
+
+import contextlib
+import fcntl
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from tauceti_tools.git_inputs import _git, _git_env, changed_paths, snapshot, merge_base
+
+
+@contextlib.contextmanager
+def without_waitid():
+    """CPython has no os.waitid on macOS before 3.13."""
+    saved = os.__dict__.pop("waitid", None)
+    try:
+        yield
+    finally:
+        if saved is not None:
+            os.waitid = saved
+
+
+class GitInputs(unittest.TestCase):
+    def test_merge_bases_use_complete_cached_ancestry_without_warm_fetches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, cache = root/'source', root/'cache'
+            source.mkdir()
+            def git(*args):
+                return subprocess.check_output(['git', '-C', str(source), *args],
+                                               stderr=subprocess.DEVNULL, text=True).strip()
+            git('init', '-q', '-b', 'main')
+            git('config', 'user.name', 'fixture')
+            git('config', 'user.email', 'fixture@example.org')
+            git('config', 'uploadpack.allowFilter', 'true')
+            def commit(name):
+                (source/name).write_text(name)
+                git('add', '.')
+                git('commit', '-qm', name)
+                return git('rev-parse', 'HEAD')
+            base = commit('base')
+            main = commit('main')
+            git('checkout', '-qb', 'feature', base)
+            first = commit('first')
+            head = commit('head')
+            self.assertEqual(merge_base(source, main, head, cache_dir=cache), base)
+            def warm(repo, args, *a, **kw):
+                self.assertNotEqual(args[0], 'fetch', 'verified cached ancestry must need no network')
+                return _git(repo, args, *a, **kw)
+            with patch('tauceti_tools.git_inputs._git', side_effect=warm):
+                self.assertEqual(merge_base(source, main, head, cache_dir=cache), base)
+                self.assertEqual(merge_base(source, first, head, cache_dir=cache), first)
+            git('checkout', '-q', 'main')
+            moved = commit('moved')
+            self.assertEqual(merge_base(source, moved, head, cache_dir=cache), base)
+
+    def test_snapshots_are_shallow_reusable_and_keep_named_comparison_refs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            cache = root / "cache"
+
+            def git(*args):
+                return subprocess.check_output(["git", *map(str, args)], stderr=subprocess.DEVNULL, text=True).strip()
+
+            git("init", "-q", source)
+            git("-C", source, "config", "user.name", "fixture")
+            git("-C", source, "config", "user.email", "fixture@example.org")
+            for i in range(80):
+                (source / f"module-{i}.lean").write_text(f"def value{i} := {i}\n")
+            git("-C", source, "add", ".")
+            git("-C", source, "commit", "-qm", "base")
+            base = git("-C", source, "rev-parse", "HEAD")
+            target = source / "module-0.lean"
+            target.write_text("def value0 := 1\n")
+            git("-C", source, "commit", "-qam", "first head")
+            first = git("-C", source, "rev-parse", "HEAD")
+            with snapshot(str(source), base, first, cache_dir=cache, complete=True) as (repo, env):
+                self.assertEqual(_git(repo, ["rev-parse", "refs/tauceti/review/head"], env, 10).decode().strip(), first)
+                self.assertEqual(_git(repo, ["rev-list", "--count", "refs/tauceti/review/base"], env, 10).strip(), b"1")
+
+            def objects():
+                values = dict(line.split(": ", 1) for line in git("-C", cache, "count-objects", "-v").splitlines())
+                return int(values["count"]) + int(values["in-pack"])
+
+            before = objects()
+            target.write_text("def value0 := 2\n")
+            git("-C", source, "commit", "-qam", "second head")
+            second = git("-C", source, "rev-parse", "HEAD")
+            with snapshot(str(source), base, second, cache_dir=cache, complete=True) as (repo, env):
+                self.assertEqual(
+                    _git(repo, ["rev-parse", "refs/tauceti/review/head"], env, 10).decode().strip(), second
+                )
+            self.assertLess(objects() - before, 10, "second review transferred the unchanged snapshot again")
+
+    def test_lock_left_by_a_killed_fetch_does_not_block_the_next_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, cache = root / "source", root / "cache"
+
+            def commit(name):
+                (source / name).write_text(name)
+                git("add", ".")
+                git("commit", "-qm", name)
+                return git("rev-parse", "HEAD")
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-C", str(source), *args], stderr=subprocess.DEVNULL, text=True
+                ).strip()
+
+            source.mkdir()
+            git("init", "-q")
+            git("config", "user.name", "fixture")
+            git("config", "user.email", "fixture@example.org")
+            base, first = commit("base"), commit("first")
+            with snapshot(str(source), base, first, cache_dir=cache, complete=True):
+                pass
+            (cache / "shallow.lock").write_text("partial")
+            second = commit("second")
+            with snapshot(str(source), base, second, cache_dir=cache, complete=True) as (repo, env):
+                self.assertEqual(
+                    _git(repo, ["rev-parse", "refs/tauceti/review/head"], env, 10).decode().strip(), second
+                )
+            self.assertFalse((cache / "shallow.lock").exists())
+
+    def test_cache_lock_outlives_a_killed_owner_until_its_git_exits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, cache, pidfile = root / "source", root / "cache", root / "git.pid"
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-C", str(source), *args], stderr=subprocess.DEVNULL, text=True
+                ).strip()
+
+            source.mkdir()
+            git("init", "-q")
+            git("config", "user.name", "fixture")
+            git("config", "user.email", "fixture@example.org")
+            (source / "base").write_text("base")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            # The owner takes the cache, then runs a git that records its PID and outlives the owner.
+            owner = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys\n"
+                    "from tauceti_tools.git_inputs import _git, snapshot\n"
+                    "with snapshot(sys.argv[1], sys.argv[2], sys.argv[2], cache_dir=sys.argv[3]) as (repo, env):\n"
+                    "    _git(repo, ['hold'], env, None, config=(f'alias.hold=!echo $$ > {sys.argv[4]}; exec sleep 60',))\n",
+                    str(source),
+                    base,
+                    str(cache),
+                    str(pidfile),
+                ],
+                cwd=Path(__file__).resolve().parents[1],
+            )
+            try:
+                deadline = time.monotonic() + 60
+                while not (pidfile.exists() and pidfile.read_text().strip()):
+                    self.assertIsNone(owner.poll(), "the owner exited before its git started")
+                    self.assertLess(time.monotonic(), deadline, "the owner's git never started")
+                    time.sleep(0.05)
+                group = os.getpgid(int(pidfile.read_text()))
+                # Stop the git and its guardian so the guardian cannot kill them on the owner's death,
+                # then kill the owner: its git still holds the cache.
+                os.killpg(group, signal.SIGSTOP)
+                owner.kill()
+                owner.wait()
+                with open(str(cache) + ".lock", "a") as lock:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    # Resumed, the guardian sees the owner's pipe close and kills the git; the cache
+                    # is then free.
+                    os.killpg(group, signal.SIGCONT)
+                    deadline = time.monotonic() + 30
+                    while True:
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            self.assertLess(time.monotonic(), deadline, "the killed owner's git kept the cache")
+                            time.sleep(0.05)
+            finally:
+                owner.kill()
+                owner.wait()
+                if pidfile.exists() and pidfile.read_text().strip():
+                    try:
+                        os.killpg(os.getpgid(int(pidfile.read_text())), signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+
+    def test_changed_paths_preserve_quoted_names_and_detect_renames(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-C", str(root), *args], stderr=subprocess.DEVNULL, text=True
+                ).strip()
+
+            git("init", "-q")
+            git("config", "user.name", "fixture")
+            git("config", "user.email", "fixture@example.org")
+            git("config", "uploadpack.allowFilter", "true")
+            old = root / "old.lean"
+            old.write_text("example : True := trivial\n")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            old.rename(root / "space and\nnewline.lean")
+            git("add", "-A")
+            git("commit", "-qm", "rename")
+            head = git("rev-parse", "HEAD")
+            self.assertEqual(changed_paths(str(root), base, head), ["space and\nnewline.lean"])
+
+    def test_git_runs_fails_and_is_killed_without_waitid(self):
+        with without_waitid(), tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _git(directory, ["init", "-q", "--bare"], _git_env(), 30)
+            self.assertTrue((root / "HEAD").is_file())
+            with self.assertRaisesRegex(RuntimeError, "git rev-parse failed"):
+                _git(directory, ["rev-parse", "--verify", "missing"], _git_env(), 30)
+            # A guardian that closes its own stdout and lives on: EOF arrives at once, so the
+            # timer has to interrupt the fallback wait itself.
+            stand_in = "import os,time\nos.close(1)\ntime.sleep(60)\n"
+            started = time.monotonic()
+            with patch("tauceti_tools.git_inputs._GIT_OWNER", stand_in):
+                with self.assertRaisesRegex(RuntimeError, "git diff timed out"):
+                    _git(directory, ["diff"], _git_env(), 1)
+            self.assertLess(time.monotonic() - started, 20)
+
+
+if __name__ == "__main__":
+    unittest.main()

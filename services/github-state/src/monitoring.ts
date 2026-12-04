@@ -71,6 +71,17 @@ export class RepairMetrics {
     if (event.endsWith('_ms')) { const b = BOUNDS.findIndex(b => value <= b); row.latency[b < 0 ? BOUNDS.length : b]++; }
     this.intervals.set(key, row);
   }
+  merge(other:RepairMetrics,now=Date.now()):void {
+    const minute=Math.floor(now/60000)*60000;
+    for(const [key,row] of this.intervals)if(row.at<minute-59*60000)this.intervals.delete(key);
+    this.dropped+=other.dropped;
+    for(const row of other.snapshot(now)) {
+      const key=JSON.stringify([row.at,row.event,row.lane,row.operation]),prior=this.intervals.get(key);
+      if(prior){prior.n+=row.n;prior.value+=row.value;prior.maximum=Math.max(prior.maximum,row.maximum);prior.latency=prior.latency.map((n,i)=>n+row.latency[i]);continue;}
+      if(this.intervals.size>=10000){let oldest:string|undefined,at=Infinity;for(const [k,r] of this.intervals)if(r.at<at){oldest=k;at=r.at;}if(oldest!==undefined){this.dropped+=this.intervals.get(oldest)!.n;this.intervals.delete(oldest);}}
+      this.intervals.set(key,{...row,latency:[...row.latency]});
+    }
+  }
   snapshot(now = Date.now()): any[] { return [...this.intervals.values()].filter(r => r.at >= now - 3600000); }
   summary(now = Date.now()): any {
     const groups=new Map<string,any>(),latency=new Map<string,{samples:number,buckets:number[]}>();
@@ -155,17 +166,60 @@ export async function within<T>(work:Promise<T>,ms:number):Promise<T> {
   try {return await Promise.race([work,new Promise<T>((_,reject)=>{timer=setTimeout(()=>reject(new Error('monitoring I/O timeout')),ms);})]);}
   finally {if(timer!==undefined)clearTimeout(timer);}
 }
-export function timedBucket(bucket:R2Bucket):R2Bucket {
+// A timeout bounds the caller's wait, not the R2 operation. Keep timed-out
+// work in its owner's budget until it actually settles. Repository maintenance
+// and transactional reads have separate owners. Stateless callers omit an owner
+// to keep the budget invocation-local instead of retaining canceled request I/O.
+const timedBuckets=new WeakMap<object,{buckets:WeakMap<R2Bucket,R2Bucket>,pending:number}>();
+const MAX_TIMED_BUCKET_IO=16;
+const BODY_READS=new Set<PropertyKey>(['text','json','arrayBuffer','blob','bytes']);
+// Diagnostics only: counts R2 calls awaiting a response (each holds one of the
+// invocation's outbound connections until its headers arrive).
+export interface BucketCounters {in_flight:number;max_in_flight:number;started:number;failed:number;starts:Map<number,number>;next:number}
+export const bucketCounters=():BucketCounters=>({in_flight:0,max_in_flight:0,started:0,failed:0,starts:new Map(),next:0});
+export function bucketSnapshot(c:BucketCounters):Record<string,unknown> {
+  const oldest=Math.min(...c.starts.values());
+  return {in_flight:c.in_flight,max_in_flight:c.max_in_flight,started:c.started,failed:c.failed,oldest_ms:Number.isFinite(oldest)?Date.now()-oldest:null};
+}
+export function countedBucket(bucket:R2Bucket,counters:BucketCounters):R2Bucket {
   return new Proxy(bucket,{get(target,key){
     const value=Reflect.get(target,key,target);
     if(typeof value!=='function')return value;
+    return (...args:any[])=>{
+      const id=counters.next++;counters.in_flight++;counters.started++;counters.max_in_flight=Math.max(counters.max_in_flight,counters.in_flight);counters.starts.set(id,Date.now());
+      const done=()=>{counters.in_flight--;counters.starts.delete(id);};
+      let result:any;
+      try{result=value.apply(target,args);}catch(error){done();counters.failed++;throw error;}
+      return Promise.resolve(result).then(v=>{done();return v;},error=>{done();counters.failed++;throw error;});
+    };
+  }});
+}
+export function timedBucket(bucket:R2Bucket,owner?:object):R2Bucket {
+  let budget=owner?timedBuckets.get(owner):undefined;
+  if(!budget){budget={buckets:new WeakMap(),pending:0};if(owner)timedBuckets.set(owner,budget);}
+  const capacity=budget,cache=budget.buckets;
+  const cached=cache.get(bucket);if(cached)return cached;
+  const cancelBody=async(object:any):Promise<void>=>{try{await object?.body?.cancel();}catch{/* A reader can own the stream; its pending operation retains its slot. */}};
+  const tracked=async<T>(work:()=>Promise<T>,late?:(value:T)=>Promise<void>,refused?:()=>void):Promise<T>=>{
+    if(capacity.pending>=MAX_TIMED_BUCKET_IO){refused?.();throw new Error('monitoring I/O busy');}
+    capacity.pending++;
+    let expired=false;
+    const completion=Promise.resolve().then(work).then(async result=>{if(expired&&late)await late(result);return result;}).finally(()=>{capacity.pending--;});
+    try{return await within(completion,1500);}catch(error){expired=true;throw error;}
+  };
+  const proxy=new Proxy(bucket,{get(target,key){
+    const value=Reflect.get(target,key,target);
+    if(typeof value!=='function')return value;
     return async(...args:any[])=>{
-      const result=await within(Promise.resolve(value.apply(target,args)),1500);
+      const result=await tracked(()=>Promise.resolve(value.apply(target,args)),key==='get'?cancelBody:undefined);
       if(key!=='get' || !result)return result;
       return new Proxy(result,{get(object,property){
         const member=Reflect.get(object,property,object);
-        return typeof member==='function'?(...params:any[])=>within(Promise.resolve(member.apply(object,params)),1500):member;
+        if(typeof member!=='function')return member;
+        if(!BODY_READS.has(property))return member.bind(object);
+        return (...params:any[])=>tracked(()=>Promise.resolve(member.apply(object,params)),undefined,()=>{void cancelBody(object);});
       }});
     };
   }});
+  cache.set(bucket,proxy);cache.set(proxy,proxy);return proxy;
 }

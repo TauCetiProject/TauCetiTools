@@ -22,8 +22,9 @@ URLs are never fetched; objects come from this repository's canonical pull refs.
 
 ## Source evidence
 
-A sweep caches at most 2,000 open PRs and the 64 most recently updated closed PRs
-from this repository. Closed parents outside that bounded index are outside
+A sweep caches the complete open-PR index and the 64 most recently updated closed
+PRs from this repository. Discovery is bounded by the sweep's API call, byte and
+time budgets, rather than a PR-count ceiling. Closed parents outside that index are outside
 coverage. Closed state, mergedAt and bors title markers do not establish landing.
 Candidates share non-main commits or have a canonical repository parent head
 branch matching the child's current base. An author, label, shared file, import,
@@ -108,7 +109,18 @@ Missing/deleted/inaccessible source, API pagination/rate limits, source identity
 mismatches, unsupported patches, exceeded bounds and races are recorded gaps
 without closure. An individual merge/root commit is skipped while searching for
 another supported commit; no merge patch is guessed. A failed individual fetch
-does not abort unrelated PRs. Global observation/budget failures fail the run.
+does not abort unrelated PRs. Global observation/budget failures fail the run,
+except GitHub rate limits before enforcement starts: those pass CI with an
+explicit unknown/deferred audit record. Discovered unfinished work stays pending;
+throttled discovery leaves the previous checkpoint authoritative. There is no
+immediate retry loop. A later event or scheduled sweep retries observation.
+Rate limits after enforcement starts still fail the run and retain pending work,
+so partial labeling/explanation/closure is visible. Permission errors are not
+classified as rate limits.
+
+Candidates without the required repository/author provenance are recorded as
+unknown before fetching blobs or searching landing history, even if a more
+expensive audit could establish landing. They cannot authorize enforcement.
 
 `no-confirmed-stack` means only that these bounded checks found no proof. It is
 not a proved-safe result. Undetected forms include:
@@ -136,27 +148,36 @@ not a proved-safe result. Undetected forms include:
 - Repository-owned heads with a bors merged-title marker: confirmed stacks are
   blocked/explained but closure declines because the existing branch deleter
   could otherwise delete the branch.
-- Non-main wakes without a verified association/current repository-and-branch
-  match, and events rejected by GitHub's 100-job concurrency limit. A full queue
-  also rejects new schedule/manual arrivals; reconciliation needs a backlog job
-  that is actually admitted and completes.
+- Missing source identities and incomplete metadata. Incremental batches retain
+  unknown identities for retry on change, a new event, or a recovery sweep; they
+  never interpret incomplete observation as proof that a PR is safe.
 
 An unmerged module dependency without inherited source is not closure evidence.
 Normal build gates and the worker rule to wait for prerequisites still apply.
 
 ## Enforcement, races and retries
 
-Main-target opened/reopened/edited/synchronize/draft events invoke trusted main
-policy. Other bases use an unprivileged wake followed by a main-defined observer.
-Events inspect only the triggering current PR against the parent index; they do
-not initiate a backlog sweep. Out-of-order wake completions recompute current
-branch heads. Missing identities are unknown; a target absent from a complete
-open index is superseded without mutation. Hourly/manual sweeps inspect backlog.
+The batching guarantees below require a caller using checkpoint mode and global
+wake coalescing. Legacy per-event callers still use focused checks and can
+exhaust GitHub's 100 waiting slots; upgrading the checker alone does not change
+workflow scheduling.
 
-Workflow groups coalesce events per PR/fork branch, while backlog groups are
-unique. One job-level FIFO mutation lock uses `queue: max`, up to 100 entries.
-Cancellations are visible and do not constitute coverage. All runs publish JSONL
-in logs, a job summary and a retained artifact. `NO_STACK_APPLY=true` enables
+Main-target source/base events invoke trusted main policy. Draft status alone
+does not change this policy and need not wake the checker. Other bases use
+an unprivileged wake followed by a main-defined observer. A focused invocation
+inspects its selected current PR against the full parent index. A checkpointed
+batch additionally covers changed and unfinished PRs from other notifications.
+Out-of-order or stale wakes cannot substitute an old head for current metadata.
+A target absent from the complete open index can be retired without mutation.
+Full sweeps every six hours and manual full sweeps re-evaluate unchanged identities too.
+
+The batching workflow coalesces automatic wakes globally, keeping the active run
+and newest waiting wake. Explicit requests and scheduled sweeps remain distinct;
+one job-level FIFO mutation lock serializes all writes. Cancelled waiting wakes
+are not coverage: the next batch must rediscover their changed PR identities.
+All runs publish JSONL
+in logs (including the executing step when `--report` is used), a job summary and
+a retained artifact. `NO_STACK_APPLY=true` enables
 automatic checks/enforcement. Otherwise automatic jobs skip and manual audits
 remain available. Manual dispatch defaults to dry-run; `dispatch` allows only a
 manual apply selecting one positive PR number for a canary.
@@ -198,3 +219,68 @@ read-only audit; omit the number for backlog. `--apply` requires `STACK_ACTOR` t
 authenticate policy comments. Deployments need a NEW main-defined dispatch using
 the reviewed source; a changed closing path needs actual detection, explanation,
 closure, preserved branch and observed admitted-child withdrawal verification.
+
+
+## Batched observation and continuation
+
+`--state-in state.json --state-out next.json` enables incremental batches.
+`--prs N ...` selects multiple explicit targets without requiring separate
+source preparation. Without checkpoint arguments, the focused/backlog interface
+continues to support the deployed caller during rollout.
+
+Checkpoint version 1 contains a reporting `watermark`, ordered `pending` PR
+numbers, `checked` and `failed` identities (head SHA, updated time and base ref),
+and a mode and policy-source hash. Each batch enumerates the same complete
+open-PR index needed by the detector, following pages until the final short or
+empty page. The index has no PR-count ceiling; the existing API request, byte
+and time budgets still bound discovery. Checkpoint validation uses its byte
+bound rather than a PR-count ceiling. Every new or changed identity is
+selected, regardless of its timestamp, unless that exact identity is a retained
+unknown awaiting a new event or sweep. This avoids dropping a PR skipped during
+changing API pagination or delayed reads. Event targets are selected explicitly.
+Event targets run first, followed by unfinished work in FIFO order, other changed
+identities, and sweep-only rechecks. Repeated sweeps do not reorder the unfinished
+tail. The comparison
+index includes other open PRs and bounded recent-closed parents. Checkpoints grant
+no closure authority; fresh checks before every mutation remain mandatory.
+
+Missing, invalid or expired artifacts recover by selecting every current open PR.
+A different dry-run/apply mode or policy-source hash also requests recovery.
+`--sweep`, or a schedule/manual-backlog invocation with no focused targets, adds
+all current PRs including unchanged unknowns. Scheduled recovery resumes retained
+work rather than restarting at the first child. Closed targets are retired after
+the complete open index is obtained; if one temporarily disappears during paging,
+its unrecorded identity is rediscovered when it next appears.
+
+Unvisited work, transient fetch/network/server failures and identity races remain
+`pending`. Identity races and a child interrupted after successful progress stay
+at the front for a fresh snapshot; zero-progress budget failures rotate to the
+tail so the next batch can try unrelated work. Source/metadata gaps and child
+cost limits are retained in `failed`, retried on identity change, a new explicit
+event, or a sweep. No retry count drops coverage. This prevents one permanently
+ambiguous or expensive child occupying every batch. Finished inspections are
+saved individually. A runner loss before artifact publication can repeat work.
+
+Restore and publish inside the job holding the shared mutation lock. Publish only
+the output checkpoint file, including on failure; restore the latest artifact
+from this exact trusted main-defined workflow. Artifact publication commits
+progress; a failed publication leaves the old artifact authoritative. Discover
+artifacts directly because cancelled pending runs do not have useful state.
+Budget exhaustion is successful deferral only after the current invocation saved
+its own state and successfully completed a child. Zero-progress and mutation-time budget
+failures remain red, as do unexpected execution and persistence failures.
+Dry-run and focused manual invocations must not restore or publish the automatic
+apply checkpoint artifact;
+`--pr` rejects combination with `--state-out` to protect one-PR canaries.
+
+Automatic wakes can then coalesce globally: one running batch and the newest
+waiting wake cover all metadata updates, including notifications replaced before
+taking a runner. Keep manual and scheduled requests outside automatic replacement
+and all policy mutations under the same global lock. Full recovery sweeps share
+this checkpoint so continuation does not restart at the first PR. No extra merge
+gate or fixed debounce is needed.
+
+For local regression tests in TauCetiTools run
+`python3 -m unittest discover -s tests -p test_stack_batch.py`. Coverage includes collapsed notifications,
+latest identities, interruption and publication failure, shared source setup,
+fair continuation, stale fork wakes and read-only execution.

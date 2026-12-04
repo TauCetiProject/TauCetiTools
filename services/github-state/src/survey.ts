@@ -1,6 +1,9 @@
 import spec from '../../../tauceti_tools/survey_contract.json';
 
 export const SURVEY_CONTRACT=spec.id;
+// Rebuild derived fragments from cached comments; keep the public wire contract unchanged.
+// queue-recovery: rebase_authors gained tauceti-queue[bot], so cached queue comments are reprojected.
+export const SURVEY_INDEX_VERSION=spec.id+':completed-scoreboards:queue-recovery';
 const object=(v:any)=>v!==null && typeof v==='object' && !Array.isArray(v);
 const parse=(text:string)=>{try{return JSON.parse(text);}catch{return null;}};
 const matches=(pattern:string,body:string)=>[...body.matchAll(new RegExp(pattern,'g'))];
@@ -21,26 +24,27 @@ export function inScope(row:any,roadmap='any',skip:string[]=[]): boolean {
   return !['','any','auto'].includes(roadmap)?areas.includes(roadmap):areas.some(a=>!skip.includes(a));
 }
 export function compactMeta(value:any): any {
-  if(!object(value)) return null;
+  if(!object(value) || value.mode==='init') return null;
   const out:any=Object.fromEntries(spec.meta_fields.filter(k=>Object.hasOwn(value,k)).map(k=>[k,value[k]]));
   if(Array.isArray(out.runs)) out.runs=out.runs.filter(object).map((r:any)=>Object.fromEntries(spec.run_fields.filter(k=>Object.hasOwn(r,k)).map(k=>[k,r[k]])));
   return out;
 }
 // Project once on each comment mutation; never retain prose in this index.
 export function issueFragment(c:any): any {
-  const body=c.body || '',meta=matches(spec.meta_pattern,body),claim=matches(spec.claim_pattern,body)[0];
+  const body=c.body || '',meta=matches(spec.meta_pattern,body);
   const parsed=meta.length?parse(meta[meta.length-1][1]):null;
-  const value=claim?parse(claim[1]):null;
-  const marker=object(value) && Number.isSafeInteger(value.expires_at)?{head:value.head ?? null,expires_at:value.expires_at,providers:Array.isArray(value.providers)?value.providers.filter((p:any)=>typeof p==='string'):[]}:null;
   const rebase=spec.rebase_authors.includes(c.user?.login) && body.startsWith('Merge-queue recovery for head `')?body.split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/).flatMap((line:string)=>line.match(/^<!--tauceti-rebase:v1 ([a-f0-9]{40})-->$/)?.slice(1) || []):[];
-  return {id:String(c.id),updated:c.updated_at || '',meta:body.includes(spec.scoreboard)?compactMeta(parsed):null,marker,rebase_heads:rebase};
+  return {id:String(c.id),updated:c.updated_at || c.created_at || '',meta:body.includes(spec.scoreboard)?compactMeta(parsed):null,rebase_heads:rebase};
 }
 export function reviewFragment(c:any): any {
   const body=c.body || '',root=c.in_reply_to_id==null?matches(spec.rubric_pattern,body)[0]?.[1]:null;
   return {id:String(c.id),parent:c.in_reply_to_id==null?null:String(c.in_reply_to_id),root:root || null,reply:!body.includes('tauceti-reply:') && !body.includes('tauceti-rubric:'),created_at:c.created_at ?? null};
 }
+const commentId=(c:any)=>/^[0-9]+$/.test(String(c.id))?BigInt(c.id):-1n;
 export function summarizeFragments(issues:any[],reviews:any[]): any {
-  const sorted=[...issues].sort((a,b)=>a.updated<b.updated?1:a.updated>b.updated?-1:0);
+  // Newest first: the last edit, then the larger comment id, then the later input position,
+  // exactly as survey_facts.scoreboard and the queue's admission rule order them.
+  const sorted=issues.map((c,index)=>({c,index})).sort((a,b)=>a.c.updated<b.c.updated?1:a.c.updated>b.c.updated?-1:commentId(b.c)<commentId(a.c)?-1:commentId(b.c)>commentId(a.c)?1:b.index-a.index).map(x=>x.c);
   const meta=sorted.find(c=>c.meta!==null)?.meta ?? null;
   const roots=new Map(reviews.filter(c=>c.root).map(c=>[c.id,c.root]));
   let contest:any=null;
@@ -48,12 +52,12 @@ export function summarizeFragments(issues:any[],reviews:any[]): any {
     const rubric=roots.get(c.parent);
     if(rubric && c.reply && /^[0-9]+$/.test(c.id) && (!contest || BigInt(c.id)>BigInt(contest.id))) contest={id:c.id,rubric,created_at:c.created_at};
   }
-  return {meta,markers:issues.filter(c=>c.marker).map(c=>c.marker),contest,rebase_heads:[...new Set(issues.flatMap(c=>c.rebase_heads))].sort()};
+  return {meta,contest,rebase_heads:[...new Set(issues.flatMap(c=>c.rebase_heads))].sort()};
 }
 export function summarize(issues:any[],reviews:any[]): any {return summarizeFragments(issues.map(issueFragment),reviews.map(reviewFragment));}
 export function compactPR(row:any): any {
   const {body,statusCheckRollup,...rest}=row;
   // Only fields consumed by PRInfo; exclude history, descriptions and diff data.
-  const keys=['number','headRefOid','headRefName','headRepositoryOwner','headRepository','isDraft','mergeable','author','title','labels','updatedAt','state'];
+  const keys=['number','baseRefName','headRefOid','headRefName','headRepositoryOwner','headRepository','isDraft','mergeable','author','title','labels','updatedAt','state'];
   return {...Object.fromEntries(keys.filter(k=>Object.hasOwn(rest,k)).map(k=>[k,rest[k]])),target_focuses:row.target_focuses || targetFocuses(body),statusCheckRollup:statusCheckRollup || []};
 }

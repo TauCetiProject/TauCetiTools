@@ -1,10 +1,12 @@
 # PostgreSQL repository storage
 
-Production remains on SQLite. Backend selection and production data cutover are
-owned by [#316](https://github.com/TauCetiProject/TauCetiWorker/issues/316), after
-both the recovery release and this backend have been deployed and tested. No
-client change, GitHub bootstrap, schema migration or PostgreSQL query occurs
-merely because this code is deployed with the existing configuration.
+The production repository uses PostgreSQL following the 2026-10-26
+[#316](https://github.com/TauCetiProject/TauCetiWorker/issues/316) cutover. The
+[accepted release receipt](validation/migration-production-release-2026-10-26.json)
+records deployed prerequisites, import verification, unchanged-client checks and
+retained recovery data. Backend selection remains explicit for each repository;
+deploying this code alone does not migrate an unselected repository, bootstrap
+GitHub inventory or require a client upgrade.
 
 ## Ownership and transactions
 
@@ -42,6 +44,16 @@ unreferenced and cannot replace a newer page. Final publication retires the map;
 legacy deterministic page keys remain readable. Source export verifies both
 address formats, so S2 can preserve partial jobs without changing client cursors. Only the existing installation Durable Object
 reserves quota, sends GitHub requests and maintains real cooldowns.
+
+Stored reads outside transactions run over a small pool of read-only WebSocket
+sessions, at most three at once, leaving the rest of the Durable Object's six
+outbound connections to the writer and R2. Stored scan pages, the large
+prefetch batches of surveys, activity and publication, and the background
+retirement and diagnostics scans may hold at most two of
+those slots and fill at most half of the admission queue, so small reads always
+keep one slot that slow large reads cannot occupy. A read not admitted within 5 s fails as
+unavailable; `/v1/health` reports admissions, sheds and timings per class under
+`outbound.http_reads.by_class`.
 
 Resource changes, memberships, projections, repair jobs, change revisions and
 the final delivery receipt commit together. R2 writes finish before their
@@ -117,8 +129,9 @@ its compute and migrations untouched.
 Credentials are held in operator secrets and server/CI secret stores, never in
 this repository or client configuration. CI receives only the two isolated test
 URLs as `STATE_TEST_POSTGRES_URL` and `STATE_TEST_POSTGRES_MIGRATION_URL`; it has
-no Neon API key or production credential. The PostgreSQL CI job runs for trusted
-repository branches. Fork pull requests still run the SQLite suite.
+no Neon API key or production credential. Only `main` pushes use them; pull requests
+run the PostgreSQL suite against a local database (README, "PostgreSQL CI budget and
+timings").
 
 ## Explicit test setup
 

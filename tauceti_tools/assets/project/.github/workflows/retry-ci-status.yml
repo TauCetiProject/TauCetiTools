@@ -1,14 +1,20 @@
 name: Retry CI status publication
 
-# Replay retained terminal statuses only; never rerun the source build.
+# Replay retained statuses, and recover abandoned PR builds on the existing workflow.
 on:
   workflow_run:
     workflows: [pr-build]
     types: [completed]
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      source_run_id: {description: "Completed original build run", type: string, default: ""}
+      source_attempt: {description: "Original run attempt", type: string, default: "1"}
 
 permissions:
   contents: read
-  actions: read
+  actions: write
   pull-requests: read
   statuses: write
 
@@ -16,6 +22,8 @@ jobs:
   publish:
     uses: __TOOLS_REPO__/.github/workflows/retry-ci-status.yml@__TOOLS_REF__
     with:
+      source_run_id: ${{ inputs.source_run_id || '' }}
+      source_attempt: ${{ inputs.source_attempt || '1' }}
       tools_repository: __TOOLS_REPO__
       tools_ref: __TOOLS_REF__
       project_ref: ${{ github.workflow_sha }}

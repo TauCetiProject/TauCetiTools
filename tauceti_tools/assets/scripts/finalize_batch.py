@@ -15,16 +15,21 @@ from pathlib import Path
 
 from github_api import APIError, Deferred, GitHub
 
-from bors_observation import MAX_BYTES, REPO, observation, sha
+from bors_observation import MAX_BYTES, REPO, observation, sha, valid_observation
 from bors_train_identity import candidate_ref
 
 PUBLISHER = "publish-merge-group-cache / publish"
 CONFIRM = "Confirm the exact revision map on the public endpoint"
 ACQUISITION_SECONDS = 300
-PUBLICATION_SECONDS = 1200
+PUBLICATION_SECONDS = 2700
 POST_RETRY_SECONDS = 600
-MACHINE_LABEL = "nscloud-ubuntu-24.04-amd64-4x8-with-features;job.priority=0"
+MACHINE_LABEL = "ubuntu-24.04"
 API_ROOT = "https://api.github.com/repos/" + REPO
+
+
+def named(job, name):
+    """A job of this workflow, also when a caller's stub prefixes it with `<caller job> / `."""
+    return job["name"] == name or job["name"].endswith(" / " + name)
 
 
 _client = None
@@ -55,7 +60,7 @@ def publication_job(data):
     jobs = data["jobs"]
     if data["total_count"] != len(jobs) or len(jobs) > 100:
         raise ValueError("incomplete jobs response")
-    matches = [job for job in jobs if job["name"] == PUBLISHER]
+    matches = [job for job in jobs if named(job, PUBLISHER)]
     if len(matches) > 1:
         raise ValueError("ambiguous publisher")
     return matches[0] if matches else None
@@ -63,9 +68,29 @@ def publication_job(data):
 
 def isolated_runner(data, job, run_id):
     """Require the selected nonprivileged labels and a different sandbox runner."""
-    labels = {MACHINE_LABEL, f"namespace-features:github.run-id={run_id}"}
-    sandbox = [item for item in data["jobs"] if item["name"] == "sandboxed-build"]
-    return (set(job.get("labels", [])) == labels and bool(job.get("runner_name"))
+    labels = {MACHINE_LABEL}
+    actual = set(job.get("labels", []))
+    isolated = actual == labels
+    configured = os.environ.get("CI_PUBLISHER_RUNNER_LABELS")
+    if configured:
+        try:
+            required = json.loads(configured)
+            if not isinstance(required, list) or not all(isinstance(label, str) for label in required):
+                return False
+            required = set(required)
+            base = {"self-hosted", "linux", "x64", "tauceti-fleet-queue-control"}
+            machines = required - base
+            if not base <= required or len(machines) != 1 or not re.fullmatch(r"fleet-[a-f0-9]{32}", next(iter(machines))):
+                return False
+            # Jobs expose requested labels, not every label registered on the runner.
+            # The Fleet name binds its fresh instance to the requested permanent machine.
+            machine = next(iter(machines)).removeprefix("fleet-")
+            isolated = (actual == required
+                        and bool(re.fullmatch("fleet-" + machine[:12] + r"-[a-f0-9]{16}", job.get("runner_name", ""))))
+        except (ValueError, TypeError):
+            return False
+    sandbox = [item for item in data["jobs"] if named(item, "sandboxed-build")]
+    return (isolated and bool(job.get("runner_name"))
             and len(sandbox) == 1 and bool(sandbox[0].get("runner_name"))
             and job["runner_name"] != sandbox[0]["runner_name"])
 
@@ -94,10 +119,10 @@ def wait_publication(run_id, attempt, *, fetch=api, clock=time.monotonic, sleep=
                     "completed_at", "runner_name", "labels")}), flush=True)
                 previous = current
             if job["status"] == "completed" and not job.get("runner_name"):
-                return "failure", "publisher completed without acquiring a runner; inspect run jobs and Namespace routing"
+                return "failure", "publisher completed without acquiring a runner; inspect run jobs and publisher routing"
             if job.get("runner_name") and job["status"] in {"in_progress", "completed"}:
                 if not isolated_runner(data, job, run_id):
-                    return "failure", "publisher runner/labels are not isolated; inspect Namespace routing"
+                    return "failure", "publisher runner/labels are not isolated; inspect publisher routing"
             if job["status"] == "completed":
                 confirmed = any(step.get("name") == CONFIRM and step.get("conclusion") == "success"
                                 for step in job.get("steps", []))
@@ -107,15 +132,27 @@ def wait_publication(run_id, attempt, *, fetch=api, clock=time.monotonic, sleep=
         if job is not None and job["status"] == "in_progress" and job.get("runner_name"):
             acquired = True
         if not acquired and elapsed >= ACQUISITION_SECONDS:
-            return "failure", "publisher not acquired/observable in 5m; inspect run jobs and Namespace routing"
+            return "failure", "publisher not acquired/observable in 5m; inspect run jobs and publisher routing"
         if elapsed >= PUBLICATION_SECONDS:
-            return "failure", "isolated publication exceeded 20m; inspect run jobs and Namespace capacity"
+            return "failure", "isolated publication exceeded 45m; inspect run jobs and publisher capacity"
         sleep(30)
+
+
+def confirmed_withdrawal(data, *, batch_id, branch):
+    """Only an explicit cancellation of the requested batch proves withdrawal."""
+    if not valid_observation(data, branch) or type(batch_id) is not int or batch_id <= 0:
+        return False
+    batch = data.get("requested_batch")
+    return (isinstance(batch, dict) and type(batch.get("id")) is int
+            and batch["id"] == batch_id and batch.get("base") == branch
+            and batch.get("state") == "canceled")
 
 
 def terminal_state(env, *, wait=wait_publication, observe=observation):
     """Keep failed/canceled audits red and revalidate bors before a green status."""
-    if env.get("BUILD_JOB_RESULT") != "success" or env.get("BUILD_STATE") != "success":
+    # Reporting can fail after the trusted audit verdict has been recorded.
+    # Canceled/skipped jobs and absent or failed audits still cannot pass.
+    if env.get("BUILD_JOB_RESULT") not in {"success", "failure"} or env.get("BUILD_STATE") != "success":
         return "failure", env.get("BUILD_DESCRIPTION") or "sandboxed merge-group build did not complete"
     if env.get("PUBLICATION_REQUIRED") == "true":
         state, description = wait(int(env["GITHUB_RUN_ID"]), int(env["GITHUB_RUN_ATTEMPT"]))
@@ -133,6 +170,8 @@ def terminal_state(env, *, wait=wait_publication, observe=observation):
                     if attempt == 2:
                         raise
                     time.sleep(5 * (attempt + 1))
+            if confirmed_withdrawal(data, batch_id=batch_id, branch=branch):
+                return "withdrawn", "batch withdrawn; no verdict posted"
             candidate_ref(data, env["STATUS_SHA"], env["BORS_BASE_SHA"],
                           batch_id=batch_id, branch=branch)
         except (OSError, ValueError, KeyError, TypeError):
@@ -235,6 +274,8 @@ def finalize(env, target, *, resume=False):
         except (OSError, APIError, ValueError, KeyError, TypeError) as error:
             state, description = "failure", "batch finalization failed: " + type(error).__name__
             break
+    if state == "withdrawn":
+        return finish_withdrawal(target)
     payload = dict(state=state, context="build", description=description[:140],
                    target_url=f"https://github.com/{REPO}/actions/runs/{env['GITHUB_RUN_ID']}")
     intent = status_intent(env, payload)
@@ -273,6 +314,12 @@ def discard_intent(target):
         Path(target).unlink(missing_ok=True)
 
 
+def finish_withdrawal(target):
+    discard_intent(target)
+    print("::notice::batch withdrawn; no verdict posted", flush=True)
+    return 0
+
+
 def publish(intent, *, target=None, resume=False):
     """Retry only publication, preserving the completed result and attempt fence."""
     validate_intent(intent)
@@ -294,20 +341,28 @@ def publish(intent, *, target=None, resume=False):
                 print("::notice::newer run already published build status; obsolete intent discarded", flush=True)
                 discard_intent(target)
                 return 0 if resume else 1
-            if latest.get("conclusion") == "cancelled":
+            canceled = latest.get("conclusion") == "cancelled"
+            if canceled:
                 payload.update(state="failure", description="batch workflow was canceled; redispatch current batch")
-            if payload["state"] == "success" and intent.get("bors"):
+            if intent["payload"]["state"] == "success" and intent.get("bors"):
                 bors = intent["bors"]
                 # A staging generation can become obsolete without this run
                 # acquiring a new attempt. Revalidate after every quota wait.
                 try:
                     observed = observation(bors["batch_id"], bors["base_ref"])
-                    candidate_ref(observed, revision, bors["base_sha"],
-                                  batch_id=bors["batch_id"], branch=bors["base_ref"])
+                    if confirmed_withdrawal(observed, batch_id=bors["batch_id"], branch=bors["base_ref"]):
+                        return finish_withdrawal(target)
+                    if not canceled:
+                        candidate_ref(observed, revision, bors["base_sha"],
+                                      batch_id=bors["batch_id"], branch=bors["base_ref"])
                 except (ValueError, KeyError, TypeError):
-                    print("::notice::obsolete or unconfirmed bors generation will not publish success", flush=True)
-                    discard_intent(target)
-                    return 0 if resume else 1
+                    if not canceled:
+                        print("::notice::obsolete or unconfirmed bors generation will not publish success", flush=True)
+                        discard_intent(target)
+                        return 0 if resume else 1
+                except OSError:
+                    if not canceled:
+                        raise
             api(f"/statuses/{revision}", payload)
             discard_intent(target)
             print(f"Posted build={payload['state']} on {revision}: {payload['description']}", flush=True)

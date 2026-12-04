@@ -41,12 +41,12 @@ class StatusIntentTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name)
         self.env = patch.dict(os.environ, {'RUNNER_TEMP': str(self.directory), 'GITHUB_REPOSITORY': 'Owner/Repo',
-                                          'GITHUB_RUN_ID': '123', 'GITHUB_RUN_ATTEMPT': '2'}, clear=True)
+                                          'GITHUB_RUN_ID': '123', 'GITHUB_RUN_ATTEMPT': '2', 'CI_STATUS_MERGE_BACKEND': 'bors'}, clear=True)
         self.env.start()
         self.addCleanup(self.env.stop)
         self.sha = 'a' * 40
         self.run = {'id': 123, 'run_attempt': 2, 'conclusion': None, 'run_started_at': '2026-10-21T02:00:00Z'}
-        self.pull = {'head': {'sha': self.sha}, 'base': {'ref': 'main'}}
+        self.pull = {'state': 'open', 'head': {'sha': self.sha}, 'base': {'ref': 'main'}}
 
     def record(self, context='build', **kwargs):
         return ci_status.record_intent(self.sha, context, 'success', 'trusted checks passed',
@@ -59,6 +59,22 @@ class StatusIntentTests(unittest.TestCase):
         self.assertTrue(fake.reported)
         return result, fake
 
+    def test_closed_pr_and_accepted_local_testing_suppress_cancellation_reporting(self):
+        for closed in (False, True):
+            path, record = self.record()
+            pull = dict(self.pull)
+            if closed:
+                pull["state"] = "closed"
+                replies = [self.run, pull]
+            else:
+                pull["labels"] = [dict(name="self-tested")]
+                replies = [self.run, pull, dict(statuses=[dict(context="self-tested/7", state="success", id=1)])]
+            with patch.object(ci_status, "eligible", return_value=not closed):
+                ok, fake = self.publish([(path, record)], replies)
+            self.assertTrue(ok)
+            self.assertFalse(any(call[0] == "POST" for call in fake.calls))
+            self.assertFalse(path.exists())
+
     def test_intent_saved_before_any_request_and_invalid_sha_does_not_write(self):
         with patch.object(ci_status, 'GitHub') as api:
             for value in ('', 'main', self.sha + '\n', '0' * 40):
@@ -69,6 +85,23 @@ class StatusIntentTests(unittest.TestCase):
             path, record = self.record()
             self.assertEqual(json.loads(path.read_text()), record)
             api.assert_not_called()
+
+    def test_main_integration_posts_without_a_pr_fence_even_for_self_tested_heads(self):
+        path, record = ci_status.record_intent(self.sha, 'main-integration', 'failure', 'B=abc T=def failed')
+        self.assertIsNone(record['pr'])
+        with patch.object(ci_status, 'eligible', return_value=True) as eligible:
+            ok, fake = self.publish([(path, record)], [self.run, {}])
+        self.assertTrue(ok)
+        eligible.assert_not_called()
+        self.assertFalse(any('/pulls/' in call[1] for call in fake.calls))
+        posts = [call for call in fake.calls if call[0] == 'POST']
+        self.assertEqual([(call[1], call[2]['context'], call[2]['state']) for call in posts],
+                         [(f'repos/Owner/Repo/statuses/{self.sha}', 'main-integration', 'failure')])
+
+    def test_old_receipt_does_not_override_current_label_intent(self):
+        _, record = self.record()
+        assertion = dict(context="self-tested/7",state="success")
+        self.assertFalse(ci_status.newer_status(record, ({"self-tested/7":assertion},True),self.run["run_started_at"]))
 
     def test_healthy_three_status_group_reuses_identity_and_status_snapshot(self):
         records = [self.record(context) for context in ('bump-guard', 'build', 'scope')]
@@ -86,6 +119,17 @@ class StatusIntentTests(unittest.TestCase):
         self.assertTrue(first[0].exists())
         self.assertFalse(second[0].exists())
         self.assertEqual(len(fake.calls), 5)
+
+    def test_transient_batch_scope_500_retries_with_fresh_identity(self):
+        path, record = ci_status.record_intent(self.sha, 'scope', 'success', 'pass')
+        error = ci_status.APIError('GET', 'compare/base...head', 500, {'message': 'temporary'})
+        with patch.object(ci_status, 'scope_approved', side_effect=[error, True]), patch.object(ci_status.time, 'sleep') as sleep:
+            result, fake = self.publish([(path, record)], [self.run, self.run, {}], max_wait=600)
+        self.assertTrue(result)
+        self.assertFalse(path.exists())
+        sleep.assert_called_once_with(2)
+        self.assertEqual(sum('/actions/runs/' in call[1] for call in fake.calls), 2)
+        self.assertEqual([call[0] for call in fake.calls].count('POST'), 1)
 
     def test_quota_without_wait_budget_retains_intent(self):
         record = self.record()
@@ -192,18 +236,43 @@ class StatusIntentTests(unittest.TestCase):
         record = self.approved_scope()
         with patch.object(ci_status, 'scope_approved', return_value=False) as approval:
             result, fake = self.publish([record], [self.run, self.pull, {}])
-        self.assertFalse(result)
+        self.assertTrue(result)
         self.assertEqual(approval.call_count, 1)
         self.assertEqual(fake.calls[-1][2]['state'], 'failure')
         self.assertEqual(fake.calls[-1][2]['context'], 'scope')
         self.assertFalse(record[0].exists())
+
+    def test_resume_succeeds_when_build_passes_and_scope_approval_is_rejected(self):
+        records = [self.record(context) for context in ('build', 'bump-guard')]
+        records.append(self.approved_scope())
+        fake = FakeGitHub([self.run, self.pull, {}, {}, {}])
+        with patch.object(ci_status, 'GitHub', return_value=fake), \
+                patch.object(ci_status, 'scope_approved', side_effect=[True, True, False]), \
+                patch.object(sys, 'argv', ['ci_status.py', 'resume', str(records[0][0].parent)]):
+            self.assertEqual(ci_status.main(), 0)
+        posts = [call[2] for call in fake.calls if call[0] == 'POST']
+        self.assertEqual([(p['context'], p['state']) for p in posts],
+                         [('build', 'success'), ('bump-guard', 'success'), ('scope', 'failure')])
+        self.assertEqual(posts[-1]['description'], 'no valid current bors scope approval')
+        self.assertTrue(all(not path.exists() for path, _ in records))
+
+    def test_failed_delivery_of_scope_rejection_retains_intent_and_fails(self):
+        record = self.approved_scope()
+        failure = ci_status.APIError('POST', 'path', 422, {'message': 'invalid'})
+        with patch.object(ci_status, 'scope_approved', return_value=False):
+            result, fake = self.publish([record], [self.run, self.pull, failure])
+        self.assertFalse(result)
+        self.assertTrue(record[0].exists())
+        self.assertEqual(fake.calls[-1][2]['state'], 'failure')
+        self.assertEqual(fake.calls[-1][2]['context'], 'scope')
 
     def test_quota_retry_rechecks_scope_approval_before_posting(self):
         record = self.approved_scope()
         with patch.object(ci_status, 'scope_approved', side_effect=[True, False]) as approval, patch.object(ci_status.time, 'sleep'):
             result, fake = self.publish([record], [self.run, self.pull,
                                        ci_status.Deferred('write', ci_status.time.time() + 1), self.run, self.pull, {}], max_wait=10)
-        self.assertFalse(result)
+        self.assertTrue(result)
+        self.assertFalse(record[0].exists())
         self.assertEqual(approval.call_count, 2)
         self.assertEqual(fake.calls[3][2]['state'], 'success')
         self.assertEqual(fake.calls[-1][2]['state'], 'failure')
@@ -216,12 +285,35 @@ class StatusIntentTests(unittest.TestCase):
             self.assertEqual(kwargs['api']('pulls/7'), {'number': 7})
             self.assertEqual(kwargs['api']('/user/123'), {'id': 123})
             return True
-        with patch.object(ci_status.bors_scope_approval, 'observation', return_value={}), patch.object(ci_status.bors_scope_approval, 'verify', side_effect=verify):
+        with patch.object(ci_status.bors_scope_approval, 'observation_with_admission', return_value=({}, None)), patch.object(ci_status.bors_scope_approval, 'verify', side_effect=verify):
             self.assertTrue(ci_status.scope_approved(fake, record))
         self.assertEqual([call[1] for call in fake.calls], ['repos/TauCetiProject/TauCeti/pulls/7', '/user/123'])
         limited = ci_status.Deferred('read', ci_status.time.time() + 3600)
-        with patch.object(ci_status.bors_scope_approval, 'observation', return_value={}), patch.object(ci_status.bors_scope_approval, 'verify', side_effect=limited), self.assertRaises(ci_status.Deferred):
+        with patch.object(ci_status.bors_scope_approval, 'observation_with_admission', return_value=({}, None)), patch.object(ci_status.bors_scope_approval, 'verify', side_effect=limited), self.assertRaises(ci_status.Deferred):
             ci_status.scope_approved(fake, record)
+
+    def test_frozen_scope_capability_and_refresh_reach_verifier(self):
+        with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'TauCetiProject/TauCeti'}):
+            _, record = self.approved_scope()
+        capability = ci_status.bors_scope_approval.FROZEN_ADMISSION
+        observed = ({'authority': 'first'}, capability)
+        with patch.object(ci_status.bors_scope_approval, 'observation_with_admission', return_value=observed) as observe:
+            def verify(data, head, base, **kwargs):
+                self.assertEqual(data, observed[0])
+                self.assertEqual(kwargs['admission'], capability)
+                self.assertEqual(kwargs['refresh'](), observed)
+                return True
+            with patch.object(ci_status.bors_scope_approval, 'verify', side_effect=verify):
+                self.assertTrue(ci_status.scope_approved(FakeGitHub([]), record))
+            self.assertEqual(observe.call_count, 2)
+
+    def test_queue_cannot_replay_a_bors_scope_waiver(self):
+        with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'TauCetiProject/TauCeti'}):
+            _, record = self.approved_scope()
+        with patch.dict(os.environ, {'CI_STATUS_MERGE_BACKEND': 'queue'}), \
+                patch.object(ci_status.bors_scope_approval, 'observation_with_admission') as observation:
+            self.assertFalse(ci_status.scope_approved(FakeGitHub([]), record))
+            observation.assert_not_called()
 
     def test_batch_paths_are_relative_unique_sorted_and_bounded(self):
         approval = {'head': self.sha, 'base': 'b' * 40, 'batch_id': 5, 'paths': ['TauCeti/X.lean', 'scripts/x']}
@@ -253,7 +345,7 @@ class StatusIntentTests(unittest.TestCase):
     def test_scope_observation_network_failure_is_not_a_valid_revocation(self):
         with patch.dict(os.environ, {'GITHUB_REPOSITORY': 'TauCetiProject/TauCeti'}):
             _, record = self.approved_scope()
-        with patch.object(ci_status.bors_scope_approval, 'observation', side_effect=OSError('network')), self.assertRaises(OSError):
+        with patch.object(ci_status.bors_scope_approval, 'observation_with_admission', side_effect=OSError('network')), self.assertRaises(OSError):
             ci_status.scope_approved(FakeGitHub([]), record)
 
     def test_newer_run_skips_only_its_exact_context(self):

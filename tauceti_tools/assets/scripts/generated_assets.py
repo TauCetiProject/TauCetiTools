@@ -11,7 +11,8 @@ that never arrived. Nothing failed -- the artifact was simply missing them.
 
 Derive the pull-request, daily CI, and roadmap completion assets from each generator's
 `ASSET_NAMES`. The rest is named here because those generators take their output path
-from the workflow rather than declaring it, so there is nothing to import.
+from the workflow rather than declaring it, or run in another repository, so there is nothing
+to import.
 """
 
 import ci_daily_graphs
@@ -26,8 +27,9 @@ OTHER_ASSETS = [
     "pipeline-health.json",   # scripts/pipeline_health.py
     "ci-fleet-72h.svg",       # scripts/ci_stats_graphs.py
     "ci-fleet-30d.svg",       # scripts/ci_stats_graphs.py
-    "ci-stats.json",          # scripts/ci_stats_graphs.py
     "ci-freshness.json",      # independent CI chart coverage/status
+    "dependents.svg",         # downloaded from TauCetiProject/TauCetiDependents
+    "dependents.html",        # downloaded from TauCetiProject/TauCetiDependents
 ]
 
 GENERATED_ASSETS = (list(pr_stats_graphs.ASSET_NAMES) + list(ci_daily_graphs.ASSET_NAMES)

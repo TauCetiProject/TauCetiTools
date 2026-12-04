@@ -9,7 +9,15 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .project import ConfigError, bootstrap, conf_argument, configuration_source, load, save_snapshot
+from .project import (
+    ConfigError,
+    bootstrap,
+    bootstrap_qualified,
+    conf_argument,
+    configuration_source,
+    load,
+    save_snapshot,
+)
 
 
 def parser():
@@ -24,6 +32,8 @@ def parser():
     config.add_argument("action", choices=("show", "refresh", "environment"))
     config.add_argument("--resolved", action="store_true")
     config.add_argument("--github-env", type=Path)
+    config.add_argument("--qualified", action="store_true",
+                        help="Export snapshot bindings for ported forge-aware consumers")
     doctor = sub.add_parser("doctor")
     extras = doctor.add_mutually_exclusive_group()
     extras.add_argument("--no-extras", dest="extras", action="store_false", help="Report only core setup checks")
@@ -42,6 +52,10 @@ def parser():
     upgrade.add_argument("--apply", action="store_true")
     upgrade.add_argument("--tool", choices=("tools", "review", "progress", "docgen", "bors"), required=True)
     upgrade.add_argument("--ref", required=True)
+    numproj = sub.add_parser(
+        "numproj", help="Replace numeric projections (x.1) with named ones; run from a built project checkout"
+    )
+    numproj.add_argument("args", nargs=argparse.REMAINDER)
     script = sub.add_parser("script")
     script.add_argument("name")
     script.add_argument("args", nargs=argparse.REMAINDER)
@@ -100,6 +114,12 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
         conf, argv = conf_argument(argv)
+        if argv[:1] == ["numproj"]:
+            from .templates import ASSETS
+
+            # Stdlib-only and needs no project configuration: the scanner reads the checkout itself.
+            # Its options are the script's own, so pass the arguments through unparsed.
+            return subprocess.call([sys.executable, str(ASSETS / "scripts/numproj_fix.py"), *argv[1:]])
         args = parser().parse_args(argv)
         if args.command == "init":
             return init_config(args)
@@ -117,9 +137,16 @@ def main(argv=None):
             from .onboarding import configuration_problem
 
             raise ConfigError(configuration_problem("", "No tauceti.toml was found in this directory or its Git checkout root.", fresh=True))
-        project = (
-            bootstrap(["--conf", source]) if args.command == "config" and args.action == "environment" else load(source)
-        )
+        if args.command == "config" and args.action == "environment":
+            project = (bootstrap_qualified if args.qualified else bootstrap)(["--conf", source])
+        elif args.command == "script":
+            from .templates import LOCAL_SCRIPTS
+
+            project = (bootstrap_qualified if args.name in LOCAL_SCRIPTS else bootstrap)(["--conf", source])
+        else:
+            if args.command == "config" and args.qualified:
+                raise ConfigError("--qualified requires config environment")
+            project = load(source)
         if args.command == "upstreams":
             from .upstreams import guard, update
 
@@ -152,7 +179,7 @@ def main(argv=None):
                     f"Saved {path}. Restart the worker with --conf {path} to adopt it; running rounds retain their current configuration."
                 )
             elif args.action == "environment":
-                env = project.environment()
+                env = project.qualified_environment() if args.qualified else project.environment()
                 env.update(
                     {key: os.environ[key] for key in ("TAUCETI_CONF", "TAUCETI_CONF_SOURCE", "TAUCETI_CONF_SNAPSHOT")}
                 )
@@ -170,7 +197,6 @@ def main(argv=None):
         if args.command == "script":
             from .templates import run_script
 
-            bootstrap(["--conf", source])
             return run_script(args.name, args.args, project)
         if args.command == "doctor":
             from .doctor import diagnose, render, repair
@@ -179,8 +205,9 @@ def main(argv=None):
                 raise ConfigError("--apply requires --fix CHECK_ID")
             if args.fix:
                 repair(project, args.fix, apply=args.apply)
-                if not args.apply:
-                    return 0
+                if args.apply:
+                    print("Repair command completed. Run doctor again to check the remaining setup, including any PR that still needs merging.")
+                return 0
             if args.online:
                 if not args.workflow:
                     raise ConfigError(

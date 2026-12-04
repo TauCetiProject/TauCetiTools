@@ -35,6 +35,8 @@ FAKE_GH = textwrap.dedent('''\
     if path == "graphql":
         if "graphql" in responses:
             data = responses["graphql"]
+            if isinstance(data, dict) and "_error" in data:
+                sys.exit(data["_error"])
         else:
             query = args[args.index("-f") + 1]
             numbers = re.findall(r"pr([0-9]+): pullRequest", query)
@@ -107,7 +109,11 @@ class LintScopeTest(unittest.TestCase):
                 if entry["status"] == "renamed":
                     (checkout / entry.get("previous_filename", f"TauCeti/OldName{index}.lean")).unlink()
             git("add", ".")
-            git("commit", "-qm", "head", "--allow-empty")
+            metadata = next((value for key, value in responses.items() if "/compare/" in key), {})
+            messages = [c["commit"]["message"] for c in metadata.get("commits", [])] or ["head"]
+            git("commit", "-qm", messages[0], "--allow-empty")
+            for message in messages[1:]:
+                git("commit", "-qm", message, "--allow-empty")
             head = git("rev-parse", "HEAD")
             # Snapshot endpoints before any simulated force-push/base movement.
             responses = {key.replace(SHA_A, base).replace(SHA_B, head):
@@ -145,14 +151,14 @@ class LintScopeTest(unittest.TestCase):
                            if s.get("name", "").startswith("Scope guard"))
                 run = run[:run.index("# Whether THIS")]
                 event = env.get("EVENT", "repository_dispatch")
-                run = (run.replace("${{ env.IS_BATCH }}", "true" if event in self.BATCH_EVENTS else "false")
-                          .replace("${{ github.event_name }}", event)
-                          .replace("${{ github.event.action }}", "tauceti-bors-staging" if event == "repository_dispatch" else "")
-                          .replace("${{ github.repository }}", "o/r")
-                          .replace("${{ steps.pr.outputs.num }}", "12"))
+                self.assertNotIn("${{", run)
                 (d / "gate").symlink_to(ROOT, target_is_directory=True)
                 (d / "pr").symlink_to(checkout, target_is_directory=True)
-                full_env.update({"MERGEBASE_EXACT": "1", "SCOPE_BASE": base, "SCOPE_HEAD": head,
+                full_env.update({"IS_BATCH": "true" if event in self.BATCH_EVENTS else "false",
+                                 "EVENT_NAME": event,
+                                 "EVENT_ACTION": "tauceti-bors-staging" if event == "repository_dispatch" else "",
+                                 "REPOSITORY": "o/r", "LEAN_ROOT": "TauCeti", "SCOPE_NUM": "12",
+                                 "MERGEBASE_EXACT": "1", "SCOPE_BASE": base, "SCOPE_HEAD": head,
                                  "PR_HEAD_REF": "", "PR_HEAD_REPO": "", "PR_USER": "", **env})
                 command = ["bash", "-euo", "pipefail", "-c", run]
                 github_env.touch()
@@ -242,6 +248,20 @@ class LintScopeTest(unittest.TestCase):
                           "repos/o/r/pulls/12": metadata}))
         self.assertIsNone(self.run_scope(env, {}))
 
+    def test_forgejo_main_integration_never_reads_the_same_numbered_github_pr(self):
+        # Forgejo #12 is not GitHub #12: the GitHub PR's full-lint label must neither widen nor be
+        # needed for the scope, and nothing is asked of GitHub about it.
+        env = dict(self.PR_ENV, EVENT="repository_dispatch", IS_BATCH="false", PR_SOURCE="forgejo")
+        compare = {self.PR_COMPARE: {"files": [f("modified", "TauCeti/A.lean")],
+                                     "commits": [{"commit": {"message": "ordinary PR commit"}}]}}
+        for metadata in (pr(labels=("full-lint",)), pr(head_ref="lint-repair/main"), None):
+            with self.subTest(metadata=metadata):
+                responses = dict(compare, **({"repos/o/r/pulls/12": metadata} if metadata else {}))
+                self.assertEqual(self.run_scope(env, responses), ["TauCeti.A"])
+                self.assertEqual(self.last_calls, [])
+        self.assertIsNone(self.run_scope(dict(env, PR_SOURCE="gitlab"), compare))
+        self.assertEqual(self.last_calls, [])
+
     def test_dispatch_without_explicit_pr_classification_keeps_batch_fallback(self):
         for classification in ("true", "", "invalid"):
             with self.subTest(classification=classification):
@@ -253,9 +273,14 @@ class LintScopeTest(unittest.TestCase):
                         "total_commits": 1}}))
 
     def test_pull_request_without_commits_lints_everything(self):
-        for missing in ("BASE", "HEAD", "HEAD_REPO"):
+        for missing in ("BASE", "HEAD"):
             with self.subTest(missing=missing):
                 self.assertIsNone(self.run_scope(dict(self.PR_ENV, **{missing: ""}), {}))
+
+    def test_pull_request_needs_no_remote_head_repository_for_local_scope(self):
+        self.assertEqual(self.run_scope(dict(self.PR_ENV, HEAD_REPO=""),
+            {self.PR_COMPARE: {"files": [f("added", "TauCeti/A.lean")]},
+             "repos/o/r/pulls/12": pr()}), ["TauCeti.A"])
 
     def test_more_than_300_files_use_the_complete_local_diff(self):
         files = [f("added", f"TauCeti/M{i}.lean") for i in range(350)]
@@ -282,12 +307,58 @@ class LintScopeTest(unittest.TestCase):
                     self.PR_ENV, dict(files, **{"repos/o/r/pulls/12": info})))
 
     BATCH_EVENTS = ("merge_group", "repository_dispatch", "push")
+    # A main push still reads its PRs from local history; staging batches never do.
+    HISTORY_EVENTS = ("push",)
+
+    def test_every_staging_batch_lints_the_whole_library(self):
+        compare = {"total_commits": 1, "commits": [{"commit": {"message": "feat: x (#7)"}}],
+                   "files": [f("modified", "TauCeti/X.lean")]}
+        for event in ("merge_group", "repository_dispatch"):
+            with self.subTest(event=event):
+                self.assertIsNone(self.run_scope(
+                    {"EVENT": event, "BASE": SHA_A, "HEAD": SHA_B},
+                    {f"repos/o/r/compare/{SHA_A}...{SHA_B}": compare, "repos/o/r/pulls/7": pr()}))
+                self.assertEqual(self.last_calls, [])
+
+    def test_native_mirror_without_trailer_never_queries_a_github_pr(self):
+        compare = {"total_commits": 1, "commits": [{"commit": {
+            "message": "feat: native default squash title (#7)"}}],
+            "files": [f("modified", "TauCeti/X.lean")]}
+        for event in (*self.HISTORY_EVENTS, "workflow_dispatch", "schedule"):
+            with self.subTest(event=event):
+                result = self.run_scope({"EVENT": event, "BASE": SHA_A, "HEAD": SHA_B,
+                                         "NUM": "7", "TAUCETI_SOURCE_MIRROR": "true"}, {
+                    f"repos/o/r/compare/{SHA_A}...{SHA_B}": compare, "repos/o/r/pulls/7": pr()})
+                self.assertIsNone(result)
+                self.assertEqual(self.last_calls, [])
+
+    def test_qualified_or_foreign_citations_cannot_select_a_github_number(self):
+        for citation in ("forgejo:https://source.example/o/r#7", "github:https://github.com/other/repo#7",
+                         "other/repo#7", "o/r#8", "malformed", ""):
+            compare = {"total_commits": 1, "commits": [{"commit": {
+                "message": "feat: native contribution (#7)\n\nSource-PR: " + citation}}],
+                "files": [f("modified", "TauCeti/X.lean")]}
+            for event in self.HISTORY_EVENTS:
+                with self.subTest(citation=citation,event=event):
+                    result = self.run_scope({"EVENT":event,"BASE":SHA_A,"HEAD":SHA_B}, {
+                        f"repos/o/r/compare/{SHA_A}...{SHA_B}":compare,"repos/o/r/pulls/7":pr()})
+                    self.assertIsNone(result)
+                    self.assertEqual(self.last_calls, [], "foreign/native PR number was queried on GitHub")
+
+    def test_historical_local_source_citations_keep_their_existing_github_scope(self):
+        for citation in ("o/r#7", "github:https://github.com/o/r#7"):
+            compare = {"total_commits": 1, "commits": [{"commit": {
+                "message": "feat: old GitHub contribution (#7)\n\nSource-PR: " + citation}}],
+                "files": [f("modified", "TauCeti/X.lean")]}
+            result = self.run_scope({"EVENT":"push","BASE":SHA_A,"HEAD":SHA_B}, {
+                f"repos/o/r/compare/{SHA_A}...{SHA_B}":compare,"repos/o/r/pulls/7":pr()})
+            self.assertEqual(result,["TauCeti.X"])
 
     def test_batches_read_prs_from_squash_titles(self):
         compare = {"total_commits": 2, "commits": [{"commit": {"message": "feat: x (#7)\n\nbody"}},
                                {"commit": {"message": "fix: y (#8)"}}],
                    "files": [f("modified", "TauCeti/X.lean")]}
-        for event in self.BATCH_EVENTS:
+        for event in self.HISTORY_EVENTS:
             for info in (pr(), pr(labels=["full-lint"]), pr(head_ref="lint-repair/main")):
                 with self.subTest(event=event, info=info):
                     responses = {f"repos/o/r/compare/{SHA_A}...{SHA_B}": compare,
@@ -297,7 +368,7 @@ class LintScopeTest(unittest.TestCase):
                     self.assertEqual(modules, ["TauCeti.X"] if info == pr() else None)
 
     def test_unattributable_or_duplicate_batch_commits_lint_everything(self):
-        for event in self.BATCH_EVENTS:
+        for event in self.HISTORY_EVENTS:
             for message in ("Merge branch main", "another commit (#7)"):
                 with self.subTest(event=event, message=message):
                     compare = {"total_commits": 2, "commits": [{"commit": {"message": "feat: x (#7)"}},
@@ -307,21 +378,22 @@ class LintScopeTest(unittest.TestCase):
                         {"EVENT": event, "BASE": SHA_A, "HEAD": SHA_B},
                         {f"repos/o/r/compare/{SHA_A}...{SHA_B}": compare}))
 
-    def test_truncated_or_missing_batch_commit_count_lints_everything(self):
-        for event in self.BATCH_EVENTS:
+    def test_stale_rest_batch_metadata_cannot_override_local_history(self):
+        for event in self.HISTORY_EVENTS:
             for count in (None, 251):
                 with self.subTest(event=event, count=count):
                     compare = {"total_commits": count,
                                "commits": [{"commit": {"message": "feat: x (#7)"}}],
                                "files": [f("modified", "TauCeti/X.lean")]}
-                    self.assertIsNone(self.run_scope(
+                    self.assertEqual(self.run_scope(
                         {"EVENT": event, "BASE": SHA_A, "HEAD": SHA_B},
-                        {f"repos/o/r/compare/{SHA_A}...{SHA_B}": compare}))
+                        {f"repos/o/r/compare/{SHA_A}...{SHA_B}": compare,
+                         "repos/o/r/pulls/7": pr()}), ["TauCeti.X"])
 
     def test_batch_compare_cap_does_not_limit_local_files(self):
         compare = {"total_commits": 1, "commits": [{"commit": {"message": "feat: x (#7)"}}],
                    "files": [f("modified", f"TauCeti/M{i}.lean") for i in range(300)]}
-        for event in self.BATCH_EVENTS:
+        for event in self.HISTORY_EVENTS:
             with self.subTest(event=event):
                 self.assertEqual(self.run_scope(
                     {"EVENT": event, "BASE": SHA_A, "HEAD": SHA_B},
@@ -330,61 +402,110 @@ class LintScopeTest(unittest.TestCase):
                     files=[f("added", f"TauCeti/M{i}.lean") for i in range(350)]),
                                  sorted(f"TauCeti.M{i}" for i in range(350)))
 
-    def test_compare_api_failure_lints_everything(self):
-        # Reproduce the bors failure: GitHub can reject compare metadata before the
-        # complete local diff is read. An API outage must widen scope, not abort CI.
-        error = {"_error": "gh: too many files changed (HTTP 422)"}
-        for event in ("pull_request_target", "workflow_dispatch", *self.BATCH_EVENTS):
+    def test_compare_quota_failure_keeps_the_complete_local_scope(self):
+        # Production batch 1584 widened to whole-library lint after REST quota
+        # exhaustion, despite already having both exact commits locally.
+        error = {"_error": "gh: API rate limit exceeded (HTTP 403)",
+                 "commits": [{"commit": {"message": "change (#12)"}}]}
+        for event in ("pull_request_target", "workflow_dispatch", *self.HISTORY_EVENTS):
             with self.subTest(event=event):
                 env = dict(self.PR_ENV, EVENT=event)
-                endpoint = (self.PR_COMPARE if event not in self.BATCH_EVENTS else
+                endpoint = (self.PR_COMPARE if event not in self.HISTORY_EVENTS else
                             f"repos/o/r/compare/{SHA_A}...{SHA_B}")
-                self.assertIsNone(self.run_scope(
-                    env, {endpoint: error}, files=[f("added", "TauCeti/A.lean")]))
+                self.assertEqual(self.run_scope(
+                    env, {endpoint: error, "repos/o/r/pulls/12": pr()},
+                    files=[f("added", "TauCeti/A.lean")]), ["TauCeti.A"])
+                self.assertFalse(any("/compare/" in call[1] for call in self.last_calls))
 
     def test_unavailable_pr_lint_policy_lints_everything(self):
         # Without label/branch metadata we cannot rule out a full-lint request.
         compare = {"total_commits": 1,
                    "commits": [{"commit": {"message": "feat: x (#12)"}}]}
-        for event in ("pull_request_target", "workflow_dispatch", *self.BATCH_EVENTS):
+        for event in ("pull_request_target", "workflow_dispatch", *self.HISTORY_EVENTS):
             with self.subTest(event=event):
                 env = dict(self.PR_ENV, EVENT=event)
-                endpoint = (self.PR_COMPARE if event not in self.BATCH_EVENTS else
+                endpoint = (self.PR_COMPARE if event not in self.HISTORY_EVENTS else
                             f"repos/o/r/compare/{SHA_A}...{SHA_B}")
                 self.assertIsNone(self.run_scope(
                     env, {endpoint: compare, "repos/o/r/pulls/12": {"_error": "HTTP 503"}},
                     files=[f("added", "TauCeti/A.lean")]))
 
-    def test_maximum_batch_uses_four_policy_requests_and_complete_local_scope(self):
-        for count, expected in ((128, ["TauCeti.X"]), (129, None)):
+    GRAPHQL_QUOTA = {"_error": "GraphQL: API rate limit exceeded for installation ID 1"}
+
+    def test_graphql_failure_reads_the_policy_through_rest(self):
+        # Production 26 Nov: every PR built while the read installation's GraphQL
+        # quota was exhausted fell back to whole-library audits and timed out.
+        for event in ("pull_request_target", "workflow_dispatch"):
+            with self.subTest(event=event):
+                env = dict(self.PR_ENV, EVENT=event)
+                self.assertEqual(self.run_scope(
+                    env, {self.PR_COMPARE: {"files": []}, "graphql": self.GRAPHQL_QUOTA,
+                          "repos/o/r/pulls/12": {**pr(), "number": 12}},
+                    files=[f("added", "TauCeti/A.lean")]), ["TauCeti.A"])
+                self.assertEqual([call[1] for call in self.last_calls if "pulls" in call[1]
+                                  or call[1] == "graphql"], ["graphql", "repos/o/r/pulls/12"])
+                self.assertIn("was rate limited; reading 1 PR(s) through REST", self.last_stderr)
+                self.assertIn("requests=1 elapsed_seconds=", self.last_stderr)
+                self.assertIn("rest_requests=1", self.last_stderr)
+                self.assertNotIn("installation ID", self.last_stderr + self.last_stdout)
+
+    def test_rest_fallback_keeps_the_full_lint_policy(self):
+        for rest in ({**pr(labels=["full-lint"]), "number": 12},
+                     {**pr(head_ref="lint-repair/main"), "number": 12},
+                     {**pr(), "number": 13}, pr(), {**pr(), "number": 12, "labels": None},
+                     {**pr(), "number": 12, "labels": [{"name": ""}]},
+                     {"number": 12, "labels": []}, {"_error": "HTTP 403: rate limit"}):
+            with self.subTest(rest=rest):
+                self.assertIsNone(self.run_scope(
+                    self.PR_ENV, {self.PR_COMPARE: {"files": []}, "graphql": self.GRAPHQL_QUOTA,
+                                  "repos/o/r/pulls/12": rest},
+                    files=[f("added", "TauCeti/A.lean")]))
+
+    def test_rest_fallback_is_bounded_to_one_chunk(self):
+        for count, scoped in ((32, True), (33, False)):
+            compare = {"total_commits": count, "commits": [
+                {"commit": {"message": f"change (#{n})"}} for n in range(1, count + 1)]}
+            responses = {f"repos/o/r/compare/{SHA_A}...{SHA_B}": compare,
+                         "graphql": self.GRAPHQL_QUOTA}
+            responses.update({f"repos/o/r/pulls/{n}": {**pr(), "number": n}
+                              for n in range(1, count + 1)})
+            with self.subTest(count=count):
+                result = self.run_scope({"EVENT": "push", "BASE": SHA_A, "HEAD": SHA_B},
+                                        responses, files=[f("added", "TauCeti/X.lean")])
+                self.assertEqual(result, ["TauCeti.X"] if scoped else None)
+                rest = [call for call in self.last_calls if "/pulls/" in call[1]]
+                self.assertEqual(len(rest), count if scoped else 0)
+
+    def test_large_batches_keep_complete_local_scope_and_chunked_policy_requests(self):
+        # Include a real production batch size and a list beyond the old 2048-byte stdin limit.
+        for count in (128, 129, 157, 600):
             compare = {"total_commits": count, "commits": [
                 {"commit": {"message": f"change (#{n})"}} for n in range(1, count + 1)]}
             responses = {f"repos/o/r/compare/{SHA_A}...{SHA_B}": compare}
             responses.update({f"repos/o/r/pulls/{n}": pr() for n in range(1, count + 1)})
             self.assertEqual(self.run_scope(
-                {"EVENT": "repository_dispatch", "BASE": SHA_A, "HEAD": SHA_B},
-                responses, files=[f("added", "TauCeti/X.lean")]), expected)
+                {"EVENT": "push", "BASE": SHA_A, "HEAD": SHA_B},
+                responses, files=[f("added", "TauCeti/X.lean")]), ["TauCeti.X"])
             calls = [call for call in self.last_calls if call[1] == "graphql"]
-            self.assertEqual(len(calls), 4 if count == 128 else 0)
+            self.assertEqual(len(calls), (count + 31) // 32)
             for call in calls:
                 self.assertLessEqual(call[-1].count("pullRequest(number:"), 32)
             self.assertFalse(any("/pulls/" in call[1] for call in self.last_calls))
-            if count == 128:
-                self.assertIn("prs=128 requests=4 elapsed_seconds=", self.last_stderr)
+            self.assertIn(f"prs={count} requests={len(calls)} elapsed_seconds=", self.last_stderr)
 
     def test_mixed_batch_full_policy_in_later_chunk_and_missing_pr(self):
-        compare = {"total_commits": 65, "commits": [
-            {"commit": {"message": f"change (#{n})"}} for n in range(1, 66)]}
+        compare = {"total_commits": 157, "commits": [
+            {"commit": {"message": f"change (#{n})"}} for n in range(1, 158)]}
         for last in (pr(labels=["full-lint"]), pr(head_ref="lint-repair/main"), None):
             responses = {f"repos/o/r/compare/{SHA_A}...{SHA_B}": compare}
             # Attribution is sorted lexically; #9 is in the final chunk.
-            responses.update({f"repos/o/r/pulls/{n}": pr() for n in range(1, 66) if n != 9})
+            responses.update({f"repos/o/r/pulls/{n}": pr() for n in range(1, 158) if n != 9})
             if last is not None:
                 responses["repos/o/r/pulls/9"] = last
             self.assertIsNone(self.run_scope(
-                {"EVENT": "repository_dispatch", "BASE": SHA_A, "HEAD": SHA_B},
+                {"EVENT": "push", "BASE": SHA_A, "HEAD": SHA_B},
                 responses, files=[f("added", "TauCeti/X.lean")]))
-            self.assertIn("requests=3 elapsed_seconds=", self.last_stderr)
+            self.assertIn("requests=5 elapsed_seconds=", self.last_stderr)
 
     def test_invalid_graphql_response_selects_full_scope(self):
         for bad in (None, {}, {"data": {"repository": {"pr12": None}}},
@@ -425,13 +546,14 @@ class LintScopeTest(unittest.TestCase):
     def test_missing_objects_or_merge_base_fall_back_to_full_lint(self):
         for problem in ("missing-checkout", "missing-object", "missing-merge-base"):
             def break_diff(checkout, git, base, head, env, responses):
-                compare = next(v for k, v in responses.items() if "/compare/" in k)
                 if problem == "missing-checkout":
                     env["SCOPE_REPO"] = str(checkout / "absent")
                 elif problem == "missing-object":
-                    compare["merge_base_commit"]["sha"] = "0" * 40
+                    env["HEAD"] = "0" * 40
                 else:
-                    compare.pop("merge_base_commit")
+                    git("checkout", "--orphan", "unrelated")
+                    git("commit", "-qm", "unrelated root", "--allow-empty")
+                    env["BASE"] = git("rev-parse", "HEAD")
             with self.subTest(problem=problem):
                 self.assertIsNone(self.run_scope(self.PR_ENV,
                     {self.PR_COMPARE: {"files": []}, "repos/o/r/pulls/12": pr()},
@@ -650,7 +772,7 @@ class PrBuildWiringTest(unittest.TestCase):
         self.assertIn('--ro-bind "$LINT_SCOPE_DIR" "$LINT_SCOPE_DIR"', run)
         self.assertIn('--setenv LINT_ONLY_MODULES "${LINT_ONLY_MODULES:-}"', run)
 
-    def test_batch_audits_stay_whole_library_with_scoped_environment_lint(self):
+    def test_batch_audits_are_global_with_scoped_environment_lint(self):
         wf = yaml.safe_load((ROOT / ".github" / "workflows" / "pr-build.yml").read_text())
         self.assertIn("github.event_name == 'repository_dispatch'", wf["env"]["IS_BATCH"])
         self.assertIn("github.event_name == 'merge_group'", wf["env"]["IS_BATCH"])
@@ -662,12 +784,28 @@ class PrBuildWiringTest(unittest.TestCase):
             (d / "unmatched.txt").write_text("")
             github_env = d / "env"
             out = subprocess.run(
-                ["bash", "-c", run.replace("${{ env.IS_BATCH }}", "true")],
-                env={**os.environ, "GITHUB_ENV": str(github_env), "LINT_SCOPE_DIR": str(d),
+                ["bash", "-c", run],
+                env={**os.environ, "GITHUB_ENV": str(github_env), "LINT_SCOPE_DIR": str(d), "IS_BATCH": "true",
                      "LINT_ONLY_MODULES": str(d / "modules.txt"), "BUMP": "0"},
                 capture_output=True, text=True)
             self.assertEqual(out.returncode, 0, out.stderr)
-            self.assertEqual(github_env.read_text(), "AXIOMS_ONLY_MODULES=\nDOT_ONLY_MODULES=\n")
+            self.assertEqual(github_env.read_text(), "LINT_CHANGED_ONLY=0\nAXIOMS_ONLY_MODULES=\nDOT_ONLY_MODULES=\n")
+
+    def test_only_the_full_lint_label_rebuilds(self):
+        # pr-build does not run on label changes; a separate workflow dispatches it for full-lint.
+        pr_build = yaml.safe_load((ROOT / ".github" / "workflows" / "pr-build.yml").read_text())
+        self.assertNotIn("labeled", pr_build[True]["pull_request_target"]["types"])
+        self.assertIn("workflow_dispatch", pr_build[True])
+        wf = yaml.safe_load((ROOT / ".github" / "workflows" / "full-lint-label.yml").read_text())
+        self.assertEqual(wf[True]["pull_request_target"]["types"], ["labeled"])
+        (job,) = wf["jobs"].values()
+        self.assertEqual(job["if"], "${{ github.event.label.name == 'full-lint' }}")
+        self.assertIn("gh workflow run pr-build.yml", job["steps"][0]["run"])
+
+
+class RepairExemptionTest(unittest.TestCase):
+    """pr-build's exemption of an empty lint repair PR from human routing. It reads only the shared
+    pr-build.yml, so the package's own CI runs it too (tests/test_lint_metadata.py)."""
 
     def repair_exemption(self, event, files, env=None, api=None):
         """Run pr-build's empty-repair-PR exemption, extracted from the Scope guard step, with a fake
@@ -681,9 +819,7 @@ class PrBuildWiringTest(unittest.TestCase):
         start = run.index("repair_pr=0")
         end = run.index('elif [ -n "$files" ]; then', start)
         block = run[start:end] + "fi\necho \"repair_pr=$repair_pr\"\n"
-        block = (block.replace("${{ github.event_name }}", event)
-                      .replace("${{ github.repository }}", "o/r")
-                      .replace("${{ steps.pr.outputs.num }}", "12"))
+        self.assertNotIn("${{", block)
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d)
             helper = d / "github_api.py"
@@ -696,7 +832,9 @@ class PrBuildWiringTest(unittest.TestCase):
             out = subprocess.run(
                 ["bash", "-c", f"set -uo pipefail\nfiles={shlex.quote(files)}\n{block}"],
                 env={**os.environ, "GITHUB_ENV": str(github_env),
-                     "PR_HEAD_REF": "", "PR_HEAD_REPO": "", "PR_USER": "", **(env or {})},
+                     "EVENT_NAME": event, "EVENT_ACTION": "", "REPOSITORY": "o/r", "SCOPE_NUM": "12",
+                     "PR_HEAD_REF": "", "PR_HEAD_REPO": "", "PR_USER": "",
+                     "REPAIR_BOT_LOGIN": self.BOT, **(env or {})},
                 capture_output=True, text=True)
             self.assertEqual(out.returncode, 0, out.stderr)
             return ("repair_pr=1" in out.stdout, "INFRA=1" in github_env.read_text())
@@ -718,6 +856,24 @@ class PrBuildWiringTest(unittest.TestCase):
                 self.assertEqual(self.repair_exemption("workflow_dispatch", "", api=api),
                                  (False, True))
 
+    def test_a_project_app_repair_pr_is_built(self):
+        # A project whose `APP_ID` is its own app passes that app's login as `repair_bot_login`.
+        app = {"REPAIR_BOT_LOGIN": "project-app[bot]"}
+        env = {"PR_HEAD_REF": "lint-repair/main", "PR_HEAD_REPO": "o/r", "PR_USER": "project-app[bot]"}
+        self.assertEqual(self.repair_exemption("pull_request_target", "", env={**app, **env}),
+                         (True, False))
+        self.assertEqual(self.repair_exemption(
+            "workflow_dispatch", "", env=app, api="lint-repair/main\to/r\tproject-app[bot]"),
+            (True, False))
+        # Then Tau Ceti's review bot is just another author.
+        self.assertEqual(self.repair_exemption(
+            "workflow_dispatch", "", env=app, api=f"lint-repair/main\to/r\t{self.BOT}"),
+            (False, True))
+
+    def test_an_empty_repair_login_exempts_nothing(self):
+        env = {"PR_HEAD_REF": "lint-repair/main", "PR_HEAD_REPO": "o/r", "REPAIR_BOT_LOGIN": ""}
+        self.assertEqual(self.repair_exemption("pull_request_target", "", env=env), (False, True))
+
     def test_api_failure_goes_to_a_human(self):
         self.assertEqual(self.repair_exemption("workflow_dispatch", "", api=None), (False, True))
 
@@ -726,16 +882,6 @@ class PrBuildWiringTest(unittest.TestCase):
             "workflow_dispatch", "TauCeti/A.lean", api=f"lint-repair/main\to/r\t{self.BOT}"),
             (False, False))
 
-    def test_only_the_full_lint_label_rebuilds(self):
-        # pr-build does not run on label changes; a separate workflow dispatches it for full-lint.
-        pr_build = yaml.safe_load((ROOT / ".github" / "workflows" / "pr-build.yml").read_text())
-        self.assertNotIn("labeled", pr_build[True]["pull_request_target"]["types"])
-        self.assertIn("workflow_dispatch", pr_build[True])
-        wf = yaml.safe_load((ROOT / ".github" / "workflows" / "full-lint-label.yml").read_text())
-        self.assertEqual(wf[True]["pull_request_target"]["types"], ["labeled"])
-        (job,) = wf["jobs"].values()
-        self.assertEqual(job["if"], "${{ github.event.label.name == 'full-lint' }}")
-        self.assertIn("gh workflow run pr-build.yml", job["steps"][0]["run"])
 
 if __name__ == "__main__":
     unittest.main()

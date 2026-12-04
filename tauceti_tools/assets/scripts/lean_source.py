@@ -16,11 +16,16 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import hashlib
+import io
 import json
 import os
 import pathlib
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
+import unicodedata
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from collections.abc import Callable, Iterable
@@ -588,7 +593,7 @@ def _include_commands(text: str) -> list[tuple[int, str, set[str], bool]]:
     return commands
 
 
-def mathlib_namespaces(root: pathlib.Path) -> set[str]:
+def mathlib_namespaces(root: pathlib.Path, context: ParsingContext | None = None) -> set[str]:
     """Collect individual namespace components occurring in Mathlib ``*.lean`` sources.
 
     The result is a conservative name set rather than a declaration-aware namespace hierarchy.
@@ -596,6 +601,8 @@ def mathlib_namespaces(root: pathlib.Path) -> set[str]:
     if not root.is_dir():
         raise FileNotFoundError(f"Mathlib source directory not found: {root}")
     paths = sorted(root.rglob("*.lean"))
+    if context is not None:
+        return context.collect("namespaces", (path.read_text(errors="ignore") for path in paths))
     names: set[str] = set()
     for part in _parallel(_namespaces_of, _chunks(paths)):
         names |= part
@@ -605,11 +612,14 @@ def mathlib_namespaces(root: pathlib.Path) -> set[str]:
 def _namespaces_of(paths: list[pathlib.Path]) -> set[str]:
     names: set[str] = set()
     for path in paths:
-        raw = path.read_text(errors="ignore")
-        if "namespace" not in raw:
-            continue
-        text = strip_comments_and_strings(raw)
-        for match in NAMESPACE.finditer(text):
+        names |= _namespaces_in(path.read_text(errors="ignore"))
+    return names
+
+
+def _namespaces_in(raw: str) -> set[str]:
+    names: set[str] = set()
+    if "namespace" in raw:
+        for match in NAMESPACE.finditer(strip_comments_and_strings(raw)):
             names.update(part for part in match.group(1).split(".") if part != "_root_")
     return names
 
@@ -921,8 +931,12 @@ def _own_declaration_paths_of(texts: list[str]) -> set[tuple[str, ...]]:
     return own_declaration_paths({pathlib.Path(str(i)): text for i, text in enumerate(texts)})
 
 
-def own_declaration_paths_parallel(sources: dict[pathlib.Path, str]) -> set[tuple[str, ...]]:
+def own_declaration_paths_parallel(
+    sources: dict[pathlib.Path, str], context: ParsingContext | None = None,
+) -> set[tuple[str, ...]]:
     """`own_declaration_paths` over all sources, split across worker processes."""
+    if context is not None:
+        return context.collect("ownership", sources.values())
     owned: set[tuple[str, ...]] = set()
     for part in _parallel(_own_declaration_paths_of, _chunks(list(sources.values()))):
         owned |= part
@@ -1233,7 +1247,166 @@ def _find_violations_parallel(sources, namespace_names, owned) -> list[Finding]:
     return found
 
 
+def _parse_context_chunk(job):
+    kind, items = job
+    result = {}
+    for digest, text in items:
+        if kind == "ownership":
+            result[digest] = sorted(own_declaration_paths({pathlib.Path("source"): text}))
+        else:
+            result[digest] = sorted(_namespaces_in(text))
+    return result
+
+
+class ParsingContext:
+    """Trusted, content-addressed parsing results, invalidated by the parser's own bytes.
+
+    A warm run still inventories and hashes the source bytes. Only changed content
+    needs parsing, including when comparing ownership against the base tree. CI
+    should restore this data before candidate execution and save it only from main.
+    This caches context, never findings or a successful lint result.
+    """
+
+    def __init__(self, path: pathlib.Path):
+        self.path = path
+        self.parser = hashlib.sha256(pathlib.Path(__file__).read_bytes() +
+                                     repr((sys.version_info[:2], unicodedata.unidata_version)).encode()).hexdigest()
+        self.entries = {"namespaces": {}, "ownership": {}}
+        self.used = {"namespaces": {}, "ownership": {}}
+        self.parsed = {"namespaces": 0, "ownership": 0}
+        try:
+            saved = json.loads(path.read_text())
+            if saved.get("version") != 1 or saved.get("parser") != self.parser:
+                return
+            entries = saved["entries"]
+            for kind in self.entries:
+                if not isinstance(entries[kind], dict):
+                    return
+                for digest, value in entries[kind].items():
+                    if not re.fullmatch(r"[0-9a-f]{64}", digest) or not isinstance(value, list):
+                        return
+                    if kind == "namespaces":
+                        if any(not isinstance(name, str) for name in value):
+                            return
+                    elif any(not isinstance(parts, list) or not parts
+                             or any(not isinstance(part, str) for part in parts) for parts in value):
+                        return
+            self.entries = entries
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            pass
+
+    def collect(self, kind: str, texts: Iterable[str]) -> set:
+        missing = {}
+        selected = {}
+        for text in texts:
+            digest = hashlib.sha256(text.encode()).hexdigest()
+            if digest in self.entries[kind]:
+                selected[digest] = self.entries[kind][digest]
+            else:
+                missing[digest] = text
+        if missing:
+            jobs = [(kind, chunk) for chunk in _chunks(list(missing.items()))]
+            for part in _parallel(_parse_context_chunk, jobs):
+                selected.update(part)
+            self.parsed[kind] += len(missing)
+            self.entries[kind].update(selected)
+        self.used[kind].update(selected)
+        if kind == "ownership":
+            return {tuple(parts) for values in selected.values() for parts in values}
+        return {name for values in selected.values() for name in values}
+
+    def save(self) -> None:
+        data = {"version": 1, "parser": self.parser, "entries": self.used}
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", dir=self.path.parent, delete=False) as output:
+                temporary = pathlib.Path(output.name)
+                json.dump(data, output, separators=(",", ":"))
+            temporary.replace(self.path)
+        except OSError as error:
+            print(f"lint-dot-notation: could not save parsing context: {error}", file=sys.stderr)
+        print("lint-dot-notation: parsed context for "
+              f"{self.parsed['namespaces']} Mathlib and {self.parsed['ownership']} TauCeti "
+              "new source contents")
+
+
+def git_lean_sources(checkout: pathlib.Path, directory: str) -> dict[pathlib.Path, str] | None:
+    """The ``*.lean`` files under ``directory`` at ``checkout``'s HEAD, without its working tree.
+
+    Gives the texts ``rglob("*.lean")`` and ``read_text(errors="ignore")`` would read from a
+    complete checkout of that commit, so CI can keep the merge-base checkout sparse. Returns
+    None, meaning "no merge-base sources to compare against", if a complete checkout could render
+    the files differently: any ``.gitattributes`` in the tree, or anything other than ordinary
+    files under ``directory``. Also None when ``directory`` is absent, as for a missing
+    ``--base-source-root``.
+    """
+    git = shutil.which("git")
+    if git is None:
+        raise OSError("Git is unavailable")
+    with tempfile.TemporaryDirectory(prefix="lean-source-git-") as home:
+        env = {"PATH": os.defpath, "HOME": home, "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
+               "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"}
+        command = [git, "--no-replace-objects", f"--git-dir={checkout / '.git'}",
+                   "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null"]
+        try:
+            listing = subprocess.run(command + ["ls-tree", "-r", "-z", "--full-tree", "HEAD"], env=env,
+                                     check=True, capture_output=True, timeout=300).stdout
+        except subprocess.SubprocessError as error:
+            raise OSError(f"cannot list merge-base sources in {checkout}: {error}") from error
+        prefix = directory.rstrip("/") + "/"
+        wanted: list[tuple[str, str]] = []
+        present = False
+        for record in listing.split(b"\0"):
+            if not record:
+                continue
+            meta, _, raw_path = record.partition(b"\t")
+            mode, kind, object_id = meta.decode().split()
+            path = os.fsdecode(raw_path)
+            if path.rsplit("/", 1)[-1] == ".gitattributes":
+                return None
+            if not path.startswith(prefix):
+                continue
+            present = True
+            if kind != "blob" or mode not in ("100644", "100755"):
+                return None
+            if path.endswith(".lean"):
+                wanted.append((path, object_id))
+        if not present:
+            # A complete checkout would have no such directory either.
+            return None
+        if not wanted:
+            return {}
+        request = "".join(object_id + "\n" for _, object_id in wanted).encode()
+        try:
+            batch = subprocess.run(command + ["cat-file", "--batch"], input=request, env=env,
+                                   check=True, capture_output=True, timeout=300).stdout
+        except subprocess.SubprocessError as error:
+            raise OSError(f"cannot read merge-base sources in {checkout}: {error}") from error
+    sources: dict[pathlib.Path, str] = {}
+    offset = 0
+    for path, object_id in wanted:
+        end = batch.index(b"\n", offset)
+        header = batch[offset:end].split()
+        if len(header) != 3 or header[0].decode() != object_id or header[1] != b"blob":
+            raise OSError(f"unexpected Git object for merge-base source {path}")
+        size = int(header[2])
+        data = batch[end + 1:end + 1 + size]
+        offset = end + 1 + size + 1
+        # The same decoding and newline translation as Path.read_text(errors="ignore").
+        sources[checkout / path] = io.TextIOWrapper(io.BytesIO(data), errors="ignore").read()
+    return sources
+
+
 def main(argv: list[str] | None = None) -> int:
+    """Exit 1 for new findings and 2 when the lint could not run, so CI can tell them apart."""
+    try:
+        return _main(argv)
+    except OSError as error:
+        print(f"lint-dot-notation: error: {error}", file=sys.stderr)
+        return 2
+
+
+def _main(argv: list[str] | None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--baseline", type=pathlib.Path, default=pathlib.Path(
         "scripts/lint-dot-notation-baseline.txt"))
@@ -1241,6 +1414,9 @@ def main(argv: list[str] | None = None) -> int:
         ".lake/packages/mathlib/Mathlib"))
     parser.add_argument("--source-root", type=pathlib.Path, default=pathlib.Path("TauCeti"))
     parser.add_argument("--write-baseline", action="store_true")
+    parser.add_argument("--context-cache", type=pathlib.Path, default=None,
+                        help="trusted cache of per-content namespace and ownership parsing; "
+                             "findings and ownership-change fallbacks are always recomputed")
     parser.add_argument("--only-modules", type=pathlib.Path, default=None,
                         help="a file of module names (one per line): report findings only in "
                              "those modules' files. A PR can add a violation only where it changes "
@@ -1251,10 +1427,15 @@ def main(argv: list[str] | None = None) -> int:
                              "if the namespaces Tau Ceti owns differ between the two, every file is "
                              "checked, because ownership decided in one file changes the findings "
                              "of others")
+    parser.add_argument("--base-source-git", type=pathlib.Path, default=None,
+                        help="with --only-modules, instead of --base-source-root: a Git checkout "
+                             "(possibly sparse) whose HEAD is the merge base; its sources are read "
+                             "from Git objects at the --source-root directory's name")
     args = parser.parse_args(argv)
+    context = ParsingContext(args.context_cache) if args.context_cache is not None else None
 
     try:
-        namespace_names = mathlib_namespaces(args.mathlib_root)
+        namespace_names = mathlib_namespaces(args.mathlib_root, context)
     except FileNotFoundError as error:
         print(f"lint-dot-notation: error: {error}", file=sys.stderr)
         return 2
@@ -1271,19 +1452,25 @@ def main(argv: list[str] | None = None) -> int:
         only = {root / (name.strip().replace(".", "/") + ".lean")
                 for name in args.only_modules.read_text().splitlines() if name.strip()}
         print(f"lint-dot-notation: checking the {len(only)} changed module(s) only")
-    owned = own_declaration_paths_parallel(sources)
+    owned = own_declaration_paths_parallel(sources, context)
     if only is not None:
         base = args.base_source_root
-        if base is None or not base.is_dir():
+        base_sources: dict[pathlib.Path, str] | None = None
+        if args.base_source_git is not None:
+            base_sources = git_lean_sources(args.base_source_git, args.source_root.name)
+        elif base is not None and base.is_dir():
+            base_sources = {path: path.read_text(errors="ignore") for path in base.rglob("*.lean")}
+        if base_sources is None:
             print("lint-dot-notation: no merge-base sources to compare ownership against; "
                   "checking every file")
             only = None
         else:
-            base_sources = {path: path.read_text(errors="ignore") for path in base.rglob("*.lean")}
-            if own_declaration_paths_parallel(base_sources) != owned:
+            if own_declaration_paths_parallel(base_sources, context) != owned:
                 print("lint-dot-notation: this change alters which namespaces Tau Ceti owns; "
                       "checking every file")
                 only = None
+    if context is not None:
+        context.save()
     if only is not None:
         found = find_violations(sources, namespace_names, only=only, owned=owned)
     else:
@@ -1328,6 +1515,14 @@ def main(argv: list[str] | None = None) -> int:
     print("result sort such as `: Type _` or `: Prop`.\n")
     for finding in new:
         print(f"  {finding.render()}")
+    # One compiler-style line per finding, relative to the project root, so the queue's
+    # log reader hands each one to a repair task with its location and the remedy.
+    for finding in new:
+        path = finding.path.relative_to(args.source_root.parent).as_posix()
+        print(f"{path}:{finding.line}:0: error: dot-notation namespace lint: {finding.declaration} "
+              "puts a Mathlib type's namespace inside `namespace TauCeti`; move the declaration "
+              "to the type's root namespace, or give a Tau Ceti type's definition an explicit "
+              "result sort")
     return 1
 
 

@@ -220,15 +220,17 @@ class GitFixtures(unittest.TestCase):
         self.assertNotEqual(parent.head, copied)
         self.assertIsNone(self.detector().detect(child)[0])
 
-    def test_cross_principal_ancestor_landed_by_squash_is_not_closed(self):
+    def test_cross_principal_ancestor_defers_without_landing_source_reads(self):
         parent, child = self.parent_child()
         self.prs[0] = sp.PR(**{**sp.asdict(parent), "head_repo": "other/TauCeti", "author_id": 2})
         git(self.root, "checkout", "main")
         git(self.root, "merge", "--squash", "parent")
         self.commit("land parent through independent squash")
-        evidence, reasons = self.detector().detect(child)
-        self.assertIsNone(evidence)
-        self.assertTrue(any("source equivalent landed" in reason for reason in reasons))
+        detector = self.detector()
+        with patch.object(detector.source, "patch") as source_patch:
+            with self.assertRaisesRegex(sp.Gap, "cross-repository parent provenance"):
+                detector.detect(child)
+            source_patch.assert_not_called()
 
     def test_nested_stack(self):
         self.parent_child()
@@ -914,16 +916,21 @@ class MainTests(unittest.TestCase):
     def main(self, *args):
         empty_bors = {"schema": "tauceti-bors.observation/v1", "repo": sp.REPO, "base": "main",
                       "batch_ids": [], "batches": [], "held": []}
-        source = SimpleNamespace(fetch=MagicMock(), begin_child=lambda: None, calls=0, started=sp.time.monotonic())
+        source = SimpleNamespace(fetch=MagicMock(), begin_child=lambda: None, calls=0, started=sp.time.monotonic(),
+                                 deadline=sp.time.monotonic() + 1200,
+                                 failed_fetches=getattr(self, "fetch_failures", set()))
         self.last_source = source
         with patch.object(sp, "API", return_value=self.api), patch.object(sp, "Source", return_value=source), \
                 patch.object(sp, "Detector", return_value=self.detector) as constructor, \
                 patch.object(sp, "run", return_value=SimpleNamespace(stdout=b"/tmp/policy-fixture")), \
                 patch("bors_observation.observation", return_value=empty_bors), \
                 patch.dict(os.environ, {"STACK_ACTOR": "trusted[bot]"}), \
-                patch.object(sp.sys, "argv", ["stack_policy.py", *args]), redirect_stdout(io.StringIO()):
+                patch.object(sp.sys, "argv", ["stack_policy.py", *args]), redirect_stdout(io.StringIO()) as output:
             self.last_constructor = constructor
-            return sp.main()
+            try:
+                return sp.main()
+            finally:
+                self.last_output = output.getvalue()
 
     def test_dry_run_confirmed_has_no_mutations(self):
         self.detector.detect = lambda _: (self.evidence, [])
@@ -1170,10 +1177,29 @@ class IntegrationContractTests(unittest.TestCase):
         self.assertTrue(events["workflow_dispatch"]["inputs"]["dry-run"]["default"])
         job = workflow["jobs"]["enforce"]
         self.assertNotIn("queue", workflow["concurrency"])
-        self.assertIn("github.event.pull_request.number", workflow["concurrency"]["group"])
-        self.assertIn("head_repository.id", workflow["concurrency"]["group"])
-        self.assertIn("head_branch", workflow["concurrency"]["group"])
-        self.assertIn("github.run_id", workflow["concurrency"]["group"])
+        group = workflow["concurrency"]["group"]
+        if "no-stack-automatic-batch" in group:
+            self.assertIn("github.event_name == 'workflow_run'", group)
+            self.assertIn("github.event_name == 'pull_request_target'", group)
+            self.assertIn("vars.NO_STACK_APPLY == 'true'", group)
+            self.assertIn("github.event.changes.base != null", group)
+            self.assertIn("github.run_id", group)
+            restore = next(step for step in job["steps"]
+                           if step.get("name") == "Restore latest trusted batch progress")
+            self.assertIn("stack-policy-progress", restore["run"])
+            self.assertIn('.path == ".github/workflows/stack-policy.yml"', restore["run"])
+            self.assertIn(".head_branch == \"main\"", restore["run"])
+            checkpoint = next(step for step in job["steps"]
+                              if step.get("name") == "Save batch progress")
+            self.assertEqual(checkpoint["with"]["if-no-files-found"], "error")
+            self.assertIn("BATCH_ENABLED", checkpoint["if"])
+            self.assertIn("always()", checkpoint["if"])
+        else:
+            # The prerequisite tools release still supports the deployed focused workflow.
+            self.assertIn("github.event.pull_request.number", group)
+            self.assertIn("head_repository.id", group)
+            self.assertIn("head_branch", group)
+            self.assertIn("github.run_id", group)
         self.assertEqual(job["concurrency"], {"group": "tauceti-no-stacking",
                                            "queue": "max", "cancel-in-progress": False})
         self.assertFalse(workflow["concurrency"]["cancel-in-progress"])

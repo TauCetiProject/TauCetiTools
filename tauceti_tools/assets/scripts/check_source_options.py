@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Cheap source policy: reject option overrides and metaprogramming, allowing local macros.
 
+The one allowed option is the whole-line command `set_option doc.verso true`, which only changes
+how the file's docstrings are parsed. It lets modules adopt Verso docstrings one at a time; once
+every module has, the option moves to the lakefile and this exception should go.
+
 This is a conservative token check, not a Lean parser or a sandbox. In particular, local
 macro bodies still need review; dynamically assembled commands are outside this check.
 """
@@ -26,6 +30,11 @@ ID_REST_PATTERN = re.compile(f"[{ID_REST}]")
 # Left context is checked below: numerals and symbols can touch the next keyword (1run_cmd),
 # whereas identifier suffixes such as foo1run_cmd must stay allowed.
 AFTER_WORD = f"(?![{ID_REST}])"
+
+# The single permitted option command, matched against a whole physical line at column 0.
+VERSO_DOCSTRING_OPTION = "set_option doc.verso true"
+# A following `in` would scope the option to a command instead of the rest of the file.
+FOLLOWED_BY_IN = re.compile(r"\s*in" + AFTER_WORD)
 
 
 # Keep heartbeat instrumentation in tooling; some Mathlib command forms disable limits.
@@ -107,6 +116,22 @@ def inside_identifier(source: str, position: int) -> bool:
     return start < position and ID_FIRST_PATTERN.fullmatch(source[start]) is not None
 
 
+def allowed_verso_option(source: str, blank: str, position: int) -> bool:
+    """Whether the set_option at this position is the whole-line Verso docstring option.
+
+    The line must be exactly that command in both the source and its fully masked view, so text
+    in comments or literals never qualifies, and the next code must not be the keyword in.
+    """
+    if position and source[position - 1] != "\n":
+        return False
+    end = source.find("\n", position)
+    end = len(source) if end == -1 else end
+    line = source[position:end].rstrip(" \t\r")
+    if line != VERSO_DOCSTRING_OPTION or blank[position:position + len(line)] != line:
+        return False
+    return FOLLOWED_BY_IN.match(blank, position + len(line)) is None
+
+
 def forbidden_tokens(source: str) -> dict[int, set[str]]:
     """Return forbidden token spellings keyed by their 1-based diagnostic lines.
 
@@ -148,6 +173,11 @@ def forbidden_tokens(source: str) -> dict[int, set[str]]:
                     and "--" not in source[line_start:local_start]
                     and (not before or blank[before - 1] not in ".`")):
                 continue
+        if match.group() == "set_option":
+            if blank is None:
+                blank = strip_comments_and_strings(source)
+            if allowed_verso_option(source, blank, match.start()):
+                continue
         group = "macro" if match.group("macro") is not None else 0
         if inside_identifier(code, match.start(group)):
             continue
@@ -187,11 +217,16 @@ def main() -> int:
             for line, tokens in forbidden_tokens(path.read_text(encoding="utf-8")).items():
                 spellings = ", ".join(sorted(tokens))
                 print(f"{path}:{line}: forbidden library source token(s): {spellings}; "
-                      "move tooling to scripts/ (only local macros are allowed). Strings, quoted "
+                      "move tooling to scripts/ (only local macros and the whole-line "
+                      "`set_option doc.verso true` are allowed). Strings, quoted "
                       "names, and comments containing double quotes are checked conservatively.")
                 failed = True
     return int(failed)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except OSError as error:  # Exit 1 is reserved for rejected sources.
+        print(f"check_source_options: {error}")
+        raise SystemExit(2) from None

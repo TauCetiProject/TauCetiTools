@@ -4,6 +4,7 @@
 # same logic. Both callers want identical final semantics: a clean whole cache, or none at all.
 #
 # Usage: bash scripts/lake-cache-get.sh <project-dir>
+#        LAKE_CACHE_BASE_REV=<sha> bash scripts/lake-cache-get.sh <project-dir>
 #
 # Reads PUBLIC_ARTIFACT_ENDPOINT / PUBLIC_REVISION_ENDPOINT from the environment (the
 # LAKE_CACHE_*_PUBLIC repo variables), defaulting to the public cache both this project's CI and
@@ -38,6 +39,9 @@
 set -euo pipefail
 
 PROJECT_DIR="${1:?usage: lake-cache-get.sh <project-dir>}"
+if [ "${TAUCETI_SOURCE_CANDIDATE:-}" = true ]; then
+  : "${TAUCETI_CACHE_REPOSITORY:?source candidate cache scope is required}"
+fi
 PUBLIC_ARTIFACT_ENDPOINT="${PUBLIC_ARTIFACT_ENDPOINT:-https://cache.taucetiproject.org/artifacts}"
 PUBLIC_REVISION_ENDPOINT="${PUBLIC_REVISION_ENDPOINT:-https://cache.taucetiproject.org/revisions}"
 LAKE_CACHE_MAX_REVS="${LAKE_CACHE_MAX_REVS:-100}"
@@ -45,28 +49,26 @@ case "$LAKE_CACHE_MAX_REVS" in
   ''|*[!0-9]*) echo "::error::LAKE_CACHE_MAX_REVS must be a natural number"; exit 1 ;;
 esac
 
-# Define the public read service in a Lake system config and select it with `--service`
+# Define the read services in a Lake system config and select one with `--service`
 # (the env-var form of endpoint config is deprecated). Anonymous GETs, so no key here.
+# lake-cache-services.sh is shared with repair-cache-get.sh, which reads the same file.
+# shellcheck source=lake-cache-services.sh
+. "$(dirname -- "${BASH_SOURCE[0]}")/lake-cache-services.sh"
 CFG="${RUNNER_TEMP:-/tmp}/lake-cache.toml"
-cat > "$CFG" <<TOML
-cache.defaultService = "tauceti-public"
-[[cache.service]]
-name = "tauceti-public"
-kind = "s3"
-artifactEndpoint = "$PUBLIC_ARTIFACT_ENDPOINT"
-revisionEndpoint = "$PUBLIC_REVISION_ENDPOINT"
-TOML
+write_lake_cache_config "$CFG" "$PUBLIC_ARTIFACT_ENDPOINT" "$PUBLIC_REVISION_ENDPOINT"
 
 # Discarding the cache must never fail. A plain `rm -rf` on a directory that Lake's stragglers
 # are still writing into exits 1 with "Directory not empty", and under `set -e` that killed the
 # whole build, which is worse than the partial cache it was clearing. Rename first (atomic,
 # and unaffected by concurrent writes under the old path), then delete the renamed copy
 # best-effort. What matters for correctness is only that the cache PATH is empty for the next
-# attempt, not that the bytes are reclaimed promptly.
+# attempt, not that the bytes are reclaimed promptly. The rename is rename(2) alone: `mv` copies
+# when rename fails with EXDEV, which is what renaming a lower-layer directory of the shared
+# build tree's overlay does (scripts/shared_tree.py), and that would copy the whole cache up.
 discard_cache() {
   local d="$PROJECT_DIR/.lake/cache"
   [ -e "$d" ] || return 0
-  if mv "$d" "$d.discard.$$" 2>/dev/null; then
+  if python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$d" "$d.discard.$$" 2>/dev/null; then
     rm -rf "$d.discard.$$" 2>/dev/null || true
   else
     rm -rf "$d" 2>/dev/null || true
@@ -79,28 +81,111 @@ discard_cache() {
 # safe to retain for the next attempt.
 # A revision with no cached build at all is deterministic: retrying cannot change it, and there
 # is nothing partial to discard.
-MISS_RE='no outputs found'
+# Lake words it "no outputs found in N revisions" for a walk and "outputs not found for revision
+# <sha>" for a single lookup.
+MISS_RE='no outputs found|outputs not found for revision'
 # Three attempts are enough now that each retry fetches only artifacts still missing rather than
 # throwing away and redownloading the whole cache.
 ATTEMPTS=3
-clean=0
-for attempt in $(seq 1 $ATTEMPTS); do
-  LOG="${RUNNER_TEMP:-/tmp}/cache-get-$attempt.log"
-  rc=0
-  ( cd "$PROJECT_DIR" && LAKE_CONFIG="$CFG" lake cache get --service tauceti-public \
-      --repo TauCetiProject/TauCeti --max-revs="$LAKE_CACHE_MAX_REVS" ) > "$LOG" 2>&1 || rc=$?
-  cat "$LOG"
-  if [ "$rc" = 0 ]; then clean=1; break; fi
-  if grep -qE "$MISS_RE" "$LOG"; then break; fi
-  # `[ ... ] && sleep` would abort the script under `bash -e` on the last attempt, when the
-  # test is false and the whole list returns nonzero. Use a plain `if`.
-  if [ "$attempt" != "$ATTEMPTS" ]; then
-    echo "::notice::lake cache get attempt $attempt of $ATTEMPTS did not complete cleanly; retaining verified artifacts and retrying missing ones"
+# A Cloudflare challenge is different: Cloudflare's HTTP DDoS protection answers a runner's burst of
+# artifact GETs with HTTP 403 and its "Just a moment..." page for a minute or a few, and retrying at
+# once only meets the same challenge. So an attempt that was challenged does not count against
+# ATTEMPTS; it waits out each of these backoffs (seconds) in turn and then tries again for what is
+# still missing. With the default the challenge waits total 7 minutes, against a from-scratch
+# build of hours. LAKE_CACHE_CHALLENGE_BACKOFF overrides the list; empty means no challenge retries.
+CHALLENGE_BACKOFF="${LAKE_CACHE_CHALLENGE_BACKOFF-60 120 240}"
+for pause in $CHALLENGE_BACKOFF; do
+  case "$pause" in
+    *[!0-9]*) echo "::error::LAKE_CACHE_CHALLENGE_BACKOFF must be a list of whole seconds"; exit 1 ;;
+  esac
+done
+CHALLENGE_PAGE='<title>Just a moment...</title>'
+LOG_INDEX=0
+
+# lookup LABEL LAKE-ARG...: run `lake cache get` with up to $ATTEMPTS attempts that end in an
+# ordinary transfer failure, plus one more after each challenge backoff, and set $outcome to clean,
+# miss or failed. A miss stops at once; any other failure retries over the same cache.
+lookup() {
+  local label="$1" attempt=0 failures=0 rc started challenged pause
+  local -a backoff
+  read -r -a backoff <<< "$CHALLENGE_BACKOFF"
+  local next_backoff=0
+  shift
+  outcome=failed
+  while :; do
+    attempt=$((attempt + 1))
+    # Numbered across both lookups, as ci_failure_logs.py collects cache-get-<n>.log.
+    LOG_INDEX=$((LOG_INDEX + 1))
+    LOG="${RUNNER_TEMP:-/tmp}/cache-get-$LOG_INDEX.log"
+    rc=0
+    started=$SECONDS
+    ( cd "$PROJECT_DIR" && LAKE_CONFIG="$CFG" lake cache get --service tauceti-public \
+        --repo "${TAUCETI_CACHE_REPOSITORY:-TauCetiProject/TauCeti}" "$@" ) > "$LOG" 2>&1 || rc=$?
+    # Native --quiet/--log-level still replay informational logs on cache failure
+    # (Lake v4.36.0-rc2 LogConfig). Keep complete raw attempts and filter only
+    # recognized success records so partial-failure retries are quiet too.
+    if ! python3 "$(dirname -- "${BASH_SOURCE[0]}")/ci_log_filter.py" cache "$LOG"; then
+      echo '::warning::cache log summary failed; showing the original output'
+      cat "$LOG" || true
+    fi
+    echo "Lake cache attempt $attempt ($label): exit=$rc, elapsed=$((SECONDS-started))s"
+    if [ "$rc" = 0 ]; then outcome=clean; return 0; fi
+    if grep -qE "$MISS_RE" "$LOG"; then outcome=miss; return 0; fi
+    challenged=0
+    # Lake words a refused artifact "status code: 403" and a refused revision lookup "error 403".
+    if grep -qE 'status code: 403|error 403' "$LOG"; then
+      challenged=$(grep -cF "$CHALLENGE_PAGE" "$LOG" || true)
+    fi
+    if [ "${challenged:-0}" -gt 0 ]; then
+      if [ "$next_backoff" -ge "${#backoff[@]}" ]; then
+        echo "::warning::Cloudflare challenged $challenged artifact download(s) on attempt $attempt (HTTP 403 \"Just a moment...\"); challenge retries exhausted"
+        return 0
+      fi
+      pause=${backoff[$next_backoff]}
+      next_backoff=$((next_backoff + 1))
+      echo "::warning::Cloudflare challenged $challenged artifact download(s) on attempt $attempt (HTTP 403 \"Just a moment...\"); retaining verified artifacts and waiting ${pause}s before retrying missing ones"
+      sleep "$pause"
+      continue
+    fi
+    failures=$((failures + 1))
+    # `[ ... ] && sleep` would abort the script under `bash -e` on the last attempt, when the
+    # test is false and the whole list returns nonzero. Use a plain `if`.
+    if [ "$failures" -ge "$ATTEMPTS" ]; then return 0; fi
+    echo "::notice::lake cache get attempt $attempt did not complete cleanly ($failures of $ATTEMPTS transfer failures); retaining verified artifacts and retrying missing ones"
     # Give a transient connection failure a brief backoff. Lake has waited for curl to exit and
     # has removed or left uninstalled any invalid temporary artifacts before returning.
     sleep 2
-  fi
-done
+  done
+}
+
+# An explicit base revision (LAKE_CACHE_BASE_REV, a full commit SHA) is asked about first and
+# exactly. A staging candidate can sit more than LAKE_CACHE_MAX_REVS first-parent commits above
+# the main commit that has published outputs, so the walk alone would miss it. Only a miss for
+# the base falls back to the walk; a transfer failure is unclean like any other.
+BASE_REV="${LAKE_CACHE_BASE_REV:-}"
+case "$BASE_REV" in
+  '') ;;
+  *[!0-9a-f]*) echo "::warning::ignoring LAKE_CACHE_BASE_REV '$BASE_REV', which is not a full commit SHA"; BASE_REV="" ;;
+  *) [ "${#BASE_REV}" = 40 ] || { echo "::warning::ignoring LAKE_CACHE_BASE_REV '$BASE_REV', which is not a full commit SHA"; BASE_REV=""; } ;;
+esac
+outcome=miss
+if [ -n "$BASE_REV" ]; then
+  lookup base --rev="$BASE_REV"
+  case "$outcome" in
+    clean) echo "Lake cache: fetched the outputs of base revision $BASE_REV" ;;
+    miss) echo "Lake cache: no outputs for base revision $BASE_REV; walking up to $LAKE_CACHE_MAX_REVS revisions from HEAD" ;;
+  esac
+fi
+if [ "$outcome" = miss ]; then
+  lookup walk --max-revs="$LAKE_CACHE_MAX_REVS"
+  if [ "$outcome" = clean ]; then echo "Lake cache: fetched outputs found by walking up to $LAKE_CACHE_MAX_REVS revisions from HEAD"; fi
+fi
+clean=0
+if [ "$outcome" = clean ]; then clean=1; fi
+
+if [ "$clean" = 1 ]; then
+  echo 'Lake cache: verified artifacts available; incremental build enabled'
+fi
 
 if [ "$clean" != 1 ]; then
   # Purge on ANY unclean outcome, not just a recognised download failure: an earlier attempt may

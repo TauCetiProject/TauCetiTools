@@ -3,11 +3,20 @@
 
 from __future__ import annotations
 
+import io
+import json
+import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pipeline_health as health
 import pr_lifecycle as health_lc
+import pr_stats_graphs as stats
 
 UTC = timezone.utc
 NOW = datetime(2026, 8, 25, 12, 0, tzinfo=UTC)
@@ -818,6 +827,7 @@ class VerifiedReadiness(unittest.TestCase):
         self.assertEqual(summary["eligible_not_queued"], 1)
         self.assertEqual(summary["eligible_queued"], 0)
         result.update(baseline_merged_count=20, baseline_merged_per_hour=1, merged_per_hour=0)
+        result["by_forge"]["github"].update(baseline_merged_count=20, baseline_merged_per_hour=1, merged_per_hour=0)
         self.assertNotEqual((health.find_cause(result) or {}).get("kind"), "reservation")
         self.assertIn("queue reservation: pin-moving #9", health.report(result))
 
@@ -835,6 +845,7 @@ class VerifiedReadiness(unittest.TestCase):
             ready = next(s for s in result["stages"] if s["stage"] == "ready-to-merge")
             self.assertIsNone(ready["depth"])
             result.update(baseline_merged_count=20, baseline_merged_per_hour=1, merged_per_hour=0)
+            result["by_forge"]["github"].update(baseline_merged_count=20, baseline_merged_per_hour=1, merged_per_hour=0)
             self.assertEqual(health.find_cause(result)["kind"], "unverified")
             self.assertIn("not evidence of merge capacity", health.report(result))
 
@@ -844,6 +855,83 @@ class VerifiedReadiness(unittest.TestCase):
         result = health.analyse(data, 24, 336, NOW)
         self.assertEqual(result["merge_readiness"]["labelled_ready"], 0)
         self.assertEqual(result["merge_readiness"]["verified_eligible"], 1)
+
+
+class LiveFetch(unittest.TestCase):
+    def test_a_live_report_checks_every_merge_receipt(self):
+        # 501 closed, unrenamed PRs in the recent window; only the oldest closure has a receipt.
+        # A live report keeps no snapshot to resume from, so it must not stop at the per-run cap.
+        now = datetime.now(UTC)
+        prs = []
+        for number in range(1, 502):
+            record = pr(number, [], state="CLOSED", created=now - timedelta(days=2))
+            closed = iso(now - timedelta(hours=2 if number == 501 else 1))
+            record.update(closed_at=closed, updated_at=closed)
+            prs.append(record)
+        landing = {"merged_at": prs[-1]["closed_at"], "merge_source": "tauceti-queue"}
+        with (tempfile.TemporaryDirectory() as folder,
+              patch.object(stats, "fetch_prs", return_value=prs),
+              patch.object(stats, "fetch_scoreboards", return_value=([], {}, {})),
+              patch.object(stats, "fetch_merge_receipt",
+                           side_effect=lambda owner, name, number:
+                           landing if number == 501 else None) as check,
+              patch.dict(sys.modules, {"readiness": SimpleNamespace(audit=lambda snapshot: {})}),
+              redirect_stdout(io.StringIO())):
+            out = Path(folder) / "health.json"
+            self.assertEqual(health.main(["--repo", "o/r", "--out", str(out)]), 0)
+            result = json.loads(out.read_text())
+        self.assertEqual(check.call_count, 501)
+        self.assertEqual(result["merged_count"], 1)
+
+
+class ForgeTests(unittest.TestCase):
+    """Throughput counts the Forgejo pull requests the queue lands, not GitHub's alone."""
+
+    def forgejo(self, number, *, created, merged=None):
+        return {"number": number, "created_at": iso(created), "merged_at": iso(merged) if merged else None,
+                "state": "MERGED" if merged else "OPEN", "author": "someone", "labels": []}
+
+    def test_forgejo_merges_openings_and_open_prs_are_counted(self):
+        data = snapshot([pr(1, [], state="MERGED", created=NOW - timedelta(hours=30),
+                            merged=NOW - timedelta(hours=2))])
+        data["forgejo"] = {"repo": "https://git.example/TauCeti", "prs": [
+            self.forgejo(7, created=NOW - timedelta(hours=5), merged=NOW - timedelta(hours=1)),
+            self.forgejo(8, created=NOW - timedelta(hours=3), merged=NOW - timedelta(hours=1)),
+            self.forgejo(9, created=NOW - timedelta(hours=2)),
+            self.forgejo(10, created=NOW - timedelta(days=3), merged=NOW - timedelta(days=2)),
+        ]}
+        result = health.analyse(data, 24, 24 * 14, NOW)
+        self.assertEqual(result["merged_count"], 3)
+        self.assertEqual(result["opened_count"], 3)
+        self.assertEqual(result["baseline_merged_count"], 1)
+        self.assertEqual(result["open_prs"], 1)
+        self.assertEqual(result["forgejo_repo"], "https://git.example/TauCeti")
+        self.assertEqual(result["by_forge"]["github"]["merged_count"], 1)
+        forgejo = {k: v for k, v in result["by_forge"]["forgejo"].items() if not k.endswith("_per_hour")}
+        self.assertEqual(forgejo, {"merged_count": 2, "baseline_merged_count": 1, "opened_count": 3,
+                                   "baseline_opened_count": 1, "open_prs": 1})
+        self.assertEqual(result["by_forge"]["forgejo"]["merged_per_hour"], health.rate(2, 24))
+
+    def test_the_diagnosis_judges_github_s_flow_which_its_stage_evidence_describes(self):
+        # Combined throughput has halved, but only because Forgejo's did; GitHub's is steady.
+        result = {"merged_per_hour": 5.0, "baseline_merged_per_hour": 10.0,
+                  "baseline_merged_count": 1000, "opened_per_hour": 5.0,
+                  "baseline_opened_per_hour": 10.0, "baseline_opened_count": 1000,
+                  "anomalies": [], "merge_readiness": {},
+                  "by_forge": {"github": {"merged_per_hour": 4.0, "baseline_merged_per_hour": 4.0,
+                                          "baseline_merged_count": 500, "opened_per_hour": 4.0,
+                                          "baseline_opened_per_hour": 4.0,
+                                          "baseline_opened_count": 500}}}
+        self.assertIsNone(health.find_cause(result))
+        del result["by_forge"]
+        self.assertEqual(health.find_cause(result)["kind"], "intake")
+
+    def test_a_snapshot_without_forgejo_counts_github_alone(self):
+        data = snapshot([pr(1, [], state="MERGED", merged=NOW - timedelta(hours=2))])
+        result = health.analyse(data, 24, 24 * 14, NOW)
+        self.assertEqual(result["merged_count"], 1)
+        self.assertIsNone(result["forgejo_repo"])
+        self.assertEqual(result["by_forge"]["forgejo"]["merged_count"], 0)
 
 
 if __name__ == "__main__":

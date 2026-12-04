@@ -25,7 +25,7 @@ ENV = dict(STATUS_SHA="a" * 40, BUILD_JOB_RESULT="success", BUILD_STATE="success
 def job(status="completed", conclusion="success", confirmed=True):
     return dict(id=7, name=finalizer.PUBLISHER, status=status, conclusion=conclusion,
                 runner_name="nsc-publisher" if status != "queued" else "",
-                labels=[finalizer.MACHINE_LABEL, "namespace-features:github.run-id=12"],
+                labels=[finalizer.MACHINE_LABEL],
                 steps=[dict(name=finalizer.CONFIRM, conclusion="success" if confirmed else "skipped")])
 
 
@@ -76,16 +76,22 @@ class FinalizerTests(unittest.TestCase):
                 self.assertEqual(elapsed, 300)
 
     def test_running_publication_has_a_separate_bounded_completion_budget(self):
-        result, elapsed = self.wait([jobs(job("in_progress", None))] * 41)
+        result, elapsed = self.wait([jobs(job("in_progress", None))] * 91)
         self.assertEqual(result[0], "failure")
-        self.assertIn("20m", result[1])
-        self.assertEqual(elapsed, 1200)
+        self.assertIn("45m", result[1])
+        self.assertEqual(elapsed, 2700)
 
     def test_transient_jobs_api_error_after_acquisition_does_not_reset_queue_deadline(self):
         responses = [jobs(job("in_progress", None))] * 11 + [OSError("transient"), jobs(job())]
         result, elapsed = self.wait(responses)
         self.assertEqual(result[0], "success")
         self.assertGreater(elapsed, 300)
+
+    def test_jobs_of_a_stub_caller_are_found_by_their_prefixed_names(self):
+        publisher = dict(job(), name="pr-build / " + finalizer.PUBLISHER)
+        self.assertEqual(finalizer.publication_job(jobs(publisher)), publisher)
+        sandbox = dict(name="pr-build / sandboxed-build", runner_name="nsc-sandbox")
+        self.assertTrue(finalizer.isolated_runner(dict(jobs=[sandbox]), publisher, 12))
 
     def test_ambiguous_or_truncated_job_listing_is_not_publication_evidence(self):
         for response in [jobs(job(), job()), dict(total_count=101, jobs=[job()])]:
@@ -115,13 +121,24 @@ class FinalizerTests(unittest.TestCase):
         self.assertEqual(result[0], "success")
         self.assertEqual(elapsed, 30)
 
-    def test_failed_canceled_or_missing_sandbox_never_waits_or_posts_green(self):
+    def test_canceled_missing_or_failed_audits_never_wait_or_post_green(self):
         wait = Mock(side_effect=AssertionError("no publisher wait after failed audit"))
-        for result in ["failure", "cancelled", "skipped", ""]:
+        for result in ["cancelled", "skipped", ""]:
             for state in ["success", "failure", ""]:
                 self.assertEqual(finalizer.terminal_state(dict(ENV, BUILD_JOB_RESULT=result,
                     BUILD_STATE=state), wait=wait)[0], "failure")
-        self.assertEqual(finalizer.terminal_state(dict(ENV, BUILD_STATE="failure"), wait=wait)[0], "failure")
+        for result in ["success", "failure"]:
+            for state in ["failure", ""]:
+                self.assertEqual(finalizer.terminal_state(dict(ENV, BUILD_JOB_RESULT=result,
+                    BUILD_STATE=state), wait=wait)[0], "failure")
+
+    def test_report_failure_after_successful_audits_still_requires_publication(self):
+        env = dict(ENV, BUILD_JOB_RESULT="failure", BUILD_STATE="success")
+        for published in ["success", "failure"]:
+            with self.subTest(published=published):
+                wait = Mock(return_value=(published, "publication result"))
+                self.assertEqual(finalizer.terminal_state(env, wait=wait)[0], published)
+                wait.assert_called_once_with(12, 2)
 
     def test_unconfigured_publication_preserves_existing_optional_behavior(self):
         wait = Mock(side_effect=AssertionError("publication not configured"))
@@ -136,7 +153,11 @@ class FinalizerTests(unittest.TestCase):
         observe = Mock(return_value=data)
         self.assertEqual(finalizer.terminal_state(env, wait=wait, observe=observe)[0], "success")
         observe.assert_called_once_with(7, "main")
-        for field, value in [("id", 8), ("head_sha", "c" * 40), ("state", "canceled"),
+        withdrawn = copy.deepcopy(data)
+        withdrawn["requested_batch"].update(state="canceled", head_sha=None, train=None)
+        self.assertEqual(finalizer.terminal_state(env, wait=wait, observe=lambda *_: withdrawn),
+                         ("withdrawn", "batch withdrawn; no verdict posted"))
+        for field, value in [("id", 8), ("head_sha", "c" * 40),
                              ("train", dict(candidate_id=2, generation=4, staging_ref="staging-candidate-2-3"))]:
             stale = copy.deepcopy(data)
             stale["requested_batch"][field] = value
@@ -252,7 +273,8 @@ class WorkflowBoundaryTests(unittest.TestCase):
         self.assertNotIn("LAKE_CACHE_KEY", str(report))
         self.assertIn("tauceti-bors-staging", report["if"])
         gate = PR["publish-merge-group-cache"]
-        self.assertIn("needs.sandboxed-build.result == 'success'", gate["if"])
+        self.assertIn("!cancelled()", gate["if"])
+        self.assertIn("outputs.build-state == 'success'", gate["if"])
         self.assertIn("publication-required == 'true'", gate["if"])
         self.assertIs(gate["with"]["publication-required"], True)
         self.assertNotIn("LAKE_CACHE_KEY", str(PR["sandboxed-build"]))
@@ -265,7 +287,12 @@ class WorkflowBoundaryTests(unittest.TestCase):
         self.assertEqual(checkouts[1]["ref"], "${{ github.workflow_sha }}")
         self.assertTrue(all(c["persist-credentials"] is False for c in checkouts))
         holders = [step["name"] for step in steps if "secrets.LAKE_CACHE_KEY" in str(step)]
-        self.assertEqual(holders, ["Publish the staged Lake cache"])
+        # TauCetiTools' publisher also holds the key for its existence check (signed HEADs only).
+        self.assertIn(holders, (["Publish the staged Lake cache"],
+                                ["Check which artifacts the bucket already holds", "Publish the staged Lake cache"]))
+        for step in steps:
+            if step.get("name") in holders:
+                self.assertNotIn("python3", step["run"])
         self.assertNotIn("actions/cache", str(steps))
         confirm = next(step for step in steps if step.get("name") == finalizer.CONFIRM)
         self.assertIn('--expected "$RUNNER_TEMP/lake-publication-plan/outputs.jsonl"', confirm["run"])
