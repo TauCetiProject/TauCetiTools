@@ -111,6 +111,8 @@ NOTATION_RECEIVERS = tuple(sorted((
     ("→₂[", "Lp"),
     ("→ₑ[", None),
     ("→ₘ[", "AEEqFun"),
+    ("→ₘₗ[", "MultilinearMap"),
+    ("→ₘₛₗ[", "MultilinearMap"),
     ("→ₚ[", "PositiveLinearMap"),
     ("→ₚₗ[", "PolynomialLaw"),
     ("→ₛ", "SimpleFunc"),

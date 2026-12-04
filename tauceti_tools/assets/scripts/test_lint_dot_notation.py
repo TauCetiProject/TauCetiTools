@@ -86,6 +86,8 @@ OTHER_ARROW_NOTATIONS = (
     ("→₁ₛ[μ]", "simpleFunc", "Lp"),
     ("→₂[μ]", "Lp", "Foo"),
     ("→ₘ[μ]", "AEEqFun", "Foo"),
+    ("→ₘₗ[R]", "MultilinearMap", "LinearMap"),
+    ("→ₘₛₗ[σ]", "MultilinearMap", "LinearMap"),
     ("→ₚ[R]", "PositiveLinearMap", "Foo"),
     ("→ₚₗ[R]", "PolynomialLaw", "PositiveLinearMap"),
     ("→ₛ", "SimpleFunc", "Foo"),
