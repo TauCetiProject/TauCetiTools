@@ -547,6 +547,11 @@ LFS_POINTER = re.compile(rb"\A\s*version https://(?:git-lfs|hawser)\.github\.com
 LFS_POINTER_SIZE = 1024
 CONTROL_CHARACTER = re.compile("[\x00-\x08\x0b\x0e-\x1f\x7f-\x9f]")
 REGULAR_MODES = (b"100644", b"100755", b"120000")
+# Every .lean file must be an ordinary non-executable file. The main-branch security audit
+# refuses any other mode in the library, so one executable .lean file that lands holds the audit
+# until a human attests it. (The audit refuses a library file that is not a .lean file whatever
+# its mode, so the rule needs no library root and every caller of `pr_guards` applies it alike.)
+LEAN_FILE_MODE = b"100644"
 FORBIDDEN_CONTENT_LISTED = 20
 # Git's own separators in attribute files (attr.c); Python's str.split would also split on
 # Unicode spaces such as NBSP, which Git keeps inside a pattern.
@@ -662,10 +667,12 @@ def _read_blobs(git, oids):
 
 
 def forbidden_content(git, base, head):
-    """Sorted (path, reason) for each added or modified path a plain text diff cannot review.
+    """Sorted (path, reason) for each added or modified path a plain text diff cannot review,
+    or that is a `.lean` file with a mode other than 100644.
 
     Deleted paths are never measured, so a file already on the base is untouched until a
-    PR changes it. Unreadable objects raise ValueError so that every caller fails closed.
+    PR changes it (its content or its mode). Unreadable objects raise ValueError so that
+    every caller fails closed.
     """
     git.commit(base)
     git.commit(head)
@@ -694,6 +701,10 @@ def forbidden_content(git, base, head):
         attributes = is_gitattributes(path)
         if attributes and mode == b"120000":
             found.append((path, "is a symbolic link"))
+            continue
+        if mode != LEAN_FILE_MODE and path.endswith(".lean"):
+            kind = "is executable" if mode == b"100755" else "is a symbolic link"
+            found.append((path, f"{kind} (mode {mode.decode()}); .lean files must be mode 100644"))
             continue
         if len(data) < LFS_POINTER_SIZE and LFS_POINTER.match(data):
             found.append((path, "is a Git LFS pointer"))
@@ -743,7 +754,9 @@ def guard_violations(result):
             + ". Every added or modified file must be UTF-8 text without NUL bytes or control "
             "characters; binary files, "
             "Git LFS pointers, submodules and .gitattributes that mark files binary or set a diff, "
-            "merge or filter driver are not accepted."
+            "merge or filter driver are not accepted. .lean files must be ordinary "
+            "non-executable files (mode 100644): `git update-index --chmod=-x PATH` clears the "
+            "executable bit."
         )
     if result.get("out_of_scope"):
         messages.append(
