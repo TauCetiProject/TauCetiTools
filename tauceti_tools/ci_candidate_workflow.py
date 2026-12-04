@@ -645,6 +645,12 @@ def publication_execution(run, builder, publisher):
     """
     attempt_start = publication_timestamp(run.get("run_started_at"))
     build_start = publication_timestamp(builder.get("started_at"))
+    if build_start <= attempt_start:
+        # A build job reused from an earlier attempt; settled data, not lag.
+        raise EvidenceUnavailable(
+            f"build job started {observed(builder.get('started_at'))}, not after this attempt's"
+            f" start {observed(run.get('run_started_at'))}"
+        )
     build_end = publication_timestamp(builder.get("completed_at"))
     publish_start = publication_timestamp(publisher.get("started_at"))
     publish_end = publication_timestamp(publisher.get("completed_at"))
@@ -676,9 +682,8 @@ def publication_execution(run, builder, publisher):
     confirm_end = publication_timestamp(confirmation.get("completed_at"))
     # Strictly later: equal second-resolution timestamps cannot distinguish a
     # reused job from a fresh execution in an immediately requested rerun.
-    if not attempt_start < build_start <= build_end <= publish_start <= confirm_start <= confirm_end <= publish_end:
+    if not build_start <= build_end <= publish_start <= confirm_start <= confirm_end <= publish_end:
         times = (
-            ("run start", run.get("run_started_at")),
             ("build", builder.get("started_at")),
             ("build end", builder.get("completed_at")),
             ("publish", publisher.get("started_at")),
@@ -687,7 +692,7 @@ def publication_execution(run, builder, publisher):
             ("publish end", publisher.get("completed_at")),
         )
         raise PublicationLagging(
-            "execution timestamps out of order (need run start < build <= build end <= publish <= confirm"
+            "execution timestamps out of order (need build <= build end <= publish <= confirm"
             " <= confirm end <= publish end): " + ", ".join(f"{name} {observed(value)}" for name, value in times)
         )
     return True
@@ -823,7 +828,10 @@ def publication_verdict(
             continue
         except EvidenceUnavailable as error:
             return infrastructure(str(error))
-        lagging_since = None
+        if verdict is None:
+            # Only an unfinished publisher restarts the grace; a completed one
+            # whose reads alternate between pending and lagging keeps its clock.
+            lagging_since = None
         if verdict == "success":
             return "success"
         if verdict is None and not acquired and clock() - start >= 300:

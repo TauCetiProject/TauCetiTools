@@ -331,6 +331,28 @@ class Workflow(unittest.TestCase):
                 )
                 self.assertEqual(result["verdicts"]["publication"], "infrastructure")
 
+    def test_reused_build_job_is_rejected_at_once_even_with_incomplete_publisher_steps(self):
+        for publisher_changes in ({}, {"steps": None}, {"steps": []}):
+            with self.subTest(publisher=publisher_changes):
+                self.elapsed = 0
+                verdict, warnings = self.finalize_with_warnings(self.publisher_reader(
+                    builder_changes={"started_at": "2026-11-07T20:37:33Z"}, publisher_changes=publisher_changes))
+                self.assertEqual(verdict, "infrastructure")
+                self.assertEqual(self.elapsed, 0)
+                self.assertIn("not after this attempt's start 2026-11-07T20:37:33Z", warnings)
+
+    def test_lag_grace_is_not_restarted_by_pending_reads_of_a_completed_publisher(self):
+        good_step = self.publisher_reader().get("/actions/runs/101/attempts/2/jobs?per_page=100")["jobs"][1]["steps"][0]
+        late = dict(good_step, completed_at="2026-11-07T20:41:30Z")
+        lagging = self.publisher_reader(publisher_changes={"steps": [late]})
+        pending = self.publisher_reader(publisher_changes={"steps": None})
+        reader = self.publisher_reader()
+        reader.get = lambda path: (lagging if self.elapsed % 60 == 0 else pending).get(path)
+        verdict, warnings = self.finalize_with_warnings(reader)
+        self.assertEqual(verdict, "infrastructure")
+        self.assertEqual(self.elapsed, cw.PUBLICATION_LAG_GRACE)
+        self.assertIn("execution timestamps out of order", warnings)
+
     def test_publication_rejects_captured_reused_job_execution(self):
         observation = json.loads((Path(__file__).parent / "fixtures/source-ci-partial-rerun.json").read_bytes())
         reused = dict(observation["job"])
