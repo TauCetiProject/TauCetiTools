@@ -372,6 +372,40 @@ class Workflow(unittest.TestCase):
                 self.assertEqual(self.elapsed, cw.PUBLICATION_LAG_GRACE)
                 self.assertIn("execution timestamps out of order", warnings)
 
+    def test_lag_grace_survives_reads_that_miss_the_publisher(self):
+        good_step = self.publisher_reader().get("/actions/runs/101/attempts/2/jobs?per_page=100")["jobs"][1]["steps"][0]
+        late = dict(good_step, completed_at="2026-11-07T20:41:30Z")
+        lagging = self.publisher_reader(publisher_changes={"steps": [late]})
+        builder_only = self.publisher_reader()
+        listing = builder_only.get("jobs?per_page=100")
+        missing = self.publisher_reader(jobs_changes={"total_count": 1, "jobs": listing["jobs"][:1]})
+        for name, reader in (
+            ("disappears", self.switching_reader(lagging, missing, 30)),
+            ("alternates", self.publisher_reader()),
+        ):
+            if name == "alternates":
+                reader.get = lambda path: (lagging if self.elapsed % 60 == 0 else missing).get(path)
+            with self.subTest(publisher=name):
+                self.elapsed = 0
+                verdict, warnings = self.finalize_with_warnings(reader)
+                self.assertEqual(verdict, "infrastructure")
+                self.assertEqual(self.elapsed, cw.PUBLICATION_LAG_GRACE)
+                self.assertIn("execution timestamps out of order", warnings)
+
+    def test_partial_job_listings_still_report_recorded_failures_at_once(self):
+        listing = self.publisher_reader(publisher_changes={"conclusion": "failure"}).get("jobs?per_page=100")
+        for jobs_changes in (
+            {"total_count": 1, "jobs": listing["jobs"][1:]},
+            {"total_count": 3},
+        ):
+            with self.subTest(jobs=jobs_changes):
+                self.elapsed = 0
+                verdict, warnings = self.finalize_with_warnings(self.publisher_reader(
+                    publisher_changes={"conclusion": "failure"}, jobs_changes=jobs_changes))
+                self.assertEqual(verdict, "infrastructure")
+                self.assertEqual(self.elapsed, 0)
+                self.assertIn("publisher job conclusion failure", warnings)
+
     def test_recorded_job_failures_decide_before_missing_evidence(self):
         for builder_changes, publisher_changes, reason in (
             ({"conclusion": "failure"}, {"steps": None}, "build job conclusion failure"),

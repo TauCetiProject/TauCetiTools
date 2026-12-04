@@ -633,6 +633,15 @@ def publication_timestamp(value):
 
 
 PENDING_STATUSES = frozenset({None, "queued", "in_progress", "waiting", "pending", "requested"})
+def reject_recorded_failure(role, job):
+    """Recorded failures decide before any wait for missing or lagging evidence."""
+    status, conclusion = job.get("status"), job.get("conclusion")
+    if status not in PENDING_STATUSES | {"completed"}:
+        raise EvidenceUnavailable(f"{role} status {observed(status)}")
+    if conclusion is not None and conclusion != "success":
+        raise EvidenceUnavailable(f"{role} conclusion {observed(conclusion)}")
+
+
 CONFIRMATION_STEP = "Confirm the exact revision map on the public endpoint"
 
 
@@ -645,12 +654,7 @@ def publication_execution(run, builder, publisher):
     for a definitive mismatch.
     """
     for role, entry in (("build job", builder), ("publisher job", publisher)):
-        # Recorded failures decide before any wait for missing timestamps or steps.
-        status, conclusion = entry.get("status"), entry.get("conclusion")
-        if status not in PENDING_STATUSES | {"completed"}:
-            raise EvidenceUnavailable(f"{role} status {observed(status)}")
-        if conclusion is not None and conclusion != "success":
-            raise EvidenceUnavailable(f"{role} conclusion {observed(conclusion)}")
+        reject_recorded_failure(role, entry)
     attempt_start = publication_timestamp(run.get("run_started_at"))
     build_start = publication_timestamp(builder.get("started_at"))
     if build_start <= attempt_start:
@@ -718,6 +722,7 @@ def publication_verdict(
     reason = "publisher job never completed within the finalizer deadline"
 
     lag_reason = None
+    publisher_completed = False
 
     def infrastructure(why):
         warn(why)
@@ -752,11 +757,6 @@ def publication_verdict(
                 or len(value["jobs"]) > 100
             ):
                 raise EvidenceUnavailable("incomplete publisher job evidence")
-            if value["total_count"] != len(value["jobs"]):
-                raise PublicationLagging(
-                    f"jobs response total_count {value['total_count']} but {len(value['jobs'])} jobs listed"
-                )
-
             def matching(suffix, jobs=value["jobs"]):
                 return [
                     job
@@ -770,6 +770,15 @@ def publication_verdict(
             if len(publishers) > 1 or len(builders) > 1:
                 raise EvidenceUnavailable(
                     f"ambiguous jobs: {len(publishers)} publisher and {len(builders)} sandboxed-build jobs"
+                )
+            for role, jobs in (("publisher job", publishers), ("build job", builders)):
+                for job in jobs:
+                    reject_recorded_failure(role, job)
+            if publishers and publishers[0].get("status") == "completed":
+                publisher_completed = True
+            if value["total_count"] != len(value["jobs"]):
+                raise PublicationLagging(
+                    f"jobs response total_count {value['total_count']} but {len(value['jobs'])} jobs listed"
                 )
             if not builders:
                 raise PublicationLagging(f"no sandboxed-build job among {len(value['jobs'])} jobs")
@@ -845,9 +854,10 @@ def publication_verdict(
             continue
         except EvidenceUnavailable as error:
             return infrastructure(str(error))
-        if verdict is None:
-            # Only an unfinished publisher restarts the grace; a completed one
-            # whose reads alternate between pending and lagging keeps its clock.
+        if not publisher_completed:
+            # Only a clean read before any completed publisher restarts the
+            # grace; once one completed, pending, failed or partial rereads
+            # (even ones missing the publisher) keep its clock.
             lagging_since = None
         if verdict == "success":
             return "success"
