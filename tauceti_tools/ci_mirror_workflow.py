@@ -160,9 +160,9 @@ def write_workflows(policy, configuration, destination):
     project = parse(configuration)
     if policy.base_branch != policy.execution_branch:
         raise ValueError("main mirroring requires the same source and execution branch name")
-    layout = ("web/lakefile.toml", "web/lean-toolchain", "docbuild/lakefile.toml", "docbuild/sync_manifest.py")
+    layout = ("docbuild/lakefile.toml", "docbuild/sync_manifest.py")
     if not project.feature("docs") or any(not (Path(destination) / name).is_file() for name in layout):
-        raise ValueError("main/docs generation requires docs enabled and the existing web/docbuild project layout")
+        raise ValueError("main/docs generation requires docs enabled and the existing docbuild project layout")
     if cc.ExecutionPolicy.parse(policy.record(with_config=False), configuration=configuration) != policy:
         raise ValueError("mirror workflow policy differs from configuration")
     if (project.repository_ref("content"), project.ci_repository_ref(), project.branch) != (
