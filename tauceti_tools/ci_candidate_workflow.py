@@ -632,6 +632,7 @@ def publication_timestamp(value):
         raise EvidenceUnavailable(f"invalid publication execution timestamp {observed(value)}") from error
 
 
+PENDING_STATUSES = frozenset({None, "queued", "in_progress", "waiting", "pending", "requested"})
 CONFIRMATION_STEP = "Confirm the exact revision map on the public endpoint"
 
 
@@ -643,6 +644,13 @@ def publication_execution(run, builder, publisher):
     for completed evidence that can be a lagging read, and EvidenceUnavailable
     for a definitive mismatch.
     """
+    for role, entry in (("build job", builder), ("publisher job", publisher)):
+        # Recorded failures decide before any wait for missing timestamps or steps.
+        status, conclusion = entry.get("status"), entry.get("conclusion")
+        if status not in PENDING_STATUSES | {"completed"}:
+            raise EvidenceUnavailable(f"{role} status {observed(status)}")
+        if conclusion is not None and conclusion != "success":
+            raise EvidenceUnavailable(f"{role} conclusion {observed(conclusion)}")
     attempt_start = publication_timestamp(run.get("run_started_at"))
     build_start = publication_timestamp(builder.get("started_at"))
     if build_start <= attempt_start:
@@ -670,7 +678,7 @@ def publication_execution(run, builder, publisher):
     confirmation = confirmations[0]
     for role, entry in (("build job", builder), ("publisher job", publisher), ("confirmation step", confirmation)):
         status, conclusion = entry.get("status"), entry.get("conclusion")
-        if status in {None, "queued", "in_progress", "waiting", "pending", "requested"}:
+        if status in PENDING_STATUSES:
             raise PublicationPending("publication execution is not complete")
         if status != "completed":
             raise EvidenceUnavailable(f"{role} status {observed(status)}")
@@ -709,9 +717,17 @@ def publication_verdict(
     lagging_since = None
     reason = "publisher job never completed within the finalizer deadline"
 
+    lag_reason = None
+
     def infrastructure(why):
         warn(why)
         return "infrastructure"
+
+    def lag_timeout():
+        return infrastructure(f"{lag_reason}; then {reason} (after {int(clock() - lagging_since)} s of re-reads)")
+
+    def lag_expired():
+        return lagging_since is not None and clock() - lagging_since >= PUBLICATION_LAG_GRACE
 
     while clock() - start < 2700:  # within the finalizer job's 55 min; the publisher may run 40
         try:
@@ -719,6 +735,8 @@ def publication_verdict(
             value = reader.get(f"/actions/runs/{context['run_id']}/attempts/{context['attempt']}/jobs?per_page=100")
         except EvidenceUnavailable as error:
             reason = f"Jobs API read failed: {error}"
+            if lag_expired():
+                return lag_timeout()
             if not acquired and clock() - start >= 300:
                 return infrastructure(f"no publisher runner within 300 s; last {reason}")
             sleep(30)
@@ -819,11 +837,10 @@ def publication_verdict(
                         reason = f"publisher completed but {error}"
                         verdict = "pending"
         except PublicationLagging as error:
-            now = clock()
-            lagging_since = now if lagging_since is None else lagging_since
-            if now - lagging_since >= PUBLICATION_LAG_GRACE:
-                return infrastructure(f"{error} (still after {int(now - lagging_since)} s of re-reads)")
-            reason = str(error)
+            lagging_since = clock() if lagging_since is None else lagging_since
+            lag_reason = reason = str(error)
+            if lag_expired():
+                return infrastructure(f"{lag_reason} (still after {int(clock() - lagging_since)} s of re-reads)")
             sleep(30)
             continue
         except EvidenceUnavailable as error:
@@ -834,6 +851,8 @@ def publication_verdict(
             lagging_since = None
         if verdict == "success":
             return "success"
+        if lag_expired():
+            return lag_timeout()
         if verdict is None and not acquired and clock() - start >= 300:
             return infrastructure("publisher job acquired no runner within 300 s")
         sleep(30)

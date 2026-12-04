@@ -353,6 +353,39 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.elapsed, cw.PUBLICATION_LAG_GRACE)
         self.assertIn("execution timestamps out of order", warnings)
 
+    def test_lag_grace_expires_when_later_reads_stay_pending_or_fail(self):
+        good_step = self.publisher_reader().get("/actions/runs/101/attempts/2/jobs?per_page=100")["jobs"][1]["steps"][0]
+        late = dict(good_step, completed_at="2026-11-07T20:41:30Z")
+        lagging = self.publisher_reader(publisher_changes={"steps": [late]})
+        pending = self.publisher_reader(publisher_changes={"steps": None})
+
+        class Failing:
+            def get(self, path):
+                raise EvidenceUnavailable("transient API outage")
+
+        for later in (pending, Failing()):
+            with self.subTest(later=type(later).__name__):
+                self.elapsed = 0
+                reader = self.switching_reader(lagging, later, 30)
+                verdict, warnings = self.finalize_with_warnings(reader)
+                self.assertEqual(verdict, "infrastructure")
+                self.assertEqual(self.elapsed, cw.PUBLICATION_LAG_GRACE)
+                self.assertIn("execution timestamps out of order", warnings)
+
+    def test_recorded_job_failures_decide_before_missing_evidence(self):
+        for builder_changes, publisher_changes, reason in (
+            ({"conclusion": "failure"}, {"steps": None}, "build job conclusion failure"),
+            ({"conclusion": "cancelled", "completed_at": None}, {}, "build job conclusion cancelled"),
+            ({"status": "unknown"}, {"steps": []}, "build job status unknown"),
+        ):
+            with self.subTest(builder=builder_changes, publisher=publisher_changes):
+                self.elapsed = 0
+                verdict, warnings = self.finalize_with_warnings(
+                    self.publisher_reader(builder_changes=builder_changes, publisher_changes=publisher_changes))
+                self.assertEqual(verdict, "infrastructure")
+                self.assertEqual(self.elapsed, 0)
+                self.assertIn(reason, warnings)
+
     def test_publication_rejects_captured_reused_job_execution(self):
         observation = json.loads((Path(__file__).parent / "fixtures/source-ci-partial-rerun.json").read_bytes())
         reused = dict(observation["job"])
