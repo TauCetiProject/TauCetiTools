@@ -969,7 +969,7 @@ jobs:
         # admission and the staging member policy apply the same guard to every landing on
         # either forge; this step is the fast PR-time report. Exact paths in
         # `ci_git.TEXT_CONTENT_ALLOWLIST` (empty) are exempt from the UTF-8 and NUL checks.
-        # It also rejects a .lean or library file whose mode is not 100644: main's security
+        # It also rejects a .lean file whose mode is not 100644: main's security
         # audit refuses executable library files, so one that lands holds the audit.
         if: ${{ env.IS_BATCH != 'true' }}
         run: |
@@ -983,7 +983,7 @@ jobs:
             echo "CONTENT_FORBIDDEN=1" >> "$GITHUB_ENV"
             # JSON-quoted paths: a hostile file name cannot start a workflow command of its own.
             jq -r '.forbidden_content[] | "::error::" + (.[0] | @json) + " " + (.[1] | @json)' "$measured"
-            echo "::error::Every added or modified file must be UTF-8 text without NUL bytes or control characters. Binary files, Git LFS pointers, submodules and .gitattributes that mark files binary or set a diff, merge or filter driver are not accepted. Lean and library files must be ordinary non-executable files (mode 100644); git update-index --chmod=-x PATH clears the executable bit."
+            echo "::error::Every added or modified file must be UTF-8 text without NUL bytes or control characters. Binary files, Git LFS pointers, submodules and .gitattributes that mark files binary or set a diff, merge or filter driver are not accepted. .lean files must be ordinary non-executable files (mode 100644); git update-index --chmod=-x PATH clears the executable bit."
           fi
 
       # Capture B once: both forward-bump policy and ordinary PR integration use this
@@ -2518,7 +2518,7 @@ jobs:
           elif [ "${NEWFILE_TOO_LONG:-}" = "1" ]; then
             sc_state=failure; sc_desc="a newly added .lean file exceeds 1250 lines — split it (existing files may grow to 1500)"
           elif [ "${CONTENT_FORBIDDEN:-}" = "1" ]; then
-            sc_state=failure; sc_desc="adds binary or non-UTF-8 content, an executable library file, an LFS pointer, a submodule or a diff-hiding .gitattributes; see the run"
+            sc_state=failure; sc_desc="adds binary or non-UTF-8 content, an executable .lean file, an LFS pointer, a submodule or a diff-hiding .gitattributes; see the run"
           elif [ "${OUT_OF_SCOPE:-}" = "1" ]; then
             # Only the path restriction is waivable. Every other scope/config/size
             # guard above must pass first. Approval comes from bors's HTTPS state,
