@@ -32,6 +32,21 @@ class LocalLint(unittest.TestCase):
         self.assertEqual(len(lint.diagnose(data, set(), set())), 2)
         self.assertEqual(lint.diagnose(data, {"docString A.foo"}, {"simpNF A.bar"}), [])
 
+    def test_advisories_fail_only_when_enforced_and_unbaselined(self):
+        data = dict(
+            findings=[],
+            nolints=[],
+            advisories=[dict(linter="eqSidesType", declaration="A.foo", detail="types differ")],
+        )
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(lint.ENFORCE, None)
+            self.assertEqual(lint.diagnose(data, set(), set()), [])
+        with patch.dict(os.environ, {lint.ENFORCE: "eqSidesType"}):
+            self.assertEqual(len(lint.diagnose(data, set(), set())), 1)
+            self.assertEqual(lint.diagnose(data, {"eqSidesType A.foo"}, set()), [])
+        # A report from an older checker has no advisories.
+        self.assertEqual(lint.diagnose(dict(findings=[], nolints=[]), set(), set()), [])
+
     def test_empty_scope_does_not_probe_or_compile(self):
         with tempfile.TemporaryDirectory() as t:
             modules = Path(t) / "modules.txt"
