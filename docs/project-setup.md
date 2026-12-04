@@ -1491,3 +1491,10 @@ Ordinary PRs do not report out-of-scope baseline or suppression entries as fixed
 Local scoped lint retains its existing downstream and global-docstring behavior unless
 `LINT_CHANGED_ONLY=1` is explicitly set. To reproduce PR preflight locally, pass both variables;
 to reproduce staging, unset both and run `scripts/lint-env.sh` and `scripts/lint-style.sh`.
+
+A changed-only run with `LINT_IMPORT_ALL=1` imports every TauCeti module and still lints only the
+selected modules' declarations. Some verdicts depend on the imports: a `simpNF` or `checkType`
+check that stops at its heartbeat limit in the whole library can pass in the selected modules'
+closure. The queue worker's early lint of a prepared batch sets it, so its findings for those
+declarations match the whole-library lint's. It needs about as much memory as one whole-library
+lint shard.

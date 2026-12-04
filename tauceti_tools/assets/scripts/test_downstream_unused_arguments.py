@@ -3,6 +3,8 @@
 
 An upstream API drops an instance argument. Unchanged transitive importers now
 have unused instance arguments, including a handwritten private declaration.
+With `--import-all`, a listed module is linted in the environment of the whole fixture
+library, where a simp lemma it does not import takes its own out of simp normal form.
 """
 import json
 import os
@@ -26,7 +28,7 @@ def main():
             '[[lean_lib]]\nname = "TauCeti"\n')
         (root / "TauCeti").mkdir()
         modules = ["Upstream", "Changed", "Bridge", "Leaf", "Sibling", "Unrelated", "Equations",
-                   "EquationUser"]
+                   "EquationUser", "SimpBase", "SimpLater", "SimpUser"]
         sources = {
             "Upstream": """module
 public import Mathlib.Algebra.Module.Torsion.Basic
@@ -88,6 +90,38 @@ private theorem handEqn.eq_def : True := trivial
 def handEqn (n : Nat) : Nat := n + 3
 end TauCeti
 """,
+            # A verdict that depends on what else is imported: SimpLater's simp lemma rewrites
+            # SimpUser's left-hand side, and SimpUser does not import SimpLater.
+            "SimpBase": """module
+public import Mathlib.Algebra.Module.Torsion.Basic
+public section
+namespace TauCeti
+/-- Rewritten by a simp lemma in a module its users need not import. -/
+def importF (n : Nat) : Nat := n + 1
+/-- The simp normal form of `importF`. -/
+def importG (n : Nat) : Nat := 1 + n
+/-- An outer function. -/
+def importH (n : Nat) : Nat := n
+theorem importF_eq_importG (n : Nat) : importF n = importG n := by
+  unfold importF importG; exact Nat.add_comm n 1
+theorem importH_eq (n : Nat) : importH n = n := by unfold importH; rfl
+end TauCeti
+""",
+            "SimpLater": """module
+public import TauCeti.SimpBase
+public section
+namespace TauCeti
+@[simp] theorem importF_eq (n : Nat) : importF n = importG n := importF_eq_importG n
+end TauCeti
+""",
+            "SimpUser": """module
+public import TauCeti.SimpBase
+public section
+namespace TauCeti
+@[simp] theorem importH_importF (n : Nat) : importH (importF n) = importF n :=
+  importH_eq _
+end TauCeti
+""",
             "EquationUser": """module
 public import TauCeti.Equations
 import all TauCeti.Equations
@@ -146,8 +180,24 @@ end TauCeti
         (root / "leaf").write_text("TauCeti.Leaf\n")
         leaf_records = findings(run("--only-listed", module_file="leaf"), 2)
         assert {r["linter"] for r in leaf_records} == {"unusedArguments", "simpNF"}, leaf_records
+        # --import-all lints only the listed modules, in the whole library's environment.
+        (root / "user").write_text("TauCeti.SimpUser\n")
+        findings(run("--only-listed", module_file="user", linters=("simpNF",)), 0)
+        imported = findings(run("--only-listed", "--import-all", str(root / "all"), module_file="user",
+                                linters=("unusedArguments", "simpNF")), 1)
+        assert [(r["linter"], r["declaration"]) for r in imported] == [
+            ("simpNF", "TauCeti.importH_importF")], imported
+        (root / "partial").write_text("TauCeti.SimpBase\nTauCeti.SimpLater\n")
+        for flags, message in (
+            (("--import-all", str(root / "all")), "--import-all requires --only-listed"),
+            (("--only-listed", "--import-all", str(root / "partial")), "inventory omits a selected module"),
+            (("--only-listed", "--downstream-unused-arguments", str(root / "all"), "--import-all",
+              str(root / "all")), "are exclusive"),
+        ):
+            refused = run(*flags, module_file="user")
+            assert refused.returncode == 2 and message in refused.stderr, refused.stdout + refused.stderr
         # A full run still uses the existing whole-library behavior.
-        full = findings(run(module_file="all"), 5)
+        full = findings(run(module_file="all"), 6)
         assert {r["linter"] for r in full} == {"unusedArguments", "simpNF"}, full
         # Shards lint every declaration exactly once between them, with the same verdicts.
         def declarations(result):
