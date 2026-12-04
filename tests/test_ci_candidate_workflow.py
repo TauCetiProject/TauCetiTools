@@ -331,6 +331,95 @@ class Workflow(unittest.TestCase):
                 )
                 self.assertEqual(result["verdicts"]["publication"], "infrastructure")
 
+    def test_reused_build_job_is_rejected_at_once_even_with_incomplete_publisher_steps(self):
+        for publisher_changes in ({}, {"steps": None}, {"steps": []}):
+            with self.subTest(publisher=publisher_changes):
+                self.elapsed = 0
+                verdict, warnings = self.finalize_with_warnings(self.publisher_reader(
+                    builder_changes={"started_at": "2026-11-07T20:37:33Z"}, publisher_changes=publisher_changes))
+                self.assertEqual(verdict, "infrastructure")
+                self.assertEqual(self.elapsed, 0)
+                self.assertIn("not after this attempt's start 2026-11-07T20:37:33Z", warnings)
+
+    def test_lag_grace_is_not_restarted_by_pending_reads_of_a_completed_publisher(self):
+        good_step = self.publisher_reader().get("/actions/runs/101/attempts/2/jobs?per_page=100")["jobs"][1]["steps"][0]
+        late = dict(good_step, completed_at="2026-11-07T20:41:30Z")
+        lagging = self.publisher_reader(publisher_changes={"steps": [late]})
+        pending = self.publisher_reader(publisher_changes={"steps": None})
+        reader = self.publisher_reader()
+        reader.get = lambda path: (lagging if self.elapsed % 60 == 0 else pending).get(path)
+        verdict, warnings = self.finalize_with_warnings(reader)
+        self.assertEqual(verdict, "infrastructure")
+        self.assertEqual(self.elapsed, cw.PUBLICATION_LAG_GRACE)
+        self.assertIn("execution timestamps out of order", warnings)
+
+    def test_lag_grace_expires_when_later_reads_stay_pending_or_fail(self):
+        good_step = self.publisher_reader().get("/actions/runs/101/attempts/2/jobs?per_page=100")["jobs"][1]["steps"][0]
+        late = dict(good_step, completed_at="2026-11-07T20:41:30Z")
+        lagging = self.publisher_reader(publisher_changes={"steps": [late]})
+        pending = self.publisher_reader(publisher_changes={"steps": None})
+
+        class Failing:
+            def get(self, path):
+                raise EvidenceUnavailable("transient API outage")
+
+        for later in (pending, Failing()):
+            with self.subTest(later=type(later).__name__):
+                self.elapsed = 0
+                reader = self.switching_reader(lagging, later, 30)
+                verdict, warnings = self.finalize_with_warnings(reader)
+                self.assertEqual(verdict, "infrastructure")
+                self.assertEqual(self.elapsed, cw.PUBLICATION_LAG_GRACE)
+                self.assertIn("execution timestamps out of order", warnings)
+
+    def test_lag_grace_survives_reads_that_miss_the_publisher(self):
+        good_step = self.publisher_reader().get("/actions/runs/101/attempts/2/jobs?per_page=100")["jobs"][1]["steps"][0]
+        late = dict(good_step, completed_at="2026-11-07T20:41:30Z")
+        lagging = self.publisher_reader(publisher_changes={"steps": [late]})
+        builder_only = self.publisher_reader()
+        listing = builder_only.get("jobs?per_page=100")
+        missing = self.publisher_reader(jobs_changes={"total_count": 1, "jobs": listing["jobs"][:1]})
+        for name, reader in (
+            ("disappears", self.switching_reader(lagging, missing, 30)),
+            ("alternates", self.publisher_reader()),
+        ):
+            if name == "alternates":
+                reader.get = lambda path: (lagging if self.elapsed % 60 == 0 else missing).get(path)
+            with self.subTest(publisher=name):
+                self.elapsed = 0
+                verdict, warnings = self.finalize_with_warnings(reader)
+                self.assertEqual(verdict, "infrastructure")
+                self.assertEqual(self.elapsed, cw.PUBLICATION_LAG_GRACE)
+                self.assertIn("execution timestamps out of order", warnings)
+
+    def test_partial_job_listings_still_report_recorded_failures_at_once(self):
+        listing = self.publisher_reader(publisher_changes={"conclusion": "failure"}).get("jobs?per_page=100")
+        for jobs_changes in (
+            {"total_count": 1, "jobs": listing["jobs"][1:]},
+            {"total_count": 3},
+        ):
+            with self.subTest(jobs=jobs_changes):
+                self.elapsed = 0
+                verdict, warnings = self.finalize_with_warnings(self.publisher_reader(
+                    publisher_changes={"conclusion": "failure"}, jobs_changes=jobs_changes))
+                self.assertEqual(verdict, "infrastructure")
+                self.assertEqual(self.elapsed, 0)
+                self.assertIn("publisher job conclusion failure", warnings)
+
+    def test_recorded_job_failures_decide_before_missing_evidence(self):
+        for builder_changes, publisher_changes, reason in (
+            ({"conclusion": "failure"}, {"steps": None}, "build job conclusion failure"),
+            ({"conclusion": "cancelled", "completed_at": None}, {}, "build job conclusion cancelled"),
+            ({"status": "unknown"}, {"steps": []}, "build job status unknown"),
+        ):
+            with self.subTest(builder=builder_changes, publisher=publisher_changes):
+                self.elapsed = 0
+                verdict, warnings = self.finalize_with_warnings(
+                    self.publisher_reader(builder_changes=builder_changes, publisher_changes=publisher_changes))
+                self.assertEqual(verdict, "infrastructure")
+                self.assertEqual(self.elapsed, 0)
+                self.assertIn(reason, warnings)
+
     def test_publication_rejects_captured_reused_job_execution(self):
         observation = json.loads((Path(__file__).parent / "fixtures/source-ci-partial-rerun.json").read_bytes())
         reused = dict(observation["job"])
@@ -385,6 +474,21 @@ class Workflow(unittest.TestCase):
                 {"completed_at": None},
             )
         ]
+        # Completed evidence that a lagging Jobs API can serve (out-of-order
+        # times, a missing confirmation step) is re-read for the short grace
+        # before the same verdict; definitive mismatches still decide at once.
+        lagging = [
+            {"builder_changes": {"completed_at": "2026-11-07T20:37:39Z"}},
+            {"builder_changes": {"completed_at": "2026-11-07T20:40:01Z"}},
+            {"publisher_changes": {"steps": [dict(good_step, name="Different step")]}},
+        ] + [
+            {"publisher_changes": {"steps": [dict(good_step, **change)]}}
+            for change in (
+                {"started_at": "2026-11-07T20:33:10Z"},
+                {"completed_at": "2026-11-07T20:41:01Z"},
+                {"completed_at": "2026-11-07T20:40:29Z"},
+            )
+        ]
         for changes in cases:
             with self.subTest(changes=changes):
                 self.elapsed = 0
@@ -412,7 +516,8 @@ class Workflow(unittest.TestCase):
                     reader=self.publisher_reader(**changes),
                 )
                 self.assertEqual(result["verdicts"]["publication"], "infrastructure")
-                self.assertEqual(self.elapsed, 2700 if incomplete else 0)
+                expected = 2700 if incomplete else cw.PUBLICATION_LAG_GRACE if changes in lagging else 0
+                self.assertEqual(self.elapsed, expected)
 
     def test_publication_accepts_all_bounded_fraction_lengths_on_supported_python_versions(self):
         for digits in ("1", "12", "123", "1234", "12345", "123456", "1234567", "12345678", "123456789"):
@@ -460,6 +565,123 @@ class Workflow(unittest.TestCase):
         )
         self.assertEqual(result["verdicts"]["publication"], "infrastructure")
         self.assertEqual(self.elapsed, 2700)
+
+    def finalize_with_warnings(self, reader, context=None):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = cw.finalize(self.request, self.policy, context or self.context, self.evidence, reader=reader)
+        return result["verdicts"]["publication"], output.getvalue()
+
+    def settling_reader(self, settle_at, **lagging):
+        return self.switching_reader(self.publisher_reader(**lagging), self.publisher_reader(), settle_at)
+
+    def test_publication_rereads_lagging_completed_evidence_until_it_settles(self):
+        good_step = self.publisher_reader().get("/actions/runs/101/attempts/2/jobs?per_page=100")["jobs"][1]["steps"][0]
+        setup = dict(good_step, name="Set up job", started_at="2026-11-07T20:40:00Z", completed_at="2026-11-07T20:40:01Z")
+        for lagging in (
+            # The confirmation step record has not arrived yet.
+            {"publisher_changes": {"steps": [setup]}},
+            # The step record still carries a provisional end after the job's.
+            {"publisher_changes": {"steps": [dict(good_step, completed_at="2026-11-07T20:41:30Z")]}},
+            # The jobs listing is still partial.
+            {"jobs_changes": {"total_count": 3}},
+            {"jobs_changes": {"total_count": 1, "jobs": [self.publisher_reader().get("jobs?per_page=100")["jobs"][1]]}},
+        ):
+            with self.subTest(lagging=lagging):
+                self.elapsed = 0
+                verdict, warnings = self.finalize_with_warnings(self.settling_reader(60, **lagging))
+                self.assertEqual(verdict, "success")
+                self.assertEqual(self.elapsed, 60)
+                self.assertEqual(warnings, "")
+
+    def test_publication_lag_grace_is_bounded_and_explains_the_rejection(self):
+        good_step = self.publisher_reader().get("/actions/runs/101/attempts/2/jobs?per_page=100")["jobs"][1]["steps"][0]
+        late = dict(good_step, completed_at="2026-11-07T20:41:30Z")
+        verdict, warnings = self.finalize_with_warnings(self.publisher_reader(publisher_changes={"steps": [late]}))
+        self.assertEqual(verdict, "infrastructure")
+        self.assertEqual(self.elapsed, cw.PUBLICATION_LAG_GRACE)
+        self.assertEqual(len(warnings.splitlines()), 1)
+        self.assertTrue(warnings.startswith("::warning::source candidate publication not verified: "))
+        self.assertIn("execution timestamps out of order", warnings)
+        self.assertIn("confirm end 2026-11-07T20:41:30Z", warnings)
+        self.assertIn("publish end 2026-11-07T20:41:00Z", warnings)
+        # A lagging read that settles into a definitive mismatch decides at once.
+        self.elapsed = 0
+        verdict, warnings = self.finalize_with_warnings(
+            self.switching_reader(self.publisher_reader(publisher_changes={"steps": [late]}),
+                                  self.publisher_reader(publisher_changes={"conclusion": "failure"}), 30)
+        )
+        self.assertEqual(verdict, "infrastructure")
+        self.assertEqual(self.elapsed, 30)
+        self.assertIn("publisher job conclusion failure", warnings)
+
+    def switching_reader(self, first, second, at):
+        reader = self.publisher_reader()
+        reader.get = lambda path: (first if self.elapsed < at else second).get(path)
+        return reader
+
+    def test_definitive_publication_mismatches_fail_at_once_with_a_reason(self):
+        selector = dict(group="TauCetiQueueControl", labels=["self-hosted", "tauceti-fleet-queue-control"])
+        context = dict(self.context, publisher_runner=selector)
+        isolated = dict(runner_group_id=6, runner_group_name="taucetiqueuecontrol", labels=selector["labels"])
+        for changes, run_changes, context_used, reason in (
+            ({"runner_id": 9001}, {}, None, "publisher did not acquire the caller's isolated runner"),
+            (dict(isolated, labels=["self-hosted", "tauceti-fleet-pr"]), {}, context,
+             "labels [self-hosted,tauceti-fleet-pr]"),
+            ({"conclusion": "failure"}, {}, None, "publisher job conclusion failure"),
+            ({"runner_id": None}, {}, None, "completed publisher has runner_id None"),
+            ({"steps": [None, {}]}, {}, None, "publisher confirmation step missing"),
+            ({}, {"head_sha": "0" * 40}, None, "ValueError: evidence does not belong to the expected workflow"),
+        ):
+            with self.subTest(changes=changes, run_changes=run_changes):
+                self.elapsed = 0
+                verdict, warnings = self.finalize_with_warnings(
+                    self.publisher_reader(publisher_changes=changes, run_changes=run_changes), context_used
+                )
+                self.assertEqual(verdict, "infrastructure")
+                self.assertIn(reason, warnings)
+                self.assertEqual(len(warnings.splitlines()), 1)
+                # A missing confirmation among recorded steps can be lag; everything else is final.
+                expected = cw.PUBLICATION_LAG_GRACE if reason.startswith("publisher confirmation") else 0
+                self.assertEqual(self.elapsed, expected)
+
+    def test_publication_warning_cannot_inject_workflow_commands(self):
+        selector = dict(group="TauCetiQueueControl", labels=["self-hosted", "tauceti-fleet-queue-control"])
+        context = dict(self.context, publisher_runner=selector)
+        hostile = dict(runner_group_id=6, runner_group_name="taucetiqueuecontrol",
+                       labels=["self-hosted", "x\n::error::%0Ainjected\r::add-mask::y"])
+        verdict, warnings = self.finalize_with_warnings(self.publisher_reader(publisher_changes=hostile), context)
+        self.assertEqual(verdict, "infrastructure")
+        self.assertEqual(warnings.count("\n"), 1)
+        self.assertEqual(warnings.count("::"), 2)
+        self.assertTrue(warnings.startswith("::warning::"))
+        self.assertNotIn("%", warnings)
+        self.assertNotIn("\r", warnings)
+
+    def test_failed_finalize_names_its_verdicts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            evidence, output = root / "evidence.json", root / "result.json"
+            evidence.write_text(json.dumps(self.evidence))
+            stdout = io.StringIO()
+            with (
+                patch.object(cw, "context_from_environment", return_value=self.context),
+                patch.object(cw, "load_request", return_value=(self.request, self.policy)),
+                patch.object(cw, "GitHubEvidence",
+                             return_value=self.publisher_reader(publisher_changes={"conclusion": "cancelled"})),
+                contextlib.redirect_stdout(stdout),
+            ):
+                code = cw.main(["finalize", "--policy", "trusted.json", "--configuration", "trusted.toml",
+                                "--evidence", str(evidence), "--output", str(output)])
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            stdout.getvalue().splitlines(),
+            [
+                "::warning::source candidate publication not verified: publisher job conclusion cancelled",
+                "::warning::source candidate finalize verdicts: build=success, bump_guard=success,"
+                " publication=infrastructure, scope=success",
+            ],
+        )
 
     def test_publication_observation_retries_a_transient_api_failure_within_the_deadline(self):
         reader = self.publisher_reader()
