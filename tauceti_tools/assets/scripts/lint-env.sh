@@ -251,6 +251,19 @@ if [ "$CHANGED_ONLY" = 1 ] && [ -z "$ONLY_MODULES" ]; then
   echo 'LINT_CHANGED_ONLY requires LINT_ONLY_MODULES' >&2
   exit 1
 fi
+# LINT_IMPORT_ALL=1 (opt-in, changed-only runs only) has the #lint driver import every TauCeti
+# module, not just the selected modules' closure, and still lint only the selected modules'
+# declarations (`--import-all` in scripts/LintEnvDriver.lean). Some verdicts depend on what is
+# imported: a simpNF or checkType check that stops at its heartbeat limit in the whole library
+# can pass when only the selected closure is loaded. The queue worker's early lint uses it so its
+# findings match the whole-library lint's for those declarations. A whole-library import needs
+# several times the memory of a typical changed-only run.
+IMPORT_ALL="${LINT_IMPORT_ALL:-0}"
+case "$IMPORT_ALL" in 0|1) ;; *) echo 'invalid LINT_IMPORT_ALL' >&2; exit 1 ;; esac
+if [ "$IMPORT_ALL" = 1 ] && [ "$CHANGED_ONLY" != 1 ]; then
+  echo 'LINT_IMPORT_ALL requires LINT_CHANGED_ONLY=1' >&2
+  exit 1
+fi
 # LINT_SHARDS=n (opt-in, default 1) splits a whole-library #lint across n driver processes run in
 # parallel. Each imports everything and lints every n-th declaration (`--shard` in
 # scripts/LintEnvDriver.lean), so the verdicts are those of one process. Threads in one process
@@ -766,6 +779,9 @@ else
     driver_flags=(--only-listed)
     if [ "$CHANGED_ONLY" != 1 ]; then
       driver_flags+=(--downstream-unused-arguments "$MODULE_IMPORT_LIST")
+    elif [ "$IMPORT_ALL" = 1 ]; then
+      driver_flags+=(--import-all "$MODULE_IMPORT_LIST")
+      echo "lint-env: linting $lint_mods selected module(s) with all $mods modules imported."
     fi
   fi
   if [ "$SHARDS" -eq 1 ]; then

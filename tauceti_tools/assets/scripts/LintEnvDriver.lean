@@ -20,7 +20,7 @@ project's pinned Batteries by path. In the sandboxed PR build that happens on th
 candidate code runs, and the executable is mounted read-only; see `lint-env.sh`.
 
 Usage: `lint-env-driver [--shard <i>/<n> | --only-listed [--downstream-unused-arguments
-<all-modules-file>]] <tag> <marker-file> <modules-file> <linter>...`
+<all-modules-file> | --import-all <all-modules-file>]] <tag> <marker-file> <modules-file> <linter>...`
 
 * Imports Mathlib's standard lint support and every project module listed in `<modules-file>`. `importModules` loads the closure
   at the `private` olean level, as the legacy (non-module) `#lint` driver did; see PRIVATE
@@ -31,6 +31,12 @@ Usage: `lint-env-driver [--shard <i>/<n> | --only-listed [--downstream-unused-ar
 * With `--downstream-unused-arguments`, additionally runs only `unusedArguments` on transitive
   importers of those modules, using Lean's compiled import graph. Other linters retain their
   changed-module declarations. Both passes produce one normal report.
+* With `--import-all`, imports every module in `<all-modules-file>` (which must include the listed
+  ones) but still lints only the listed modules' declarations, with no downstream pass. Some
+  verdicts depend on what else is imported: a `simpNF` or `checkType` check that stops at its
+  heartbeat limit in the whole library (more instances to try, more simp lemmas) can pass when only
+  the listed modules' closure is loaded. The queue worker's early lint of a prepared batch uses this
+  so that it reports what the whole-library lint reports for those declarations.
 * With `--shard i/n` (whole-package runs only), lints only every `n`-th declaration of the
   package, starting at the `i`-th, in name order. Each shard still imports everything, and
   Batteries' `lintCore` judges every declaration on its own, so `n` shards together give exactly
@@ -205,13 +211,20 @@ unsafe def main (args : List String) : IO UInt32 := do
   let (downstreamFile, args) := match args with
     | "--downstream-unused-arguments" :: file :: rest => (some file, rest)
     | _ => (none, args)
+  let (importAllFile, args) := match args with
+    | "--import-all" :: file :: rest => (some file, rest)
+    | _ => (none, args)
   if downstreamFile.isSome && !onlyListed then
     IO.eprintln "lint-env-driver: downstream scope requires --only-listed"; return 2
+  if importAllFile.isSome && !onlyListed then
+    IO.eprintln "lint-env-driver: --import-all requires --only-listed"; return 2
+  if importAllFile.isSome && downstreamFile.isSome then
+    IO.eprintln "lint-env-driver: --import-all and --downstream-unused-arguments are exclusive"; return 2
   if shard.isSome && onlyListed then
     IO.eprintln "lint-env-driver: --shard lints the whole package, not --only-listed"; return 2
   let tag :: markerFile :: modulesFile :: linterNames := args
     | IO.eprintln "usage: lint-env-driver [--shard <i>/<n> | --only-listed \
-        [--downstream-unused-arguments <all-modules-file>]] \
+        [--downstream-unused-arguments <all-modules-file> | --import-all <all-modules-file>]] \
         <tag> <marker-file> <modules-file> <linter>..."; return 2
   if linterNames.isEmpty then
     IO.eprintln "lint-env-driver: no linters requested"; return 2
@@ -222,6 +235,12 @@ unsafe def main (args : List String) : IO UInt32 := do
       let inventory := (← IO.FS.lines file).filter (!·.isEmpty) |>.map String.toName
       unless modules.all inventory.contains do
         IO.eprintln "lint-env-driver: downstream inventory omits a selected module"; return 2
+      pure inventory
+    else if let some file := importAllFile then do
+      let inventory := (← IO.FS.lines file).filter (!·.isEmpty) |>.map String.toName
+      let known : Std.HashSet Name := inventory.foldl (·.insert ·) {}
+      unless modules.all known.contains do
+        IO.eprintln "lint-env-driver: --import-all inventory omits a selected module"; return 2
       pure inventory
     else pure modules
   initSearchPath (← findSysroot)
