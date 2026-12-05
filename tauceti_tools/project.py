@@ -32,6 +32,14 @@ CANONICAL = "TauCetiProject/TauCeti"
 DOCS = "https://github.com/TauCetiProject/TauCetiTools/blob/main/docs/project-setup.md"
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 REF_RE = re.compile(r"[0-9a-f]{40}\Z")
+_LOGIN = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[bot\])?"
+# The review engine's grammar for scoreboard signers: a team, every account, or named logins. A
+# team or logins may end in `since <instant>`, which counts the boards last edited before it.
+_INSTANT = r"\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)"
+SIGNERS_RE = re.compile(
+    rf"(?:@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+|{_LOGIN}(?:\s*,\s*{_LOGIN})*)"
+    rf"(?:\s+since\s+{_INSTANT})?|\*"
+)
 QUALIFIED_ONLY = "qualified-only:unavailable"
 QUALIFIED_CONTEXT_VARIABLES = (
     "TAUCETI_QUALIFIED_ONLY", "TAUCETI_SOURCE_CANDIDATE", "CLAIM_REPO", "CLAIM_GIT_URL",
@@ -183,6 +191,14 @@ class Project:
         return bool(self.raw.get("features", {}).get(name, False))
 
     @property
+    def lists_signers_team(self) -> bool:
+        """Whether the merge gate lists a team for this project, which takes organization Members: read.
+
+        Tau Ceti's default signers are a team; any other project's are every account."""
+        signers = self.raw.get("review", {}).get("signers", "")
+        return signers.startswith("@") or (not signers and self.legacy)
+
+    @property
     def state_root(self) -> Path:
         try:
             import pwd
@@ -196,8 +212,11 @@ class Project:
     def _local_environment(self) -> dict[str, str]:
         """Non-authoritative local settings shared by launchers and trusted CI."""
         cache = self.service("cache")
+        signers = self.raw.get("review", {}).get("signers")
         return {
             "TAUCETI_RUBRICS": json.dumps(self.raw.get("review", {}).get("rubrics", [])),
+            # Exported only when set: a project that leaves it out leaves a host's own value standing.
+            **({"TAUCETI_SCOREBOARD_SIGNERS": signers} if signers else {}),
             "TAUCETI_BASE_BRANCH": self.branch,
             "TAUCETI_LEAN_ROOT": self.roots[0],
             "TAUCETI_LEAN_ROOTS": json.dumps(self.roots),
@@ -445,6 +464,9 @@ def _validate(raw: dict, source: str) -> Project:
         raise ConfigError("review.rubrics must be a nonempty list of rubric names")
     if "rubrics_ref" in review and not REF_RE.fullmatch(str(review["rubrics_ref"])):
         raise ConfigError("review.rubrics_ref must be an immutable full commit SHA")
+    if "signers" in review and not (isinstance(review["signers"], str) and SIGNERS_RE.fullmatch(review["signers"])):
+        raise ConfigError('review.signers must be "@org/team" or a comma-separated list of logins, either '
+                          'optionally followed by "since <ISO-8601 instant with its offset>", or "*"')
     for name, value in _table(raw, "features").items():
         if not isinstance(value, bool):
             raise ConfigError(f"features.{name} must be true or false")

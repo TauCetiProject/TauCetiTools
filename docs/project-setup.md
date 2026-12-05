@@ -109,6 +109,21 @@ Its main fields are `repositories.content`, `repositories.roadmap`, `project.bra
 Use actual repository names and immutable full commit SHAs. Do not place passwords,
 tokens, PEM keys or database URLs in the public configuration.
 
+Every account's review scoreboard counts toward merging unless `[review]` names the
+signers: `signers = "@ExampleOrg/reviewers"` counts only the boards of that organization
+team's members, and `signers = "alice, bob"` only those logins'. A team is listed each time
+the merge gate runs, so the automation App then also needs **Organization permissions →
+Members: Read**. Once the setting names a team, the generated `pr-status.yml` requests it and
+the App manifest and setup instructions include it. The setting reaches every tool as
+`TAUCETI_SCOREBOARD_SIGNERS`; a project that leaves it out exports nothing, so a value a
+worker host sets for itself stands, and a project that sets it replaces that value.
+
+A project that brings signers in after reviews have accumulated can keep them: a team or a
+login list followed by `since <instant>`, as in
+`signers = "@ExampleOrg/reviewers since 2026-12-15T00:00:00Z"` (ISO-8601 with its offset),
+begins the rule at that instant, and a scoreboard last edited before it counts whoever
+posted it. Every scoreboard posted or edited from then on needs a signer.
+
 Commands select configuration in this order: explicit `--conf PATH_OR_HTTPS_URL`,
 `TAUCETI_CONF`, `./tauceti.toml`, then `tauceti.toml` at the current Git checkout's root.
 For example, `tauceti doctor` works from the content checkout or any of its subdirectories.

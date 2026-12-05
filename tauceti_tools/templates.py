@@ -141,6 +141,14 @@ def guard_app_jobs(text: str, *, runner: str = "ubuntu-latest") -> str:
     return before + "jobs:\n" + preflight + jobs
 
 
+def request_members_read(text: str) -> str:
+    """Add Members: read to the App token of a workflow that runs the merge gate."""
+    anchor = "          permission-contents: read\n"
+    if text.count(anchor) != 1:
+        raise ValueError("Expected one App token request to extend with Members: read")
+    return text.replace(anchor, anchor + "          permission-members: read  # list the scoreboard signers team\n")
+
+
 def repair_cache_url(project: Project) -> str:
     """The repair cache's public read base, or empty when ``[services.repair_cache]`` is off."""
     service = project.service("repair_cache")
@@ -473,6 +481,8 @@ def write_project(project: Project, checkout: Path, role: str = "content") -> li
             text = text.replace(
                 "owner: " + project.content.split("/")[0], "owner: " + project.repos["claims"].split("/")[0]
             )
+        if relative.name == "pr-status.yml" and project.lists_signers_team:
+            text = request_members_read(text)
         if relative.name == "nightly-verify.yml" and not project.legacy:
             import re
 
