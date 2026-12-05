@@ -184,6 +184,11 @@ def main(argv=None):
     )
     parser.add_argument("--modules", type=Path, help="Existing worker-selected module list")
     parser.add_argument("--lint-modules", type=Path, help="Additional defining modules named by CI lint findings")
+    parser.add_argument(
+        "--scoped",
+        action="store_true",
+        help="module-system only: audit just the --modules list, for a build that restored only those modules' outputs",
+    )
     args = parser.parse_args(argv)
     root = Path(os.environ.get("TAUCETI_PROJECT_ROOT", ".")).resolve()
     os.chdir(root)
@@ -193,7 +198,14 @@ def main(argv=None):
         env.pop(key, None)
     env.update(TAUCETI_PROJECT_ROOT=str(root), TAUCETI_TRUSTED_SCRIPTS=str(SCRIPTS))
     if args.phase == "module-system":
-        return subprocess.call(["lake", "env", "lean", "--run", str(SCRIPTS / "ModuleSystem.lean")], env=env)
+        command = ["lake", "env", "lean", "--run", str(SCRIPTS / "ModuleSystem.lean")]
+        if args.scoped:
+            if not args.modules:
+                raise ValueError("--scoped needs --modules")
+            command += ["--modules", str(args.modules.resolve())]
+        return subprocess.call(command, env=env)
+    if args.scoped:
+        raise ValueError("--scoped applies to the module-system phase only")
     selected = scope(root, args.base or local_main(root), args.policy)
     print(f"scope: {selected['mode']}: {selected['reason']}", flush=True)
     if selected["mode"] == "unknown":
