@@ -491,8 +491,42 @@ class ReviewSizeTests(unittest.TestCase):
         self.assertEqual(found, [
             (".gitattributes", "is a symbolic link"),
             ("TauCeti/Big.lean", "is a Git LFS pointer"),
+            ("TauCeti/Link.lean", "is a symbolic link (mode 120000); .lean files must be mode 100644"),
             ("TauCeti/Sub", "is a submodule (gitlink)"),
         ])
+
+    def test_text_content_guard_rejects_executable_lean_files_anywhere(self):
+        (self.repo / "TauCeti/Exec.lean").write_text("theorem x : True := trivial\n")
+        (self.repo / "TauCeti/Other.lean").write_text("-- edited\n")
+        (self.repo / "TauCeti/notes.txt").write_text("text\n")
+        (self.repo / "scripts").mkdir()
+        (self.repo / "scripts/Probe.lean").write_text("#eval 1\n")
+        (self.repo / "scripts/run.sh").write_text("#!/bin/sh\n")
+        for name in ("TauCeti/Exec.lean", "TauCeti/Other.lean", "TauCeti/notes.txt", "scripts/Probe.lean",
+                     "scripts/run.sh"):
+            (self.repo / name).chmod(0o755)
+        reason = "is executable (mode 100755); .lean files must be mode 100644"
+        self.assertEqual(self.forbidden(), [
+            ("TauCeti/Exec.lean", reason),
+            ("TauCeti/Other.lean", reason),
+            ("scripts/Probe.lean", reason),
+        ])
+
+    def test_text_content_guard_measures_mode_only_changes(self):
+        (self.repo / "TauCeti/Other.lean").chmod(0o755)
+        self.assertEqual(self.forbidden(), [
+            ("TauCeti/Other.lean", "is executable (mode 100755); .lean files must be mode 100644")])
+        self.base = self.commit("executable file already on the base")
+        self.assertEqual(self.forbidden(), [])
+        (self.repo / "TauCeti/Other.lean").chmod(0o644)
+        self.assertEqual(self.forbidden(), [])
+
+    def test_executable_lean_file_sentence_names_the_fix(self):
+        (self.repo / "TauCeti/Other.lean").chmod(0o755)
+        for kwargs in ({}, {"scope": False}, {"lean_root": "Other", "scope": False}):
+            (sentence,) = self.guards(**kwargs)["violations"]
+            self.assertIn("TauCeti/Other.lean is executable (mode 100755)", sentence)
+            self.assertIn("git update-index --chmod=-x PATH", sentence)
 
     def test_text_content_guard_rejects_diff_hiding_gitattributes(self):
         (self.repo / "TauCeti/.gitattributes").write_text(

@@ -477,7 +477,17 @@ being installed on the content repository.
 
 For each App enter:
 
-- **GitHub App name:** a unique name such as `ExampleCeti-automation`.
+- **GitHub App name:** a unique name such as `ExampleCeti-automation`. The PR build recognizes
+  the automation App's lint repair PRs by its login, the App's slug followed by `[bot]`. GitHub
+  derives the slug from the name: lower case, with each run of characters other than letters and
+  digits replaced by `-`, so `Example.Ceti-automation` logs in as `example-ceti-automation[bot]`.
+  If you register another name, give its actual slug, shown in the App's settings URL, in
+  `tauceti.toml` (the table takes no `mode`):
+
+  ```toml
+  [services.automation]
+  app_slug = "examplecetis-bot"
+  ```
 - **Homepage URL:** the content repository, or the service URL for Bors/state.
 - **Where can this GitHub App be installed?** **Any account**.
 - For non-webhook roles, clear **Active** in Webhook.
@@ -1496,3 +1506,10 @@ Ordinary PRs do not report out-of-scope baseline or suppression entries as fixed
 Local scoped lint retains its existing downstream and global-docstring behavior unless
 `LINT_CHANGED_ONLY=1` is explicitly set. To reproduce PR preflight locally, pass both variables;
 to reproduce staging, unset both and run `scripts/lint-env.sh` and `scripts/lint-style.sh`.
+
+A changed-only run with `LINT_IMPORT_ALL=1` imports every TauCeti module and still lints only the
+selected modules' declarations. Some verdicts depend on the imports: a `simpNF` or `checkType`
+check that stops at its heartbeat limit in the whole library can pass in the selected modules'
+closure. The queue worker's early lint of a prepared batch sets it, so its findings for those
+declarations match the whole-library lint's. It needs about as much memory as one whole-library
+lint shard.

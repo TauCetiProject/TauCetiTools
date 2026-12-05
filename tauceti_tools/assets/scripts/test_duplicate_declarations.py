@@ -539,6 +539,47 @@ class DuplicateDeclarationsTest(unittest.TestCase):
             with self.subTest(body=body):
                 self.fixture({"TauCeti.Orphan": body}, full=True, lifetime=True)
 
+    FORWARD_ROLE = (
+        "module\n"
+        "public meta import Lean.Elab.DocString\n"
+        "public meta import Lean.Elab.DocString.Builtin\n"
+        "public section\n"
+        "open Lean Elab Doc\n"
+        "/-- A reference to a declaration later in the current module. -/\n"
+        "@[doc_role]\n"
+        "meta def forward (xs : TSyntaxArray ``Lean.Doc.Parser.inline) :\n"
+        "    DocM (Inline ElabInline) := do\n"
+        "  Lean.Doc.name none (.import #[← getMainModule]) xs\n"
+    )
+
+    def forward_fixture(self, module_doc, decl_doc):
+        return self.fixture({
+            "Roles": self.FORWARD_ROLE,
+            "TauCeti.A": (
+                "module\nimport Roles\nset_option doc.verso true\n"
+                f"/-!\n{module_doc}\n-/\n"
+                f"/-- {decl_doc} -/\npublic def foo : Nat := 1\n"
+                "/-- Later. -/\npublic def bar : Nat := 2\n"
+            ),
+        }, full=True)
+
+    def test_forward_docstring_references_resolve(self):
+        result = self.forward_fixture("See {forward}`foo`.", "See {forward}`bar`.")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("doc-references: resolved 2 deferred docstring references", result.stdout)
+
+    def test_unresolved_forward_docstring_references_fail(self):
+        # Every unresolved reference is reported, with its site, after the other checks ran.
+        result = self.forward_fixture("See {forward}`fooo`.", "See {forward}`baz`.")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("axioms: audited", result.stdout)
+        self.assertIn("TauCeti/A.lean:4: error: in module docstring #1 ({forward}`fooo`): "
+                      "Unknown constant `fooo`", result.stderr)
+        self.assertIn("TauCeti/A.lean:7: error: in the docstring of `foo` ({forward}`baz`): "
+                      "Unknown constant `baz`", result.stderr)
+        self.assertIn("doc-references: 2 of 2 deferred docstring references do not resolve",
+                      result.stderr)
+
     def test_usage_exit_code(self):
         result = subprocess.run([self.native, "--bogus"], text=True, capture_output=True)
         self.assertEqual(result.returncode, 2)
