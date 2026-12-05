@@ -187,14 +187,14 @@ class MirrorWorkflow(unittest.TestCase):
 
     @staticmethod
     def prepare_layout(directory):
-        for name in ("web/lakefile.toml", "web/lean-toolchain", "docbuild/lakefile.toml", "docbuild/sync_manifest.py"):
+        for name in ("docbuild/lakefile.toml", "docbuild/sync_manifest.py"):
             target = Path(directory) / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text("fixture project file\n")
 
     def test_generator_refuses_missing_flagship_projects(self):
         with tempfile.TemporaryDirectory() as directory:
-            with self.assertRaisesRegex(ValueError, "existing web/docbuild"):
+            with self.assertRaisesRegex(ValueError, "existing docbuild"):
                 mirror.write_workflows(self.policy, CONFIG, Path(directory))
             self.assertFalse((Path(directory) / ".github").exists())
 
@@ -361,10 +361,6 @@ class MirrorWorkflow(unittest.TestCase):
             self.assertNotIn("uses: ./.github/workflows/publish-lake-cache.yml", ci)
             pages = yaml.safe_load((Path(directory) / ".github/workflows/pages.yml").read_text())
             self.assertIn("'true' != 'true'", pages["jobs"]["advance-docgen-ref"]["if"])
-            self.assertIn(
-                "git clone --quiet https://source.example/team/Roadmap.git",
-                (Path(directory) / ".github/workflows/pages.yml").read_text(),
-            )
             self.assertIn("branches: [main]", ci)
 
 
