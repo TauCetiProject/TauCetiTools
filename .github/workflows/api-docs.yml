@@ -257,8 +257,13 @@ jobs:
         # the backstop.
         timeout-minutes: 270
         env:
-          # Give doc-gen4 more memory without doubling Lake's runtime worker count.
-          LEAN_NUM_THREADS: "8"
+          # Lake runs at most LEAN_NUM_THREADS jobs at once, so this caps how many doc-gen4
+          # `single` processes analyze modules in parallel. Each spends 2 to 4 s loading its
+          # imports, and a landing invalidates 30k to 45k TauCeti modules, so at 8 a run analyzes
+          # only about 30k modules in 255 minutes and the docs fall behind main. The Fleet docs
+          # guest has 32 vCPUs and 24 GiB, and 8 processes peaked at about 5.6 GB, so it runs 16.
+          # The 4-core hosted fallback keeps 8.
+          LEAN_NUM_THREADS: ${{ runner.environment == 'self-hosted' && '16' || '8' }}
           # Expanding large definition bodies into equations can exhaust memory.
           # Generate every declaration's signature and docstring without those equations.
           DISABLE_EQUATIONS: "1"
