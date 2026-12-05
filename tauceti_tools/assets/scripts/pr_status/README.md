@@ -14,7 +14,7 @@ and enforces build, scope, allowed paths and pin-validation rules.
 It counts only scoreboards posted by the project's signers (`signers` under `[review]`
 in `tauceti.toml`). Where those are a team, the token needs organization Members: read
 to list it; a job that keeps another token for its reads passes one with that
-permission as `TAUCETI_SIGNERS_TOKEN`, as the Pages readiness audit does.
+permission as `TAUCETI_SIGNERS_TOKEN`.
 Drafts, held PRs and stacked bases are reported separately.
 
 | Label | Meaning |
