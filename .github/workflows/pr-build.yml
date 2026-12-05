@@ -885,6 +885,7 @@ jobs:
         run: |
           python3 -m tauceti_tools.ci_candidate_workflow member-policy \
             --policy gate/.tauceti/ci-source.json --configuration gate/tauceti.toml \
+            --lean-root "$LEAN_ROOT" \
             --members-file "$RUNNER_TEMP/source-members.json" \
             --workspace "$GITHUB_WORKSPACE" --output "$RUNNER_TEMP/source-member-policy.json" --github-env "$GITHUB_ENV"
 
@@ -2336,10 +2337,19 @@ jobs:
             if [ "${MAIN_INTEGRATION:-false}" = true ]; then return 0; fi
             if [ "${SOURCE_CANDIDATE:-false}" = true ]; then
               if [ "$ctx" = scope ]; then
-                if [ "${OUT_OF_SCOPE:-}" = 1 ] || [ "${BUMP_BAD:-}" = 1 ] || [ "${TOO_LARGE:-}" = 1 ] \
+                # Restricted paths pass only when member-policy found a current repository admin's
+                # approval, recorded by the queue, for the exact member that changes each of them.
+                # An approval that could not be read is retried as infrastructure, not repaired.
+                out_of_scope="${OUT_OF_SCOPE:-}"
+                approval_unknown=
+                if [ "${SOURCE_SCOPE_APPROVED:-}" = 1 ]; then out_of_scope=; fi
+                if [ "$out_of_scope" = 1 ] && [ "${SOURCE_SCOPE_APPROVAL_UNAVAILABLE:-}" = 1 ]; then
+                  out_of_scope=; approval_unknown=1
+                fi
+                if [ "$out_of_scope" = 1 ] || [ "${BUMP_BAD:-}" = 1 ] || [ "${TOO_LARGE:-}" = 1 ] \
                      || [ "${NEWFILE_TOO_LONG:-}" = 1 ] || [ "${CONTENT_FORBIDDEN:-}" = 1 ] || [ "${CONFIG_BAD:-}" = 1 ] || [ "${SOURCE_MEMBER_POLICY_REJECTED:-}" = 1 ] || [ "${SOURCE_EMPTY_DIFF:-}" = 1 ]; then
                   st=failure
-                elif [ "${SCOPE_OK:-}" != 1 ] || [ "${SOURCE_SIZE_POLICY_COMPLETE:-}" != 1 ] || [ "${DIFF_UNKNOWN:-}" = 1 ] || [ "${SOURCE_SCOPE_DIFF_UNKNOWN:-}" = 1 ]; then
+                elif [ "$approval_unknown" = 1 ] || [ "${SCOPE_OK:-}" != 1 ] || [ "${SOURCE_SIZE_POLICY_COMPLETE:-}" != 1 ] || [ "${DIFF_UNKNOWN:-}" = 1 ] || [ "${SOURCE_SCOPE_DIFF_UNKNOWN:-}" = 1 ]; then
                   st=infrastructure
                 else
                   st=success

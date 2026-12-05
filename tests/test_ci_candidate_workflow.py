@@ -1229,6 +1229,164 @@ class PinGuard(unittest.TestCase):
             self.assertTrue((root / "native-pin-guard-called").exists())
 
 
+class ScopeApproval(unittest.TestCase):
+    """`member_scope_approval`: restricted paths in a source candidate need the queue's recorded
+    admin approval of the exact GitHub member whose own commit changes them."""
+
+    def chain(self, *, repair_restricted=False, native_restricted=False, commits=None):
+        """Member 17 (GitHub) changes AGENTS.md and Math/A.lean; member 18 changes Math/B.lean
+        (and AGENTS.md too with `repair_restricted`). Returns (request, policy, workspace, heads)."""
+        config = policy()
+        config = replace(config, member_sources=(config.source, config.execution))
+        root = Path(self.directory.name)
+        writer = root / "writer"
+        subprocess.run(["git", "init", "-q", "-b", "main", str(writer)], check=True)
+        env = dict(
+            os.environ,
+            GIT_AUTHOR_NAME="Fixture",
+            GIT_AUTHOR_EMAIL="fixture@example.invalid",
+            GIT_COMMITTER_NAME="Fixture",
+            GIT_COMMITTER_EMAIL="fixture@example.invalid",
+            GIT_CONFIG_GLOBAL="/dev/null",
+            GIT_CONFIG_NOSYSTEM="1",
+        )
+
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-C", str(writer), *args], env=env, stderr=subprocess.DEVNULL
+            ).decode().strip()
+
+        def write(files):
+            for name, text in files.items():
+                (writer / name).parent.mkdir(parents=True, exist_ok=True)
+                (writer / name).write_text(text)
+            git("add", ".")
+
+        write({"Math/Old.lean": "old\n", "AGENTS.md": "agents\n"})
+        git("commit", "-qm", "base")
+        base = git("rev-parse", "HEAD")
+        files17 = {"AGENTS.md": "approved agents\n", "Math/A.lean": "a\n"}
+        files18 = {"Math/B.lean": "b\n", **({"scripts/x.py": "x\n"} if native_restricted else {})}
+        heads = {}
+        for number, files in ((17, files17), (18, files18)):
+            git("checkout", "-q", base)
+            git("checkout", "-qb", f"pr{number}")
+            write(files)
+            git("commit", "-qm", f"member {number}")
+            heads[number] = git("rev-parse", "HEAD")
+        git("checkout", "-q", base)
+        git("checkout", "-qb", "chain")
+        sources = {17: "team/Execution", 18: "forgejo/team/Math@41" if native_restricted else "team/Execution"}
+        for number, files in commits or ((17, files17), (18, files18)):
+            if number == 18 and repair_restricted:
+                files = {**files, "AGENTS.md": "repaired agents\n"}
+            write(files)
+            git("commit", "-qm", f"member {number}\n\nSource-PR: {sources[number]}#{number}\nAccepted-Head: {heads[number]}")
+        head, tree = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
+        workspace = root / "job"
+        workspace.mkdir()
+        subprocess.run(
+            ["git", "clone", "-q", "--bare", "--mirror", str(writer), str(workspace / ".ci-source.git")],
+            check=True, env=env,
+        )
+        members = (
+            cc.Member(17, heads[17], config.execution),
+            cc.Member(18, heads[18], config.source if native_restricted else config.execution),
+        )
+        req = replace(request(config), head=head, base=base, tree=tree, members=members)
+        return req, config, workspace, heads, base
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+
+    def approve(self, req, config, workspace, *, feed, admins=(5,)):
+        checked = []
+
+        def administrator(actor):
+            checked.append(actor)
+            return actor in admins
+
+        approvals = feed if callable(feed) else (lambda: feed)
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = cw.member_scope_approval(
+                req, config, context(req, config), workspace,
+                approvals=approvals, administrator=administrator, lean_root="Math",
+            )
+        return result, checked
+
+    def test_an_admin_approval_of_the_exact_member_head_approves_its_restricted_paths(self):
+        req, config, workspace, heads, base = self.chain()
+        record = {"pr": 17, "actor_id": 5, "head_sha": heads[17], "merge_base_sha": base}
+        self.assertEqual(self.approve(req, config, workspace, feed=[record]), ({"SOURCE_SCOPE_APPROVED": "1"}, [5]))
+
+    def test_missing_stale_or_non_admin_approvals_never_approve(self):
+        req, config, workspace, heads, base = self.chain()
+        record = {"pr": 17, "actor_id": 5, "head_sha": heads[17], "merge_base_sha": base}
+        cases = {
+            "no approval": [],
+            "another PR": [{**record, "pr": 18}],
+            "an older head": [{**record, "head_sha": heads[18]}],
+            "another merge base": [{**record, "merge_base_sha": heads[18]}],
+            "an extra field": [{**record, "paths": ["AGENTS.md"]}],
+            "two approvals": [record, {**record, "actor_id": 6}],
+        }
+        for name, feed in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.approve(req, config, workspace, feed=feed)[0], {})
+        self.assertEqual(self.approve(req, config, workspace, feed=[record], admins=())[0], {})
+
+        def unavailable():
+            raise OSError("feed down")
+
+        unknown = {"SOURCE_SCOPE_APPROVAL_UNAVAILABLE": "1"}
+        self.assertEqual(self.approve(req, config, workspace, feed=unavailable)[0], unknown)
+        self.assertEqual(self.approve(req, config, workspace, feed={"scope_approvals": [record]})[0], unknown)
+
+        def failing(actor):
+            raise EvidenceUnavailable("permission read failed")
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                cw.member_scope_approval(req, config, context(req, config), workspace,
+                                         approvals=lambda: [record], administrator=failing, lean_root="Math"),
+                unknown,
+            )
+
+    def test_another_members_commit_never_borrows_the_approval(self):
+        # A repair that adds an approved path to another member's commit is not approved.
+        req, config, workspace, heads, base = self.chain(repair_restricted=True)
+        records = [
+            {"pr": 17, "actor_id": 5, "head_sha": heads[17], "merge_base_sha": base},
+            {"pr": 18, "actor_id": 5, "head_sha": heads[18], "merge_base_sha": base},
+        ]
+        self.assertEqual(self.approve(req, config, workspace, feed=records)[0], {})
+
+    def test_the_member_commit_must_carry_the_approved_content(self):
+        req, config, workspace, heads, base = self.chain(
+            commits=((17, {"AGENTS.md": "changed in the batch\n", "Math/A.lean": "a\n"}), (18, {"Math/B.lean": "b\n"})))
+        record = {"pr": 17, "actor_id": 5, "head_sha": heads[17], "merge_base_sha": base}
+        self.assertEqual(self.approve(req, config, workspace, feed=[record])[0], {})
+
+    def test_a_native_member_is_never_approved(self):
+        req, config, workspace, heads, base = self.chain(native_restricted=True)
+        records = [
+            {"pr": 17, "actor_id": 5, "head_sha": heads[17], "merge_base_sha": base},
+            {"pr": 18, "actor_id": 5, "head_sha": heads[18], "merge_base_sha": base},
+        ]
+        self.assertEqual(self.approve(req, config, workspace, feed=records)[0], {})
+
+    def test_a_candidate_without_restricted_paths_reads_no_approval(self):
+        req, config, workspace, heads, base = self.chain(
+            commits=((18, {"Math/B.lean": "b\n"}),))
+        req = replace(req, members=(req.members[1],))
+
+        def unread():
+            raise AssertionError("the feed is read only for restricted paths")
+
+        self.assertEqual(self.approve(req, config, workspace, feed=unread), ({}, []))
+
+
 class NativeGuard(unittest.TestCase):
     def test_finalizer_write_fence_allows_only_the_selected_execution_commit(self):
         env = {"TAUCETI_SOURCE_CANDIDATE": "true",
