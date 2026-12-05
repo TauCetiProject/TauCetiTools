@@ -25,7 +25,6 @@ ACTION = ROOT / ".github/actions/checkout-merge-policy/action.yml"
 LOCAL_ACTION = "./.github/actions/checkout-merge-policy"
 # Each job that reads the merge policy, with how many times it does so.
 POLICY_READERS = {
-    ("pages.yml", "build-data"): 1,
     ("pr-labels.yml", "label-resolved"): 1,
     ("pr-labels.yml", "sweep"): 1,
     ("pr-status.yml", "reconcile"): 1,
