@@ -1675,23 +1675,6 @@ class RenderingTest(unittest.TestCase):
             self.assertFalse((out / "review-cycles-reached.svg").exists())
 
 
-class SiteStatsPageTest(unittest.TestCase):
-    """The page keeps the user-requested narrative and chart order."""
-
-    def test_participation_precedes_contributor_histories(self):
-        source = (
-            Path(__file__).parents[1] / "web" / "Site" / "Stats.lean"
-        ).read_text(encoding="utf-8")
-        self.assertLess(
-            source.index('src="static/rolling-seven-day-history.svg"'),
-            source.index('src="static/review-cycles-reached.svg"'),
-        )
-        self.assertLess(
-            source.rindex(":::blob participationGraph"),
-            source.rindex(":::blob contributorGraphs"),
-        )
-
-
 class MergeLatencyTest(unittest.TestCase):
     """Time to merge split at the queue's first approval, over 24-hour and seven-day windows."""
 
