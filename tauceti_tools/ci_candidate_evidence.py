@@ -79,6 +79,33 @@ class GitHubEvidence:
         except (ValueError, UnicodeError):
             raise EvidenceUnavailable("execution evidence is not valid JSON") from None
 
+    def user_login(self, user_id):
+        """The current login of GitHub user `user_id`, the one read outside the repository."""
+        if type(user_id) is not int or user_id <= 0:
+            raise ValueError("invalid GitHub user ID")
+        request = urllib.request.Request(
+            f"{GITHUB.api_url}/user/{user_id}",
+            headers={
+                "Authorization": "Bearer " + self._token,
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "Cache-Control": "no-cache",
+                "User-Agent": "tauceti-source-ci",
+            },
+        )
+        try:
+            user = json.loads(self._read(request, 1024 * 1024))
+        except (ValueError, UnicodeError):
+            raise EvidenceUnavailable("GitHub user is not valid JSON") from None
+        login = user.get("login") if isinstance(user, dict) else None
+        if (
+            not isinstance(login, str)
+            or user.get("id") != user_id
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", login)
+        ):
+            raise EvidenceUnavailable("GitHub user is unavailable")
+        return login
+
     def artifact_bytes(self, artifact_id):
         if type(artifact_id) is not int or artifact_id <= 0:
             raise ValueError("invalid execution artifact ID")
