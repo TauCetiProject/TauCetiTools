@@ -1193,7 +1193,11 @@ class PinGuard(unittest.TestCase):
                 )
             self.assertEqual(status, 1)
             self.assertEqual(json.loads((root / "member-policy.json").read_text())["rejected_members"], [record])
-            self.assertEqual((root / "environment").read_text(), "SOURCE_SIZE_POLICY_COMPLETE=1\nTOO_LARGE=1\n")
+            # Without an execution read credential no approval can be read: restricted paths are refused.
+            self.assertEqual(
+                (root / "environment").read_text(),
+                "SOURCE_SIZE_POLICY_COMPLETE=1\nTOO_LARGE=1\nSOURCE_SCOPE_REFUSED=1\n",
+            )
 
     def test_source_pin_changes_use_the_configured_upstream_guard_without_legacy_source_bindings(self):
         root_tools = Path(__file__).resolve().parents[1]
@@ -1229,16 +1233,19 @@ class PinGuard(unittest.TestCase):
             self.assertTrue((root / "native-pin-guard-called").exists())
 
 
+REFUSED = {"SOURCE_SCOPE_REFUSED": "1"}
+
+
 class ScopeApproval(unittest.TestCase):
     """`member_scope_approval`: restricted paths in a source candidate need the queue's recorded
     admin approval of the exact GitHub member whose own commit changes them."""
 
-    def chain(self, *, repair_restricted=False, native_restricted=False, commits=None):
+    def chain(self, *, repair_restricted=False, native_restricted=False, commits=None, files17=None):
         """Member 17 (GitHub) changes AGENTS.md and Math/A.lean; member 18 changes Math/B.lean
         (and AGENTS.md too with `repair_restricted`). Returns (request, policy, workspace, heads)."""
         config = policy()
         config = replace(config, member_sources=(config.source, config.execution))
-        root = Path(self.directory.name)
+        root = Path(tempfile.mkdtemp(dir=self.directory.name))
         writer = root / "writer"
         subprocess.run(["git", "init", "-q", "-b", "main", str(writer)], check=True)
         env = dict(
@@ -1265,7 +1272,7 @@ class ScopeApproval(unittest.TestCase):
         write({"Math/Old.lean": "old\n", "AGENTS.md": "agents\n"})
         git("commit", "-qm", "base")
         base = git("rev-parse", "HEAD")
-        files17 = {"AGENTS.md": "approved agents\n", "Math/A.lean": "a\n"}
+        files17 = files17 or {"AGENTS.md": "approved agents\n", "Math/A.lean": "a\n"}
         files18 = {"Math/B.lean": "b\n", **({"scripts/x.py": "x\n"} if native_restricted else {})}
         heads = {}
         for number, files in ((17, files17), (18, files18)):
@@ -1333,8 +1340,8 @@ class ScopeApproval(unittest.TestCase):
         }
         for name, feed in cases.items():
             with self.subTest(name):
-                self.assertEqual(self.approve(req, config, workspace, feed=feed)[0], {})
-        self.assertEqual(self.approve(req, config, workspace, feed=[record], admins=())[0], {})
+                self.assertEqual(self.approve(req, config, workspace, feed=feed)[0], REFUSED)
+        self.assertEqual(self.approve(req, config, workspace, feed=[record], admins=())[0], REFUSED)
 
         def unavailable():
             raise OSError("feed down")
@@ -1360,13 +1367,26 @@ class ScopeApproval(unittest.TestCase):
             {"pr": 17, "actor_id": 5, "head_sha": heads[17], "merge_base_sha": base},
             {"pr": 18, "actor_id": 5, "head_sha": heads[18], "merge_base_sha": base},
         ]
-        self.assertEqual(self.approve(req, config, workspace, feed=records)[0], {})
+        self.assertEqual(self.approve(req, config, workspace, feed=records)[0], REFUSED)
 
     def test_the_member_commit_must_carry_the_approved_content(self):
         req, config, workspace, heads, base = self.chain(
             commits=((17, {"AGENTS.md": "changed in the batch\n", "Math/A.lean": "a\n"}), (18, {"Math/B.lean": "b\n"})))
         record = {"pr": 17, "actor_id": 5, "head_sha": heads[17], "merge_base_sha": base}
-        self.assertEqual(self.approve(req, config, workspace, feed=[record])[0], {})
+        self.assertEqual(self.approve(req, config, workspace, feed=[record])[0], REFUSED)
+
+    def test_lake_configuration_and_pathspec_like_names_are_checked_literally(self):
+        files = {"lakefile.toml": "x\n", "Math/A.lean": "a\n"}
+        req, config, workspace, heads, base = self.chain(files17=files)
+        record = {"pr": 17, "actor_id": 5, "head_sha": heads[17], "merge_base_sha": base}
+        self.assertEqual(self.approve(req, config, workspace, feed=[record])[0], REFUSED)
+        # A name Git would read as a pattern is compared as itself: an edited `docs/[ab].md` is caught.
+        files = {"docs/[ab].md": "approved\n", "docs/a.md": "a\n"}
+        req, config, workspace, heads, base = self.chain(
+            files17=files, commits=((17, {"docs/[ab].md": "edited\n", "docs/a.md": "a\n"}),))
+        req = replace(req, members=(req.members[0],))
+        record = {"pr": 17, "actor_id": 5, "head_sha": heads[17], "merge_base_sha": base}
+        self.assertEqual(self.approve(req, config, workspace, feed=[record])[0], REFUSED)
 
     def test_a_native_member_is_never_approved(self):
         req, config, workspace, heads, base = self.chain(native_restricted=True)
@@ -1374,7 +1394,7 @@ class ScopeApproval(unittest.TestCase):
             {"pr": 17, "actor_id": 5, "head_sha": heads[17], "merge_base_sha": base},
             {"pr": 18, "actor_id": 5, "head_sha": heads[18], "merge_base_sha": base},
         ]
-        self.assertEqual(self.approve(req, config, workspace, feed=records)[0], {})
+        self.assertEqual(self.approve(req, config, workspace, feed=records)[0], REFUSED)
 
     def test_a_candidate_without_restricted_paths_reads_no_approval(self):
         req, config, workspace, heads, base = self.chain(
@@ -1659,7 +1679,16 @@ class ShippedWorkflow(unittest.TestCase):
                 ["bash", "-euo", "pipefail", "-c", shell], cwd=root, env=env, capture_output=True, text=True
             )
             self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
-            self.assertIn("scope-state=failure\n", output.read_text())
+            # Restricted paths with no recorded refusal (member-policy unfinished) are retried.
+            self.assertIn("scope-state=infrastructure\n", output.read_text())
+            for flag, state in (("SOURCE_SCOPE_REFUSED", "failure"), ("SOURCE_SCOPE_APPROVED", "success")):
+                output.unlink()
+                child = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", shell], cwd=root, env={**env, flag: "1"},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
+                self.assertIn(f"scope-state={state}\n", output.read_text())
 
     def test_source_scope_reports_its_own_policy_independently_of_publication_outages(self):
         shell = self.step("Report build and bump-guard statuses to the PR head commit")["run"]

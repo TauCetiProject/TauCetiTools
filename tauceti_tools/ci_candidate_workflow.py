@@ -412,6 +412,12 @@ def batch_commits(git, base, head, members):
     return mapped
 
 
+# Lake configuration has its own attestation, which accepts only a narrow class of changes; an admin
+# approval never carries it into a shared source candidate (the queue agrees: TauCetiWorker
+# `scope_grants.UNGRANTED_PATHS`).
+UNGRANTED_PATHS = frozenset({"lakefile.toml", "lakefile.lean"})
+
+
 def member_scope_approval(request, policy, context, workspace, *, approvals, administrator, lean_root="TauCeti"):
     """Whether a repository admin approved every path of this candidate outside the library scope.
 
@@ -430,26 +436,26 @@ def member_scope_approval(request, policy, context, workspace, *, approvals, adm
       the member's accepted head, so neither a repair nor a replay changes what the admin approved.
 
     A native member, a new head or a repair that adds such a path to another member's commit is never
-    approved. Returns `{"SOURCE_SCOPE_APPROVED": "1"}`, `{}` (a definitive refusal), or, when the
-    feed or a permission cannot be read, `{"SOURCE_SCOPE_APPROVAL_UNAVAILABLE": "1"}`, which the
-    workflow reports as an infrastructure result to retry rather than a scope failure to repair.
+    approved, nor is a Lake configuration change (`UNGRANTED_PATHS`). Returns `{}` when the
+    candidate has no such path, `{"SOURCE_SCOPE_APPROVED": "1"}`, `{"SOURCE_SCOPE_REFUSED": "1"}`, or,
+    when the feed, a permission or a tree cannot be read, `{"SOURCE_SCOPE_APPROVAL_UNAVAILABLE": "1"}`,
+    which the workflow reports as an infrastructure result to retry rather than a scope failure to
+    repair. Restricted paths with neither approval nor refusal recorded are also infrastructure.
     """
     check_workflow_context(request, policy, context)
     objects = Path(workspace) / ci_checkout.STORE / "objects"
     github = next((source for source in policy.member_sources if source.repository.forge == GITHUB), None)
-    if github is None:
-        return {}
 
     def refuse(reason):
         print(f"::notice::restricted paths are not admin-approved for this candidate: {reason}", flush=True)
-        return {}
+        return {"SOURCE_SCOPE_REFUSED": "1"}
 
     def unavailable(reason):
         print(f"::warning::restricted path approvals cannot be checked now: {reason}", flush=True)
         return {"SOURCE_SCOPE_APPROVAL_UNAVAILABLE": "1"}
 
     def tree_entry(commit, path):
-        out = git.run("ls-tree", "-z", "--full-tree", commit, "--", path).stdout
+        out = git.run("--literal-pathspecs", "ls-tree", "-z", "--full-tree", commit, "--", path).stdout
         for record in out.split(b"\0"):
             meta, _, name = record.partition(b"\t")
             if os.fsdecode(name) == path:
@@ -462,6 +468,8 @@ def member_scope_approval(request, policy, context, workspace, *, approvals, adm
         git.commit(request.base)
         if not ci_git.out_of_scope(ci_git.changed_paths(git, request.base, request.head), lean_root):
             return {}
+        if github is None:
+            return refuse("no GitHub member source can hold an approval")
         try:
             feed = approvals()
         except Exception as error:  # noqa: BLE001 - unreadable authority never approves
@@ -481,7 +489,9 @@ def member_scope_approval(request, policy, context, workspace, *, approvals, adm
             approved[(number, head)] = None
             git.commit(head)
             comparison = git.run("merge-base", "--all", request.base, head, check=False)
-            bases = comparison.stdout.decode().split() if comparison.returncode == 0 else []
+            if comparison.returncode not in (0, 1) or (comparison.returncode == 1 and comparison.stdout):
+                raise ValueError("merge base unreadable")
+            bases = comparison.stdout.decode().split()
             if len(bases) != 1:
                 return None
             merge_base = bases[0]
@@ -529,7 +539,13 @@ def member_scope_approval(request, policy, context, workspace, *, approvals, adm
                 return refuse(f"#{number} at {accepted} has no current repository admin approval")
             if not set(restricted) <= allowed:
                 return refuse(f"commit {commit} changes restricted paths #{number} itself does not change")
-            if any(tree_entry(commit, path) != tree_entry(accepted, path) for path in restricted):
+            if UNGRANTED_PATHS.intersection(restricted):
+                return refuse(f"commit {commit} changes the Lake configuration, which an approval never carries")
+            try:
+                moved = any(tree_entry(commit, path) != tree_entry(accepted, path) for path in restricted)
+            except subprocess.CalledProcessError as error:
+                return unavailable(f"a tree of #{number} cannot be read ({type(error).__name__})")
+            if moved:
                 return refuse(f"commit {commit} differs from the approved head of #{number} in a restricted path")
     return {"SOURCE_SCOPE_APPROVED": "1"}
 
@@ -1238,11 +1254,14 @@ def main(argv=None):
 
         # Admin scope approvals need the GitHub member source to be the execution repository, whose
         # permissions the execution credential reads, and the repository the queue's feed serves.
-        if (
+        if not (
             read is not None
             and policy.execution in policy.member_sources
             and bors_observation.REPO == policy.execution.repository.name
         ):
+            # No approval can be read here, so restricted paths are definitively not approved.
+            result["SOURCE_SCOPE_REFUSED"] = "1"
+        else:
 
             def approvals():
                 # The queue's fixed-authority feed, the one the GitHub batch route reads.

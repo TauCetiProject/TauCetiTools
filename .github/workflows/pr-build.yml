@@ -2339,11 +2339,12 @@ jobs:
               if [ "$ctx" = scope ]; then
                 # Restricted paths pass only when member-policy found a current repository admin's
                 # approval, recorded by the queue, for the exact member that changes each of them.
-                # An approval that could not be read is retried as infrastructure, not repaired.
+                # Without a recorded refusal (an unreadable approval, or member-policy not finishing),
+                # restricted paths are an infrastructure result to retry, not a failure to repair.
                 out_of_scope="${OUT_OF_SCOPE:-}"
                 approval_unknown=
                 if [ "${SOURCE_SCOPE_APPROVED:-}" = 1 ]; then out_of_scope=; fi
-                if [ "$out_of_scope" = 1 ] && [ "${SOURCE_SCOPE_APPROVAL_UNAVAILABLE:-}" = 1 ]; then
+                if [ "$out_of_scope" = 1 ] && [ "${SOURCE_SCOPE_REFUSED:-}" != 1 ]; then
                   out_of_scope=; approval_unknown=1
                 fi
                 if [ "$out_of_scope" = 1 ] || [ "${BUMP_BAD:-}" = 1 ] || [ "${TOO_LARGE:-}" = 1 ] \
