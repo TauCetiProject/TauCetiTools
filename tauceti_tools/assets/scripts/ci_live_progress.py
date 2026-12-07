@@ -16,6 +16,7 @@ import re
 import signal
 import stat
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -25,6 +26,9 @@ from collections import deque
 from pathlib import Path
 
 ORIGIN = "https://ci-data.taucetiproject.org"
+# How long the launcher's status waits for an in-flight progress request: `request` times out after
+# five seconds, and one reporting iteration makes at most two requests.
+REPORTER_JOIN_SECONDS = 15
 # Lake's own job counter, e.g. `✔ [113917/113955] Built TauCeti.X (1.2s)`, and its closing summary.
 LAKE_COUNTER = re.compile(r"^(?:[✔✖⚠ℹ⊘]\s+)?\[(\d{1,9})/(\d{1,9})\]\s")
 LAKE_FINISHED = re.compile(r"^Build completed successfully \((\d{1,9}) jobs?\)")
@@ -311,15 +315,28 @@ def main(argv=None):
     # Forward cancellation to the existing launcher; reporter failure never changes its result.
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda received, _frame: child.send_signal(received) if child.poll() is None else None)
+    reporter = threading.Thread(target=report, args=(child, args, stop), daemon=True)
     try:
         try:
-            threading.Thread(target=report, args=(child, args, stop), daemon=True).start()
+            reporter.start()
         except RuntimeError:
             pass
         return child.wait()
     finally:
         stop.set()
+        # Python can crash when it finalizes while a daemon thread is still inside the network
+        # stack, and the launcher's status then reads as a segmentation fault (exit 139). A phase
+        # that ends within milliseconds, such as `finish` without cache staging, ends while the
+        # first request is in flight. So wait for the reporter, which returns as soon as its
+        # current request does.
+        if reporter.is_alive():
+            reporter.join(REPORTER_JOIN_SECONDS)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    status = main()
+    # A reporter still running after the bounded wait (name resolution has no timeout) must not
+    # meet interpreter finalization either, so leave without finalizing. The status is the launcher's.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(status & 0xFF)
