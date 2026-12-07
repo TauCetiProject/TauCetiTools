@@ -101,6 +101,23 @@ did, lands in two steps:
 Until both merge, `worker-contract` against Worker `main` fails as expected: on the Tools pull
 request, and on Tools `main` in the minutes between the two merges.
 
+## Effective section state
+
+`tauceti_tools/section_state.py` decides whether one roadmap section is open, in flight,
+provisional, done or held, from the evidence records about it: target markers with their landing
+facts, credit chains with their already-decided pair state, section assessments, fingerprint-change
+classifications, reviewed migrations of old marks, and per-evidence facts (the revision its material
+was all present at, whether its declarations still say the same thing). `effective(spec, records)`
+returns a `State` with the status, whether dependants are unlocked, whether the section is due for
+audit and why, the records that decided it, and completion recorded against earlier fingerprints.
+The result does not depend on the order of the records. Consumers call it and use its answer; they
+do not derive a section's state from the records themselves. The module docstring gives each
+record's fields.
+
+It is pure and uses only the standard library, so other repositories vendor the file byte for
+byte. `tests/fixtures/section_state_vectors.json` holds the contract vectors; a vendored copy
+should run them too.
+
 ## CI reporting collection
 
 Routine reporting uses job webhooks and bounded service-side recovery. The site

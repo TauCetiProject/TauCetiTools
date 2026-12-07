@@ -1,0 +1,484 @@
+"""Effective state of one roadmap section, computed from its evidence records.
+
+``effective(spec, records) -> State`` is the one calculation of whether a section is done. Every
+reader (the worker choosing sections, roadmap scripts, goal pages) calls it on the same records and
+uses its answer as given; none derives a section's state from markers, credits or assessments on
+its own. The module uses the standard library only and imports nothing else from this package, so
+a repository can vendor this file byte for byte. It reads no file, network, clock or environment:
+anything that depends on time (a credit's expiry) arrives already decided in the records, and
+library revisions are compared only through the positions the caller supplies.
+
+``spec`` is a mapping with ``key`` (``Area.1.1``), ``fp`` and ``fp_rule`` (the section's current
+fingerprint and the rule that produced it) and ``archived`` (the roadmap is under ``Completed/``).
+
+``records`` is a mapping of lists of plain mappings, every one about this section, each already
+parsed by the code that owns its format. Any list may be absent.
+
+- ``markers``: target markers of pull requests: ``ref`` (the pull request), ``landing`` (``open``,
+  ``merged`` or ``closed``), ``verified`` (the landing was verified), ``partial``, optional ``fp``
+  and ``fp_rule`` (the text the author worked against), optional ``recovered`` (``{fp, fp_rule}``
+  at the recovered authoring revision of a marker that records none), optional ``reviewer`` (the
+  reviewer who compared the landing with the whole section), optional ``revision`` (where it landed).
+- ``credit_chains``: one per section-and-fingerprint pair: ``id``, ``fp``, ``fp_rule``, ``state``
+  (``none``, ``live``, ``confirmed``, ``expired``, ``withdrawn`` or ``malformed``) and ``credits``,
+  each with ``id``, ``state`` (``live``, ``confirmed``, ``expired``, ``unconfirmed`` or
+  ``withdrawn``) and optional ``confirmations`` and ``withdrawals`` (record ids).
+- ``assessments``: ``id``, ``verdict`` (``confirms``, ``rejects``, ``incomplete`` or
+  ``not-assessed``), ``evidence`` (``[{kind, ref}]``, kind ``marker``, ``credit`` or ``mark``),
+  ``revision`` (R), ``fp``, ``fp_rule``; ``independent`` is accepted and does not change the result.
+- ``classifications``: fingerprint changes: ``id``, ``kind`` (``editorial`` or ``strengthened``),
+  ``from_fp``, ``to_fp`` and either ``fp_rule`` or ``from_rule`` and ``to_rule``. A bulk entry for a
+  whole roadmap is passed as one record per section it covers.
+- ``migrations``: reviewed migrations of old markers and saved marks: ``id``, ``evidence``
+  (``{kind, ref}``), ``fp``, ``fp_rule``, ``partial``.
+- ``evidence``: facts per piece of evidence (``kind``, ``ref``): ``material_revision`` (the library
+  revision at which everything it cites was present), ``validity`` (``current``, ``changed`` or
+  ``removed``: whether its declarations still say the same thing) and ``checked_at`` (the revision
+  validity was checked at). A marker without one falls back to its ``revision``.
+- ``revisions``: ``{revision: position}`` on the library's history; a revision is at or before
+  another when its position is not greater. Revisions missing from it are not compared.
+
+The result is a ``State``: ``status`` (``open``, ``in-flight``, ``provisional``, ``done`` or
+``held``); ``unlocks_dependants``; ``due_for_audit`` with ``reason``, one of ``REASONS`` (the
+first in queue order when several apply); ``basis``, the records that decided the result as
+``kind:id`` strings; and ``history``, completion recorded against fingerprints other than the
+current one, each marked ``carried`` when editorial changes lead from that text to the current one. The result does not
+depend on the order of any input list. Input that is not of this shape, or two records with one
+id and different contents, raise ``ValueError``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+
+STATUSES = ("open", "in-flight", "provisional", "done", "held")
+REASONS = (
+    "unconfirmed-credit",
+    "expired-credit",
+    "unknown-basis-marker",
+    "spec-changed",
+    "declaration-changed",
+    "confirmed-credit",
+)
+VERDICTS = ("confirms", "rejects", "incomplete", "not-assessed")
+CREDIT_STATES = ("live", "confirmed", "expired", "unconfirmed", "withdrawn")
+PAIR_STATES = ("none", "live", "confirmed", "expired", "withdrawn", "malformed")
+EVIDENCE_KINDS = ("marker", "credit", "mark")
+
+
+@dataclass(frozen=True)
+class Spec:
+    key: str
+    fp: str
+    fp_rule: int
+    archived: bool = False
+
+
+@dataclass(frozen=True, order=True)
+class Completion:
+    fp_rule: int
+    fp: str
+    evidence: str
+    carried: bool
+
+
+@dataclass(frozen=True)
+class State:
+    status: str
+    unlocks_dependants: bool
+    due_for_audit: bool
+    reason: str | None
+    basis: tuple[str, ...]
+    history: tuple[Completion, ...]
+
+    def as_dict(self) -> dict:
+        out = asdict(self)
+        out["basis"] = list(self.basis)
+        out["history"] = [asdict(c) for c in self.history]
+        return out
+
+
+def _need(mapping, name, kind, optional=False):
+    if not isinstance(mapping, dict):
+        raise ValueError(f"expected a mapping, got {type(mapping).__name__}")
+    value = mapping.get(name)
+    if value is None and optional:
+        return None
+    if kind is int:
+        ok = isinstance(value, int) and not isinstance(value, bool)
+    else:
+        ok = isinstance(value, kind) and (kind is not str or value != "")
+    if not ok:
+        raise ValueError(f"{name!r} must be {'' if not optional else 'absent or '}{kind.__name__}: {mapping!r}")
+    return value
+
+
+def _choice(mapping, name, allowed):
+    value = _need(mapping, name, str)
+    if value not in allowed:
+        raise ValueError(f"{name!r} must be one of {', '.join(allowed)}: {mapping!r}")
+    return value
+
+
+def _version(mapping, fp="fp", rule="fp_rule", optional=False):
+    if optional and mapping.get(fp) is None and mapping.get(rule) is None:
+        return None
+    return (_need(mapping, rule, int), _need(mapping, fp, str))
+
+
+def _evidence_key(mapping):
+    return f"{_choice(mapping, 'kind', EVIDENCE_KINDS)}:{_need(mapping, 'ref', str)}"
+
+
+def _unique(rows, ident):
+    """Rows by id; an id given twice must carry the same record."""
+    out = {}
+    for row in rows:
+        key = ident(row)
+        if key in out and out[key] != row:
+            raise ValueError(f"two different records share the id {key!r}")
+        out[key] = row
+    return out
+
+
+def _rows(records, name):
+    rows = records.get(name) or []
+    if not isinstance(rows, list):
+        raise ValueError(f"{name!r} must be a list")
+    return rows
+
+
+class _Revisions:
+    def __init__(self, positions):
+        if not isinstance(positions, dict):
+            raise ValueError("'revisions' must be a mapping")
+        for rev, pos in positions.items():
+            if not isinstance(rev, str) or isinstance(pos, bool) or not isinstance(pos, int):
+                raise ValueError(f"bad revision position {rev!r}: {pos!r}")
+        self.positions = positions
+
+    def at_or_before(self, a, b):
+        """True or False when known; None when either revision cannot be placed."""
+        if a is None or b is None:
+            return None
+        if a == b:
+            return True
+        if a not in self.positions or b not in self.positions:
+            return None
+        return self.positions[a] <= self.positions[b]
+
+
+class _Graph:
+    """Fingerprint changes. Completion moves only along edges classified editorial and nothing else."""
+
+    def __init__(self, rows, current):
+        kinds, ids = {}, {}
+        for row in _unique(rows, lambda r: _need(r, "id", str)).values():
+            if row.get("fp_rule") is not None:
+                start = end = _need(row, "fp_rule", int)
+            else:
+                start, end = _need(row, "from_rule", int), _need(row, "to_rule", int)
+            edge = ((start, _need(row, "from_fp", str)), (end, _need(row, "to_fp", str)))
+            kinds.setdefault(edge, set()).add(_choice(row, "kind", ("editorial", "strengthened")))
+            ids.setdefault(edge, set()).add("classification:" + row["id"])
+        # An edge classified both ways carries nothing.
+        self.editorial = {edge for edge, k in kinds.items() if k == {"editorial"}}
+        self.cut = {edge for edge in kinds if edge not in self.editorial}
+        self.ids = ids
+        self.current = current
+        self.equivalent = self._reach(current, backward=True)
+
+    def _reach(self, start, backward=False):
+        seen, todo = {start}, [start]
+        while todo:
+            node = todo.pop()
+            for a, b in self.editorial:
+                src, dst = (b, a) if backward else (a, b)
+                if src == node and dst not in seen:
+                    seen.add(dst)
+                    todo.append(dst)
+        return seen
+
+    def carries(self, version):
+        return version in self.equivalent
+
+    def path(self, version):
+        """Ids of the editorial classifications that carry `version` to the current text."""
+        if version == self.current or not self.carries(version):
+            return set()
+        ahead = self._reach(version)
+        return {i for (a, b) in self.editorial if a in ahead and b in self.equivalent for i in self.ids[(a, b)]}
+
+    def cuts_from(self, versions):
+        reach = set()
+        for v in versions:
+            reach |= self._reach(v)
+        return {i for (a, b) in self.cut if a in reach or a in versions for i in self.ids[(a, b)]}
+
+
+@dataclass
+class _Item:
+    key: str
+    standing: str  # complete | provisional | unknown | lapsed | inert | in-flight
+    basis: tuple | None
+    support: set
+    reason: str | None
+    material: str | None = None
+    validity: str = "current"
+    checked_at: str | None = None
+
+
+def _pair_overall(states):
+    if not states:
+        return "none"
+    for state in ("confirmed", "live"):
+        if state in states:
+            return state
+    return "expired" if states & {"expired", "unconfirmed"} else "withdrawn"
+
+
+def _markers(rows, migrations, current):
+    items = {}
+    for row in _unique(rows, lambda r: "marker:" + _need(r, "ref", str)).values():
+        key = "marker:" + row["ref"]
+        landing = _choice(row, "landing", ("open", "merged", "closed"))
+        verified = _need(row, "verified", bool)
+        partial = _need(row, "partial", bool)
+        reviewer = _need(row, "reviewer", str, optional=True)
+        own = _version(row, optional=True)
+        recovered = row.get("recovered")
+        recovered = _version(recovered) if recovered is not None else None
+        material = _need(row, "revision", str, optional=True)
+        if landing == "open" or (landing == "merged" and not verified):
+            items[key] = _Item(key, "in-flight", own, {key}, None, material)
+        elif landing == "closed" or partial:
+            items[key] = _Item(key, "inert", own, {key}, None, material)
+        elif own is not None or recovered == current:
+            basis = own or recovered
+            if reviewer:
+                items[key] = _Item(key, "complete", basis, {key}, None, material)
+            else:
+                items[key] = _Item(key, "provisional", basis, {key}, "unknown-basis-marker", material)
+        else:
+            items[key] = _migrated(key, migrations.get(key, ()), material)
+    return items
+
+
+def _migrated(key, migrations, material):
+    bases = {m[0] for m in migrations if not m[2]}
+    if len(bases) == 1:
+        support = {key} | {m[1] for m in migrations if not m[2]}
+        return _Item(key, "complete", bases.pop(), support, None, material)
+    if not bases and migrations:
+        return _Item(key, "inert", None, {key} | {m[1] for m in migrations}, None, material)
+    return _Item(key, "unknown", None, {key} | {m[1] for m in migrations}, "unknown-basis-marker", material)
+
+
+def _credits(rows):
+    items, malformed = {}, {}
+    for chain in _unique(rows, lambda r: "chain:" + _need(r, "id", str)).values():
+        version = _version(chain)
+        state = _choice(chain, "state", PAIR_STATES)
+        credits = _unique(_rows(chain, "credits"), lambda r: "credit:" + _need(r, "id", str))
+        states = {_choice(c, "state", CREDIT_STATES) for c in credits.values()}
+        if state == "malformed" or state != _pair_overall(states):
+            malformed["chain:" + chain["id"]] = version
+            continue
+        for key, credit in credits.items():
+            if key in items:
+                raise ValueError(f"{key} appears in two credit chains")
+            confirmations = {"confirmation:" + _need({"id": i}, "id", str) for i in _rows(credit, "confirmations")}
+            standing, reason = {
+                "confirmed": ("complete", "confirmed-credit"),
+                "live": ("provisional", "unconfirmed-credit"),
+                "expired": ("lapsed", "expired-credit"),
+                "unconfirmed": ("lapsed", "expired-credit"),
+                "withdrawn": ("inert", None),
+            }[credit["state"]]
+            support = {key} | (confirmations if standing == "complete" else set())
+            items[key] = _Item(key, standing, version, support, reason)
+    return items, malformed
+
+
+def _apply_facts(items, rows, revisions):
+    facts = {}
+    for row in rows:
+        facts.setdefault(_evidence_key(row), []).append(row)
+    for key, group in facts.items():
+        item = items.get(key)
+        if item is None:
+            continue
+        materials = {_need(r, "material_revision", str, optional=True) for r in group} - {None}
+        if materials:
+            item.material = materials.pop() if len(materials) == 1 else None
+        checks = [(_choice(r, "validity", ("current", "changed", "removed")) if r.get("validity") else "current",
+                   _need(r, "checked_at", str, optional=True)) for r in group]
+        bad = [c for c in checks if c[0] != "current"]
+        if not bad:
+            continue
+        # A later check that finds the declarations unchanged again clears an earlier finding.
+        cleared = all(
+            any(v == "current" and revisions.at_or_before(at, ok) and not revisions.at_or_before(ok, at)
+                for v, ok in checks)
+            for _, at in bad)
+        if cleared:
+            continue
+        item.validity = "removed" if any(v == "removed" for v, _ in bad) else "changed"
+        ats = {at for _, at in bad}
+        latest = [a for a in ats if all(revisions.at_or_before(b, a) for b in ats)]
+        item.checked_at = latest[0] if len(latest) == 1 else None
+
+
+def _assessments(rows):
+    out = []
+    for row in _unique(rows, lambda r: "assessment:" + _need(r, "id", str)).values():
+        evidence = row.get("evidence") or []
+        if not isinstance(evidence, list):
+            raise ValueError(f"'evidence' must be a list: {row!r}")
+        out.append({
+            "id": "assessment:" + row["id"],
+            "verdict": _choice(row, "verdict", VERDICTS),
+            "version": _version(row),
+            "revision": _need(row, "revision", str),
+            "evidence": {_evidence_key(e) for e in evidence},
+        })
+    return out
+
+
+def _migrations(rows):
+    out = {}
+    for row in _unique(rows, lambda r: "migration:" + _need(r, "id", str)).values():
+        evidence = row.get("evidence")
+        key = _evidence_key(evidence if isinstance(evidence, dict) else {})
+        if not key.startswith(("marker:", "mark:")):
+            raise ValueError(f"a migration applies to a marker or a saved mark: {row!r}")
+        out.setdefault(key, []).append((_version(row), "migration:" + row["id"], _need(row, "partial", bool)))
+    return out
+
+
+def effective(spec, records) -> State:
+    if isinstance(spec, dict):
+        spec = Spec(_need(spec, "key", str), _need(spec, "fp", str), _need(spec, "fp_rule", int),
+                    bool(_need(spec, "archived", bool, optional=True)))
+    if not isinstance(records, dict):
+        raise ValueError("records must be a mapping")
+    current = (spec.fp_rule, spec.fp)
+    revisions = _Revisions(records.get("revisions") or {})
+    graph = _Graph(_rows(records, "classifications"), current)
+    migrations = _migrations(_rows(records, "migrations"))
+    items = _markers(_rows(records, "markers"), migrations, current)
+    credits, malformed = _credits(_rows(records, "credit_chains"))
+    items.update(credits)
+    for key in migrations:
+        if key.startswith("mark:"):
+            items[key] = _migrated(key, migrations[key], None)
+    assessments = _assessments(_rows(records, "assessments"))
+    for a in assessments:
+        for key in a["evidence"]:
+            if key.startswith("mark:") and key not in items:
+                items[key] = _Item(key, "unknown", None, {key}, "unknown-basis-marker")
+    _apply_facts(items, _rows(records, "evidence"), revisions)
+
+    found = {"count": set(), "hold": set(), "in-flight": set(), "due": set(), "none": set()}
+    decided, reasons, history = set(), set(), []
+    for item in items.values():
+        kind, support, reason, deciders = _judge(item, assessments, graph, revisions, history)
+        found[kind] |= support
+        decided |= deciders
+        if reason:
+            reasons.add(reason)
+    counted, holding, in_flight = found["count"], found["hold"], found["in-flight"]
+
+    held = {key for key, version in malformed.items() if graph.carries(version)}
+    if held:
+        reasons.add("unconfirmed-credit")
+    earlier = {(c.fp_rule, c.fp) for c in history if not c.carried}
+    if spec.archived:
+        status, basis = "done", {"archived"}
+    elif counted:
+        status, basis = "done", counted
+    elif held:
+        status, basis = "held", held
+    elif holding:
+        status, basis = "provisional", holding
+    elif in_flight:
+        status, basis = "in-flight", in_flight
+    else:
+        status, basis = "open", decided | found["due"] | graph.cuts_from(earlier)
+    if spec.archived:
+        reasons = set()
+    reason = next((r for r in REASONS if r in reasons), None)
+    return State(status, status == "done", reason is not None, reason, tuple(sorted(basis)),
+                 tuple(sorted(set(history))))
+
+
+def _judge(item, assessments, graph, revisions, history):
+    """One piece of evidence: (count | hold | due | none | in-flight, support, due reason, deciders)."""
+    if item.standing == "in-flight":
+        return "in-flight", {item.key}, None, set()
+    if item.standing == "inert":
+        return "none", set(), None, set()
+    naming = [a for a in assessments if item.key in a["evidence"]]
+
+    def before(a):
+        return revisions.at_or_before(item.material, a["revision"])
+
+    # An assessment judges the text it names and every text an editorial change carries it to.
+    current = [a for a in naming if graph.carries(a["version"])]
+    rejects = [a for a in current if a["verdict"] == "rejects" and before(a) is not False]
+    confirms = [a for a in current if a["verdict"] == "confirms" and before(a)]
+    covering = [a for a in assessments if a["verdict"] == "incomplete" and graph.carries(a["version"])]
+    overridden = [a for a in covering if before(a)]
+    after = [a for a in covering if not before(a)]
+
+    _record_history(item, naming, assessments, graph, revisions, history)
+
+    if rejects:
+        return "none", set(), None, {a["id"] for a in rejects}
+    restored = item.validity == "current" or any(
+        revisions.at_or_before(item.checked_at, a["revision"]) for a in confirms)
+    due = {item.key}
+    if not restored:
+        outcome, support, reason = "due", due, "declaration-changed"
+    elif confirms:
+        support = item.support | {a["id"] for a in confirms}
+        for a in confirms:
+            support |= graph.path(a["version"])
+        outcome, reason = "count", None
+    elif item.standing == "complete" and graph.carries(item.basis):
+        outcome, support, reason = "count", item.support | graph.path(item.basis), item.reason
+    elif item.standing == "provisional" and item.basis == graph.current:
+        outcome, support, reason = "hold", set(item.support), item.reason
+    elif item.standing == "unknown":
+        outcome, support, reason = "hold", set(item.support), item.reason
+    elif item.standing in ("provisional", "lapsed") and graph.carries(item.basis):
+        outcome, support, reason = "due", due, item.reason
+    elif item.standing == "complete":
+        outcome, support, reason = "due", due, "spec-changed"
+    else:
+        outcome, support, reason = "none", set(), None
+
+    deciders = {a["id"] for a in overridden}
+    if overridden and confirms:
+        # Two assessments of the same material disagree; the verdict stands and the section is due.
+        return "due", due | deciders | {a["id"] for a in confirms}, item.reason or "unknown-basis-marker", deciders
+    if overridden:
+        return "none", set(), None, deciders
+    if after and not confirms and outcome in ("count", "hold"):
+        return "hold", support | {a["id"] for a in after}, reason or "unknown-basis-marker", set()
+    return outcome, support, reason, set()
+
+
+def _record_history(item, naming, assessments, graph, revisions, history):
+    versions = set()
+    if item.standing == "complete" and item.basis is not None:
+        versions.add(item.basis)
+    versions |= {a["version"] for a in naming if a["verdict"] == "confirms"
+                 and revisions.at_or_before(item.material, a["revision"])}
+    for version in versions - {graph.current}:
+        refused = any(a["version"] == version and (
+            (a["verdict"] == "rejects" and item.key in a["evidence"])
+            or (a["verdict"] == "incomplete" and revisions.at_or_before(item.material, a["revision"])))
+            for a in assessments)
+        if not refused:
+            history.append(Completion(version[0], version[1], item.key, graph.carries(version)))
