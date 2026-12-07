@@ -142,12 +142,30 @@ class NativeLint(unittest.TestCase):
             (root / "Fixture/NoLint.lean").write_text(
                 "import Batteries.Tactic.Lint\nnamespace Foreign\n/-- Documented definition with a new exemption. -/\n@[nolint unusedArguments] def nolintDef : Nat := 5\nend Foreign\n"
             )
+            # eqSidesType: a type synonym with its own instance is reported, also when a projection
+            # exposes it; a projection of a structure instance, also behind an abbreviation, is not.
+            (root / "Fixture/EqSides.lean").write_text(
+                "import Batteries.Tactic.Lint\nnamespace EqSides\n"
+                "/-- A type synonym with an instance of its own. -/\ndef Syn (A : Type) : Type := A\n"
+                "instance : Add (Syn Nat) := ⟨Nat.mul⟩\n"
+                "theorem syn_eq (n : Syn Nat) : n = id (α := Nat) n := rfl\n"
+                "/-- Two types. -/\nstructure Pair where\n  /-- The first. -/\n  fst : Type\n"
+                "  /-- The second. -/\n  snd : Type\n"
+                "/-- A definition whose body is a structure instance. -/\n"
+                "def mkPair (A B : Type) : Pair := ⟨A, B⟩\n"
+                "/-- An accessor. -/\nabbrev Pair.first (P : Pair) : Type := P.fst\n"
+                "theorem pair_fst (x : (mkPair Nat Bool).fst) : x = id (α := Nat) x := rfl\n"
+                "theorem pair_first (x : (mkPair Nat Bool).first) : x = id (α := Nat) x := rfl\n"
+                "theorem pair_syn (x : (mkPair (Syn Nat) Bool).fst) : x = id (α := Nat) x := rfl\n"
+                "end EqSides\n"
+            )
             (root / "Fixture/Unrelated.lean").write_text("this file must never be imported or built\n")
             env = dict(os.environ, TAUCETI_LOCAL_LINT_CACHE=str(root / "checker-cache"))
             (root / ".lake/packages").mkdir(parents=True)
             (root / ".lake/packages/batteries").symlink_to(batteries, target_is_directory=True)
             subprocess.run(
-                ["lake", "build", "Fixture.Good", "Fixture.Bad", "Fixture.Empty", "Fixture.BadLint", "Fixture.NoLint"],
+                ["lake", "build", "Fixture.Good", "Fixture.Bad", "Fixture.Empty", "Fixture.BadLint", "Fixture.NoLint"]
+                + ["Fixture.EqSides"],
                 cwd=root,
                 env=env,
                 check=True,
@@ -192,6 +210,14 @@ class NativeLint(unittest.TestCase):
             nolint = run("Fixture.NoLint")
             self.assertEqual(nolint.returncode, 1, nolint.stdout + nolint.stderr)
             self.assertIn("unaccounted nolint: unusedArguments Foreign.nolintDef", nolint.stdout)
+            eq_sides = run("Fixture.EqSides")
+            self.assertEqual(eq_sides.returncode, 0, eq_sides.stdout + eq_sides.stderr)
+            flagged = {
+                line.split()[2].rstrip(":")
+                for line in eq_sides.stdout.splitlines()
+                if line.startswith("advisory: eqSidesType ")
+            }
+            self.assertEqual(flagged, {"EqSides.syn_eq", "EqSides.pair_syn"}, eq_sides.stdout)
             self.assertNotIn("compiling the small checker", bad.stdout + empty.stdout)
             self.assertEqual(dependency_snapshot(), before, "checker compilation modified candidate dependencies")
 

@@ -26,12 +26,100 @@ def documentable (name : Name) : MetaM Bool := do
   | .defnInfo info => return !((← isProjectionFn name) && (← isProp info.type))
   | _ => return false
 
+/-- One reduction step of `agreeUpToProjections`, or `none` if `e` is not one of these redexes:
+* a projection of a structure (not a class) whose argument unfolds, at default transparency, to a
+  constructor application: `(mk a b).2` becomes `b`, and `F.obj X`, for a definition `F` whose
+  body is a structure instance, becomes that instance's `obj` field applied to `X`. `@[simps]`
+  lemmas and `dsimp` perform this reduction, so both forms have one simp-normal form;
+* a class projection applied to an instance that reduces to a constructor at transparency
+  `instances`, as `whnfI` does: `⇑f` for a bundled map is a projection of its structure;
+* a `[reducible]` or `[implicit_reducible]` definition, which transparency `implicit` unfolds
+  anyway and which may hide such a projection (Mathlib's `TopPair.fst P` is `P.right`).
+Other definitions are never unfolded, so a type synonym such as `TangentSpace I x` stays. -/
+def reduceProjectionStep? (e : Expr) : MetaM (Option Expr) := do
+  if let .proj s i c := e then
+    return ← if isClass (← getEnv) s then withReducibleAndInstances <| reduceProj? e
+      else withDefault <| project? c i
+  let .const f _ := e.getAppFn | return none
+  if let some info ← getProjectionFnInfo? f then
+    let args := e.getAppArgs
+    if args.size ≤ info.numParams then return none
+    if info.fromClass then return ← withReducibleAndInstances <| unfoldProjInst? e
+    let some field ← withDefault <| project? args[info.numParams]! info.i | return none
+    return some (mkAppN field args[info.numParams + 1:]).headBeta
+  unless (← getReducibilityStatus f) matches .reducible | .implicitReducible do return none
+  if ← isInstance f then return none
+  return (← withTransparency .implicit <| unfoldDefinition? e).map (·.headBeta)
+
+/-- Whether `t` and `u` are definitionally equal at transparency `implicit`, the transparency at
+which `simp` and `rw` compare implicit arguments, types among them: reducible, instance and
+`[implicit_reducible]` definitions unfold, other definitions do not. -/
+def agreeImplicit (t u : Expr) : MetaM Bool :=
+  withTransparency .implicit <| withNewMCtxDepth <| isDefEq t u
+
+/-- Apply `reduceProjectionStep?` at the head of `e`, with `whnfCore` (beta, iota and projections
+of constructor applications, no unfolding) in between, until neither applies. -/
+partial def reduceHeadProjections (e : Expr) : MetaM Expr := do
+  let e ← whnfCore e
+  match ← reduceProjectionStep? e with
+  | some r => reduceHeadProjections r
+  | none => return e
+
+/-- Whether `t` and `u` agree at transparency `implicit` once projections of structure instances
+are reduced (`reduceProjectionStep?`). Arguments are compared first and a head is reduced only
+where they disagree, so the reduction stays near the difference; reducing everything can unfold
+whole chain complexes, at about a second a declaration. -/
+partial def agreeUpToProjections (t u : Expr) : MetaM Bool := do
+  if ← agreeImplicit t u then return true
+  if ← congruent t u then return true
+  let t' ← reduceHeadProjections t
+  let u' ← reduceHeadProjections u
+  if t' == t && u' == u then return false
+  agreeUpToProjections t' u'
+where
+  /-- The same head and binder structure (up to eta), with arguments that agree up to
+  projections. -/
+  congruent (t u : Expr) : MetaM Bool := do
+    match t.consumeMData, u.consumeMData with
+    | .forallE n d b bi, .forallE _ d' b' _ | .lam n d b bi, .lam _ d' b' _ =>
+      unless ← agreeUpToProjections d d' do return false
+      withLocalDecl n bi d fun x => agreeUpToProjections (b.instantiate1 x) (b'.instantiate1 x)
+    | .lam n d b bi, u => withLocalDecl n bi d fun x =>
+      agreeUpToProjections (b.instantiate1 x) (mkApp u x)
+    | t, .lam n d b bi => withLocalDecl n bi d fun x =>
+      agreeUpToProjections (mkApp t x) (b.instantiate1 x)
+    | t, u =>
+      let as := t.getAppArgs
+      let bs := u.getAppArgs
+      if as.isEmpty || as.size != bs.size then return false
+      unless ← agreeImplicit t.getAppFn u.getAppFn do return false
+      for a in as, b in bs do
+        unless ← agreeUpToProjections a b do return false
+      return true
+
+/-- Reduce every `reduceProjectionStep?` redex anywhere in `e`. This also settles the mismatches
+that `agreeUpToProjections` misses because a projection must be reduced above the first
+difference, and runs only where that cheaper comparison fails. -/
+def reduceProjections (e : Expr) : MetaM Expr :=
+  Meta.transform e (skipConstInApp := true) (post := fun e => do
+    let e := e.headBeta
+    match ← reduceProjectionStep? e with
+    | some r => return .visit r
+    | none => return .done e)
+
 /-- For a theorem whose conclusion is an equation `a = b`, check that the types of `a` and `b`
-both agree with the type of the equation without unfolding ordinary definitions (transparency
-`instances`). Elaboration accepts an equation whose sides have types that agree only after
-unfolding a definition, such as a vector space and a type synonym for it carrying its own
-instances; rewriting with such a lemma leaves a term of the wrong type in the goal. Returns a
-description of the mismatch, or `none` if the statement is fine or is not an equation. -/
+both agree with the type of the equation at transparency `implicit` (`agreeImplicit`).
+Elaboration accepts an equation whose sides have types that agree only after unfolding an
+ordinary definition, such as a vector space and a type synonym for it carrying its own instances;
+rewriting with such a lemma leaves a term of the wrong type in the goal.
+
+A mismatch is not reported when it disappears once projections of structure instances are reduced
+(`agreeUpToProjections`, then `reduceProjections`). Types that differ only by projections of
+structure instances (`TopPair.fst ⟶ TopPair.fst` against `X ⟶ Y`,
+`↑((F.obj X).X n)` against the module it is defined as, `Fin (A.whitneySum D).rank` against
+`Fin (A.rank + D.rank)`) are what `@[simps]` produces, not a type synonym with instances of its
+own. Returns a description of the mismatch, or `none` if the statement is fine or is not an
+equation. -/
 def eqSidesTypeMismatch (name : Name) : MetaM (Option String) := do
   let .thmInfo info ← getConstInfo name | return none
   if (← getEnv).isPrivateOrAutoDecl name then return none
@@ -39,7 +127,15 @@ def eqSidesTypeMismatch (name : Name) : MetaM (Option String) := do
     let some (α, lhs, rhs) := body.eq? | return none
     let agrees (e : Expr) : MetaM Bool := do
       let t ← inferType e
-      withTransparency .instances <| withNewMCtxDepth <| isDefEq t α
+      if ← agreeImplicit t α then return true
+      -- The reduction gets a twentieth of the heartbeat budget; a mismatch that it has not
+      -- explained by then is reported.
+      let reduced : MetaM Bool := do
+        if ← agreeUpToProjections t α then return true
+        agreeImplicit (← reduceProjections t) (← reduceProjections α)
+      let budget (c : Core.Context) := { c with maxHeartbeats := c.maxHeartbeats / 20 }
+      tryCatchRuntimeEx (withTheReader Core.Context budget <| withCurrHeartbeats reduced)
+        fun _ => pure false
     let lhsOk ← agrees lhs
     let rhsOk ← agrees rhs
     if lhsOk && rhsOk then return none
@@ -81,11 +177,6 @@ unsafe def main (args : List String) : IO UInt32 := do
           documented := documented + 1
         else
           findings := findings.push ⟨"docString", name.toString, "missing documentation string"⟩
-    -- Advisory unless `local_lint.py` is told to enforce it: see `eqSidesTypeMismatch`.
-    let mut advisories : Array Finding := #[]
-    for name in decls do
-      if let some detail ← MetaM.run' (eqSidesTypeMismatch name) then
-        advisories := advisories.push ⟨"eqSidesType", name.toString, detail⟩
     let mut nolints : Array (String × String) := #[]
     for idx in idxs do
       for (name, linters) in Batteries.Tactic.Lint.nolintAttr.ext.getModuleEntries env idx do
@@ -98,6 +189,14 @@ unsafe def main (args : List String) : IO UInt32 := do
       for (name, message) in violations do
         let detail ← (← addMessageContext message).toString
         findings := findings.push ⟨linter.name.toString, name.toString, detail⟩
+    -- Advisory unless `local_lint.py` is told to enforce it: see `eqSidesTypeMismatch`. It runs
+    -- after the linters so that its heartbeats cannot push them over their limit, and each
+    -- declaration gets its own heartbeat budget; one that exhausts it is skipped.
+    let mut advisories : Array Finding := #[]
+    for name in decls do
+      let check := withCurrHeartbeats (eqSidesTypeMismatch name)
+      if let some detail ← MetaM.run' (tryCatchRuntimeEx check fun _ => pure none) then
+        advisories := advisories.push ⟨"eqSidesType", name.toString, detail⟩
     return Json.mkObj [
       ("modules", toJson modules.size), ("declarations", toJson decls.size),
       ("doc_scanned", toJson scanned), ("documented", toJson documented),
