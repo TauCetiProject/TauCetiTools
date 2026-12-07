@@ -379,7 +379,7 @@
     "status": "provisional",
     "unlocks_dependants": false,
     "due_for_audit": true,
-    "reason": "unknown-basis-marker",
+    "reason": "new-material",
     "basis": [
      "assessment:a1",
      "marker:9"
@@ -997,7 +997,7 @@
     "status": "provisional",
     "unlocks_dependants": false,
     "due_for_audit": true,
-    "reason": "unknown-basis-marker",
+    "reason": "unreviewed-marker",
     "basis": [
      "marker:7"
     ],
@@ -1872,7 +1872,7 @@
     "status": "held",
     "unlocks_dependants": false,
     "due_for_audit": true,
-    "reason": "unconfirmed-credit",
+    "reason": "malformed-chain",
     "basis": [
      "chain:p1"
     ],
@@ -1915,7 +1915,7 @@
     "status": "held",
     "unlocks_dependants": false,
     "due_for_audit": true,
-    "reason": "unconfirmed-credit",
+    "reason": "malformed-chain",
     "basis": [
      "chain:p1"
     ],
@@ -1965,7 +1965,7 @@
     "status": "done",
     "unlocks_dependants": true,
     "due_for_audit": true,
-    "reason": "unconfirmed-credit",
+    "reason": "malformed-chain",
     "basis": [
      "marker:7"
     ],
@@ -1973,8 +1973,8 @@
    }
   },
   {
-   "name": "credit-live-at-editorial-predecessor-does-not-hold",
-   "design": "Changed specification: an editorial edit carries completion forward (a live credit is not completion)",
+   "name": "credit-live-at-editorial-predecessor-holds",
+   "design": "Credits: while live, a credit stops the section being handed out again (an editorial edit leaves the obligation the same)",
    "spec": {
     "key": "Alpha.1.1",
     "fp": "f2",
@@ -2014,14 +2014,327 @@
     }
    },
    "expected": {
-    "status": "open",
+    "status": "provisional",
     "unlocks_dependants": false,
     "due_for_audit": true,
     "reason": "unconfirmed-credit",
     "basis": [
+     "classification:e1",
      "credit:c1"
     ],
     "history": []
+   }
+  },
+  {
+   "name": "credit-live-carried-over-two-editorial-steps",
+   "design": "Credits: while live, a credit stops the section being handed out again (across a chain of editorial edits)",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "credit_chains": [
+     {
+      "id": "p1",
+      "fp": "f0",
+      "fp_rule": 1,
+      "state": "live",
+      "credits": [
+       {
+        "id": "c1",
+        "state": "live"
+       }
+      ]
+     }
+    ],
+    "classifications": [
+     {
+      "id": "e1",
+      "kind": "editorial",
+      "from_fp": "f0",
+      "to_fp": "f1",
+      "fp_rule": 1
+     },
+     {
+      "id": "e2",
+      "kind": "editorial",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "provisional",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "unconfirmed-credit",
+    "basis": [
+     "classification:e1",
+     "classification:e2",
+     "credit:c1"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "credit-live-in-a-class-whose-window-is-spent",
+   "design": "Credits: after one credit has expired, a further credit is recorded but holds nothing until confirmed (one window per editorially equivalent text)",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "credit_chains": [
+     {
+      "id": "p1",
+      "fp": "f0",
+      "fp_rule": 1,
+      "state": "expired",
+      "credits": [
+       {
+        "id": "c1",
+        "state": "expired"
+       }
+      ]
+     },
+     {
+      "id": "p2",
+      "fp": "f1",
+      "fp_rule": 1,
+      "state": "live",
+      "credits": [
+       {
+        "id": "c2",
+        "state": "live"
+       }
+      ]
+     }
+    ],
+    "classifications": [
+     {
+      "id": "e1",
+      "kind": "editorial",
+      "from_fp": "f0",
+      "to_fp": "f1",
+      "fp_rule": 1
+     },
+     {
+      "id": "e2",
+      "kind": "editorial",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "expired-credit",
+    "basis": [
+     "credit:c1",
+     "credit:c2"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "credit-live-at-predecessor-after-expiry-at-current-text",
+   "design": "Credits: after one credit has expired, a further credit is recorded but holds nothing until confirmed (one window per editorially equivalent text)",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "credit_chains": [
+     {
+      "id": "p1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "state": "expired",
+      "credits": [
+       {
+        "id": "c1",
+        "state": "expired"
+       }
+      ]
+     },
+     {
+      "id": "p2",
+      "fp": "f1",
+      "fp_rule": 1,
+      "state": "live",
+      "credits": [
+       {
+        "id": "c2",
+        "state": "live"
+       }
+      ]
+     }
+    ],
+    "classifications": [
+     {
+      "id": "e1",
+      "kind": "editorial",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "expired-credit",
+    "basis": [
+     "credit:c1",
+     "credit:c2"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "credit-live-behind-strengthened-step-does-not-hold",
+   "design": "Changed specification: a strengthened obligation leaves the section open for the current text",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "credit_chains": [
+     {
+      "id": "p1",
+      "fp": "f1",
+      "fp_rule": 1,
+      "state": "live",
+      "credits": [
+       {
+        "id": "c1",
+        "state": "live"
+       }
+      ]
+     }
+    ],
+    "classifications": [
+     {
+      "id": "s1",
+      "kind": "strengthened",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [],
+    "history": []
+   }
+  },
+  {
+   "name": "credit-confirmed-at-editorial-predecessor-is-done",
+   "design": "Changed specification: an editorial edit carries completion forward",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "credit_chains": [
+     {
+      "id": "p1",
+      "fp": "f1",
+      "fp_rule": 1,
+      "state": "confirmed",
+      "credits": [
+       {
+        "id": "c1",
+        "state": "confirmed",
+        "confirmations": [
+         "k1"
+        ]
+       }
+      ]
+     }
+    ],
+    "classifications": [
+     {
+      "id": "e1",
+      "kind": "editorial",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "confirmed-credit",
+    "basis": [
+     "classification:e1",
+     "confirmation:k1",
+     "credit:c1"
+    ],
+    "history": [
+     {
+      "fp_rule": 1,
+      "fp": "f1",
+      "evidence": "credit:c1",
+      "carried": true
+     }
+    ]
    }
   },
   {

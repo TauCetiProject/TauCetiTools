@@ -22,7 +22,9 @@ parsed by the code that owns its format. Any list may be absent.
 - ``credit_chains``: one per section-and-fingerprint pair: ``id``, ``fp``, ``fp_rule``, ``state``
   (``none``, ``live``, ``confirmed``, ``expired``, ``withdrawn`` or ``malformed``) and ``credits``,
   each with ``id``, ``state`` (``live``, ``confirmed``, ``expired``, ``unconfirmed`` or
-  ``withdrawn``) and optional ``confirmations`` and ``withdrawals`` (record ids).
+  ``withdrawn``) and optional ``confirmations`` and ``withdrawals`` (record ids). The texts that
+  editorial changes carry to the current one share one expiry window: once a chain at any of them
+  has expired, a live credit at another of them holds nothing until it is confirmed.
 - ``assessments``: ``id``, ``verdict`` (``confirms``, ``rejects``, ``incomplete`` or
   ``not-assessed``), ``evidence`` (``[{kind, ref}]``, kind ``marker``, ``credit`` or ``mark``),
   ``revision`` (R), ``fp``, ``fp_rule``; ``independent`` is accepted and does not change the result.
@@ -40,11 +42,19 @@ parsed by the code that owns its format. Any list may be absent.
 
 The result is a ``State``: ``status`` (``open``, ``in-flight``, ``provisional``, ``done`` or
 ``held``); ``unlocks_dependants``; ``due_for_audit`` with ``reason``, one of ``REASONS`` (the
-first in queue order when several apply); ``basis``, the records that decided the result as
+first in that order when several apply); ``basis``, the records that decided the result as
 ``kind:id`` strings; and ``history``, completion recorded against fingerprints other than the
-current one, each marked ``carried`` when editorial changes lead from that text to the current one. The result does not
-depend on the order of any input list. Input that is not of this shape, or two records with one
-id and different contents, raise ``ValueError``.
+current one, each marked ``carried`` when editorial changes lead from that text to the current
+one. The result does not depend on the order of any input list. Input that is not of this shape,
+or two records with one id and different contents, raise ``ValueError``.
+
+The reasons: ``malformed-chain`` (a credit chain that cannot be read, or whose pair state its
+credits do not give), ``unconfirmed-credit`` (a live credit), ``expired-credit`` (an expired
+credit, or one recorded after its window), ``unreviewed-marker`` (a full landing with a known
+basis and no reviewer named), ``unknown-basis-marker``, ``new-material`` (evidence including
+material landed after an ``incomplete`` verdict's revision), ``spec-changed`` (completion against
+a text no editorial change carries to the current one), ``declaration-changed`` and
+``confirmed-credit`` (a confirmed credit no assessment has covered yet).
 """
 
 from __future__ import annotations
@@ -53,9 +63,12 @@ from dataclasses import asdict, dataclass
 
 STATUSES = ("open", "in-flight", "provisional", "done", "held")
 REASONS = (
+    "malformed-chain",
     "unconfirmed-credit",
     "expired-credit",
+    "unreviewed-marker",
     "unknown-basis-marker",
+    "new-material",
     "spec-changed",
     "declaration-changed",
     "confirmed-credit",
@@ -258,7 +271,7 @@ def _markers(rows, migrations, current):
             if reviewer:
                 items[key] = _Item(key, "complete", basis, {key}, None, material)
             else:
-                items[key] = _Item(key, "provisional", basis, {key}, "unknown-basis-marker", material)
+                items[key] = _Item(key, "provisional", basis, {key}, "unreviewed-marker", material)
         else:
             items[key] = _migrated(key, migrations.get(key, ()), material)
     return items
@@ -275,7 +288,7 @@ def _migrated(key, migrations, material):
 
 
 def _credits(rows):
-    items, malformed = {}, {}
+    items, malformed, expired = {}, {}, set()
     for chain in _unique(rows, lambda r: "chain:" + _need(r, "id", str)).values():
         version = _version(chain)
         state = _choice(chain, "state", PAIR_STATES)
@@ -284,6 +297,8 @@ def _credits(rows):
         if state == "malformed" or state != _pair_overall(states):
             malformed["chain:" + chain["id"]] = version
             continue
+        if state == "expired":
+            expired.add(version)
         for key, credit in credits.items():
             if key in items:
                 raise ValueError(f"{key} appears in two credit chains")
@@ -297,7 +312,15 @@ def _credits(rows):
             }[credit["state"]]
             support = {key} | (confirmations if standing == "complete" else set())
             items[key] = _Item(key, standing, version, support, reason)
-    return items, malformed
+    return items, malformed, expired
+
+
+def _one_window(credits, expired, graph):
+    """The expiry bound is counted once over every text an editorial chain carries to the current one."""
+    spent = {version for version in expired if graph.carries(version)}
+    for item in credits.values():
+        if item.standing == "provisional" and graph.carries(item.basis) and spent - {item.basis}:
+            item.standing, item.reason = "lapsed", "expired-credit"
 
 
 def _apply_facts(items, rows, revisions):
@@ -367,7 +390,8 @@ def effective(spec, records) -> State:
     graph = _Graph(_rows(records, "classifications"), current)
     migrations = _migrations(_rows(records, "migrations"))
     items = _markers(_rows(records, "markers"), migrations, current)
-    credits, malformed = _credits(_rows(records, "credit_chains"))
+    credits, malformed, expired = _credits(_rows(records, "credit_chains"))
+    _one_window(credits, expired, graph)
     items.update(credits)
     for key in migrations:
         if key.startswith("mark:"):
@@ -382,16 +406,15 @@ def effective(spec, records) -> State:
     found = {"count": set(), "hold": set(), "in-flight": set(), "due": set(), "none": set()}
     decided, reasons, history = set(), set(), []
     for item in items.values():
-        kind, support, reason, deciders = _judge(item, assessments, graph, revisions, history)
+        kind, support, due, deciders = _judge(item, assessments, graph, revisions, history)
         found[kind] |= support
         decided |= deciders
-        if reason:
-            reasons.add(reason)
+        reasons |= due
     counted, holding, in_flight = found["count"], found["hold"], found["in-flight"]
 
     held = {key for key, version in malformed.items() if graph.carries(version)}
     if held:
-        reasons.add("unconfirmed-credit")
+        reasons.add("malformed-chain")
     earlier = {(c.fp_rule, c.fp) for c in history if not c.carried}
     if spec.archived:
         status, basis = "done", {"archived"}
@@ -413,11 +436,11 @@ def effective(spec, records) -> State:
 
 
 def _judge(item, assessments, graph, revisions, history):
-    """One piece of evidence: (count | hold | due | none | in-flight, support, due reason, deciders)."""
+    """One piece of evidence: (count | hold | due | none | in-flight, support, due reasons, deciders)."""
     if item.standing == "in-flight":
-        return "in-flight", {item.key}, None, set()
+        return "in-flight", {item.key}, set(), set()
     if item.standing == "inert":
-        return "none", set(), None, set()
+        return "none", set(), set(), set()
     naming = [a for a in assessments if item.key in a["evidence"]]
 
     def before(a):
@@ -434,7 +457,7 @@ def _judge(item, assessments, graph, revisions, history):
     _record_history(item, naming, assessments, graph, revisions, history)
 
     if rejects:
-        return "none", set(), None, {a["id"] for a in rejects}
+        return "none", set(), set(), {a["id"] for a in rejects}
     restored = item.validity == "current" or any(
         revisions.at_or_before(item.checked_at, a["revision"]) for a in confirms)
     due = {item.key}
@@ -447,8 +470,9 @@ def _judge(item, assessments, graph, revisions, history):
         outcome, reason = "count", None
     elif item.standing == "complete" and graph.carries(item.basis):
         outcome, support, reason = "count", item.support | graph.path(item.basis), item.reason
-    elif item.standing == "provisional" and item.basis == graph.current:
-        outcome, support, reason = "hold", set(item.support), item.reason
+    elif item.standing == "provisional" and (item.basis == graph.current or (
+            item.key.startswith("credit:") and graph.carries(item.basis))):
+        outcome, support, reason = "hold", item.support | graph.path(item.basis), item.reason
     elif item.standing == "unknown":
         outcome, support, reason = "hold", set(item.support), item.reason
     elif item.standing in ("provisional", "lapsed") and graph.carries(item.basis):
@@ -461,12 +485,12 @@ def _judge(item, assessments, graph, revisions, history):
     deciders = {a["id"] for a in overridden}
     if overridden and confirms:
         # Two assessments of the same material disagree; the verdict stands and the section is due.
-        return "due", due | deciders | {a["id"] for a in confirms}, item.reason or "unknown-basis-marker", deciders
+        return "due", due | deciders | {a["id"] for a in confirms}, {item.reason or "unknown-basis-marker"}, deciders
     if overridden:
-        return "none", set(), None, deciders
+        return "none", set(), set(), deciders
     if after and not confirms and outcome in ("count", "hold"):
-        return "hold", support | {a["id"] for a in after}, reason or "unknown-basis-marker", set()
-    return outcome, support, reason, set()
+        return "hold", support | {a["id"] for a in after}, {reason, "new-material"} - {None}, set()
+    return outcome, support, {reason} - {None}, set()
 
 
 def _record_history(item, naming, assessments, graph, revisions, history):
