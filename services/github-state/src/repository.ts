@@ -893,21 +893,31 @@ export class RepositoryState extends DurableObject<Env> {
     const inventoryComplete=await this.complete(inventory);
     await this.noteReadDemand(inventory,inventoryComplete);
     if(!inventoryComplete) {await this.optionalAsync('enqueue',async ()=>(await this.enqueue(inventory,5)));return null;}
-    // Scan compact local metadata, then add statuses only for the selected
-    // roadmap. Descriptions and unrelated comment histories stay in storage.
-    const rows=await this.scanRows(`SELECT COALESCE(s.data,r.data) data FROM members m ${collectionJoin(this.store)} resources r ON r.kind='pr' AND r.id=m.id LEFT JOIN survey_inventory s ON s.number=r.id WHERE m.collection=? AND r.tombstone=0 ORDER BY CAST(r.id AS INTEGER),r.id`,queryKey(inventory));
-    const scope=String(q.args?.roadmap || 'any'),skip=String(q.args?.skip || '').split(',').filter(Boolean),out=[];
+    const scope=String(q.args?.roadmap || 'any');
+    const skip=String(q.args?.skip || '').split(',').filter(Boolean),out=[];
+    const numbers=q.args?.numbers?new Set(String(q.args.numbers).split(',')):null;
+    const includeConsumers=q.args?.consumers==='1' && !numbers && !['','any','auto'].includes(scope);
+    // Old inventory projections lack the consumer field. Only an opt-in read
+    // needs to derive it from the stored PR until the projection is refreshed.
+    // Check the serialized projection key without casting unrelated text
+    // to PostgreSQL jsonb, which can reject otherwise valid JSON strings.
+    const data=includeConsumers
+      ?`CASE WHEN s.data LIKE '%"consumer!_roadmaps":[%' ESCAPE '!' THEN s.data ELSE r.data END`
+      :'COALESCE(s.data,r.data)';
+    const rows=await this.scanRows(`SELECT ${data} data FROM members m ${collectionJoin(this.store)} resources r ON r.kind='pr' AND r.id=m.id LEFT JOIN survey_inventory s ON s.number=r.id WHERE m.collection=? AND r.tombstone=0 ORDER BY CAST(r.id AS INTEGER),r.id`,queryKey(inventory));
     const author_counts:Record<string,number>={};
-    const decoded=[];for(const storedRow of rows)decoded.push(compactPR(await this.decode(storedRow.data)));
-    const selected=decoded.filter(row=>q.args?.numbers?String(q.args.numbers).split(',').includes(String(row.number)):inScope(row,scope,skip));
-    await this.primeRelated(selected.map(r=>String(r.number)),selected.map(r=>r.headRefOid).filter(Boolean));
-    for(const row of decoded) {
-      if(row.state && row.state!=='OPEN') continue;
+    const selected=[];
+    for await(const stored of this.decodeRows(rows)) {
+      const row=compactPR(stored);
+      if(row.state && row.state!=='OPEN')continue;
       const areas=roadmapFocuses((row.labels || []).map((label:any)=>label.name),row.target_focuses,row.headRefName);
       if(!row.isDraft && (areas===null || areas.some(area=>!skip.includes(area)))) {
         const author=row.author?.login || '';author_counts[author]=(author_counts[author] || 0)+1;
       }
-      if(q.args?.numbers ? !String(q.args.numbers).split(',').includes(String(row.number)) : !inScope(row,scope,skip)) continue;
+      if(numbers?numbers.has(String(row.number)):inScope(row,scope,skip,includeConsumers))selected.push(row);
+    }
+    await this.primeRelated(selected.map(r=>String(r.number)),selected.map(r=>r.headRefOid).filter(Boolean));
+    for(const row of selected) {
       const number=String(row.number);let hydrated=(await this.store.exec<any>('SELECT contract FROM survey_hydrated WHERE number=?',number)).toArray()[0]?.contract===SURVEY_INDEX_VERSION;
       let projected=(await this.store.exec<any>('SELECT data FROM survey_state WHERE number=?',number)).toArray()[0]?.data;
       if(hydrated && (await this.store.exec('SELECT number FROM survey_dirty WHERE number=?',number)).toArray().length) {
@@ -930,7 +940,8 @@ export class RepositoryState extends DurableObject<Env> {
       // Discovery must not await one demand/enqueue transaction per missing
       // history. The existing maintenance owner backfills open-head coverage;
       // selected-PR reads still register real demand through their normal path.
-      out.push({contract:SURVEY_CONTRACT,pr:{...compactPR(row),statusCheckRollup:Array.isArray(statuses)?statuses:[],statusCheckRollupCoverage:statusComplete?'complete':statuses?.length?'webhook_observed':'unavailable'},review});
+      const {consumer_roadmaps,...pr}=row;
+      out.push({contract:SURVEY_CONTRACT,pr:{...pr,...(includeConsumers?{consumer_roadmaps}:{}),statusCheckRollup:Array.isArray(statuses)?statuses:[],statusCheckRollupCoverage:statusComplete?'complete':statuses?.length?'webhook_observed':'unavailable'},review});
     }
     return {rows:out,author_counts};
   }

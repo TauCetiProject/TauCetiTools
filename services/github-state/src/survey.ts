@@ -10,6 +10,21 @@ const matches=(pattern:string,body:string)=>[...body.matchAll(new RegExp(pattern
 export function targetFocuses(body:string): string[] {
   return [...new Set(matches(spec.target_pattern,body || '').map(m=>parse(m[1])?.focus).filter(v=>typeof v==='string' && !['','any','auto'].includes(v)))].sort();
 }
+export function consumerRoadmaps(body:string): string[] {
+  const areas=new Set<string>();
+  let fence:string | null=null;
+  for(const line of (body || '').split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/)) {
+    const stripped=line.trimStart(),marker=stripped.slice(0,3);
+    if(marker==='```' || marker==='~~~') {
+      if(fence===null)fence=marker;
+      else if(fence===marker)fence=null;
+    } else if(fence===null && !stripped.startsWith('>')) {
+      const match=line.match(/^Consumer roadmap:\s*(\S+)\s*$/);
+      if(match)areas.add(match[1]);
+    }
+  }
+  return [...areas].sort();
+}
 export function roadmapFocuses(labels:string[],targets:string[]=[],branch=''): string[] | null {
   const marked=labels.filter(l=>l.startsWith('roadmap/')),areas=marked.filter(l=>!['roadmap/','roadmap/none','roadmap/Unknown'].includes(l));
   if(areas.length) return [...new Set(areas.map(l=>l.slice(8)))];
@@ -18,10 +33,11 @@ export function roadmapFocuses(labels:string[],targets:string[]=[],branch=''): s
   if(targets.length) return targets;
   return !marked.length && branch.startsWith('roadmap/')?null:[];
 }
-export function inScope(row:any,roadmap='any',skip:string[]=[]): boolean {
+export function inScope(row:any,roadmap='any',skip:string[]=[],includeConsumers=false): boolean {
   const areas=roadmapFocuses((row.labels || []).map((l:any)=>l.name),row.target_focuses || targetFocuses(row.body),row.headRefName);
   if(!areas?.length) return true;
-  return !['','any','auto'].includes(roadmap)?areas.includes(roadmap):areas.some(a=>!skip.includes(a));
+  if(['','any','auto'].includes(roadmap))return areas.some(a=>!skip.includes(a));
+  return areas.includes(roadmap) || includeConsumers && (row.consumer_roadmaps ?? consumerRoadmaps(row.body)).includes(roadmap);
 }
 export function compactMeta(value:any): any {
   if(!object(value) || value.mode==='init') return null;
@@ -59,5 +75,5 @@ export function compactPR(row:any): any {
   const {body,statusCheckRollup,...rest}=row;
   // Only fields consumed by PRInfo; exclude history, descriptions and diff data.
   const keys=['number','baseRefName','headRefOid','headRefName','headRepositoryOwner','headRepository','isDraft','mergeable','author','title','labels','updatedAt','state'];
-  return {...Object.fromEntries(keys.filter(k=>Object.hasOwn(rest,k)).map(k=>[k,rest[k]])),target_focuses:row.target_focuses || targetFocuses(body),statusCheckRollup:statusCheckRollup || []};
+  return {...Object.fromEntries(keys.filter(k=>Object.hasOwn(rest,k)).map(k=>[k,rest[k]])),target_focuses:row.target_focuses || targetFocuses(body),consumer_roadmaps:row.consumer_roadmaps ?? consumerRoadmaps(body),statusCheckRollup:statusCheckRollup || []};
 }
