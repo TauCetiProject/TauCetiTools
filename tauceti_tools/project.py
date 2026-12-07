@@ -18,6 +18,7 @@ import tempfile
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -38,7 +39,7 @@ _LOGIN = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[bot\])?"
 _INSTANT = r"\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)"
 SIGNERS_RE = re.compile(
     rf"(?:@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+|{_LOGIN}(?:\s*,\s*{_LOGIN})*)"
-    rf"(?:\s+since\s+{_INSTANT})?|\*"
+    rf"(?:\s+since\s+(?P<since>{_INSTANT}))?|\*"
 )
 QUALIFIED_ONLY = "qualified-only:unavailable"
 QUALIFIED_CONTEXT_VARIABLES = (
@@ -464,9 +465,16 @@ def _validate(raw: dict, source: str) -> Project:
         raise ConfigError("review.rubrics must be a nonempty list of rubric names")
     if "rubrics_ref" in review and not REF_RE.fullmatch(str(review["rubrics_ref"])):
         raise ConfigError("review.rubrics_ref must be an immutable full commit SHA")
-    if "signers" in review and not (isinstance(review["signers"], str) and SIGNERS_RE.fullmatch(review["signers"])):
+    signers = SIGNERS_RE.fullmatch(review["signers"]) if isinstance(review.get("signers"), str) else None
+    if "signers" in review and not signers:
         raise ConfigError('review.signers must be "@org/team" or a comma-separated list of logins, either '
                           'optionally followed by "since <ISO-8601 instant with its offset>", or "*"')
+    if signers and signers["since"]:
+        # The grammar admits 2026-02-30; the review engine parses the instant at every gate run.
+        try:
+            datetime.fromisoformat(re.sub(r"\.\d+", "", signers["since"]).replace("Z", "+00:00"))
+        except ValueError as error:
+            raise ConfigError(f'review.signers: {signers["since"]} is not an instant ({error})') from None
     for name, value in _table(raw, "features").items():
         if not isinstance(value, bool):
             raise ConfigError(f"features.{name} must be true or false")

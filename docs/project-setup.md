@@ -111,7 +111,11 @@ tokens, PEM keys or database URLs in the public configuration.
 
 Every account's review scoreboard counts toward merging unless `[review]` names the
 signers: `signers = "@ExampleOrg/reviewers"` counts only the boards of that organization
-team's members, and `signers = "alice, bob"` only those logins'. A team is listed each time
+team's members, and `signers = "alice, bob"` only those logins'. On GitHub the two review
+Apps, `tauceti-review-bot[bot]` and `tauceti-review-poster[bot]`, sign under either form
+without being named, since an App cannot join a team. `TauCetiProject/TauCeti` alone has
+another default: left unset there, the setting is `@TauCetiProject/reviewers`, and `"*"`
+says every account in so many words. A team is listed each time
 the merge gate runs, so the automation App then also needs **Organization permissions →
 Members: Read**. Once the setting names a team, the generated `pr-status.yml` requests it and
 the App manifest and setup instructions include it. The setting reaches every tool as

@@ -178,13 +178,15 @@ class ProjectTests(unittest.TestCase):
         text = initial_configuration("one/Project", "human")
         self.assertNotIn("TAUCETI_SCOREBOARD_SIGNERS", parse(text.encode()).environment())
         for value in ("@one/reviewers", "*", "alice, bob_2, review-app[bot]",
-                      "@one/reviewers since 2026-12-15T00:00:00Z", "alice, bob since 2026-12-15T01:00:00+01:00"):
+                      "@one/reviewers since 2026-12-15T00:00:00Z", "alice, bob since 2026-12-15T01:00:00+01:00",
+                      "alice since 2028-02-29T23:59:59.5-08:00"):
             with self.subTest(value=value):
                 project = parse((text + f'\n[review]\nsigners = "{value}"\n').encode())
                 self.assertEqual(project.environment()["TAUCETI_SCOREBOARD_SIGNERS"], value)
                 self.assertEqual(project._local_environment()["TAUCETI_SCOREBOARD_SIGNERS"], value)
         for bad in ('""', '"@reviewers"', '"@one/team/extra"', '"alice; bob"', '"alice,,bob"', '["alice"]',
-                    '"* since 2026-12-15T00:00:00Z"', '"alice since 2026-12-15T00:00:00"', '"alice since noon"'):
+                    '"* since 2026-12-15T00:00:00Z"', '"alice since 2026-12-15T00:00:00"', '"alice since noon"',
+                    '"alice since 2026-02-30T00:00:00Z"', '"@one/reviewers since 2026-12-15T24:30:00.5+01:00"'):
             with self.subTest(bad=bad), self.assertRaises(ConfigError):
                 parse((text + f"\n[review]\nsigners = {bad}\n").encode())
 
