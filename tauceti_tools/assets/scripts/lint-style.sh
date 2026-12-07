@@ -51,6 +51,16 @@ elif ! xargs -0 -n 2000 lake env lean --run "$TRUSTED_SCRIPTS/HeaderStyle.lean" 
   status=1
 fi
 
+# Mathlib's longLine linter is off in TauCeti's lakefile; this check replaces it, also allowing
+# docstring lines that cannot be wrapped (a sole role or code span, or a `table` block row).
+if ((${#files[@]} > 0)) && ! python3 "$TRUSTED_SCRIPTS/long_lines.py" --stdin0 < "$lint_src/files"; then
+  status=1
+fi
+# Markdown habits that compile in Verso docstrings but render wrongly, such as $x$ maths.
+if ((${#files[@]} > 0)) && ! python3 "$TRUSTED_SCRIPTS/verso_docstrings.py" --stdin0 < "$lint_src/files"; then
+  status=1
+fi
+
 # TauCetiLint.All supplies every TauCeti/ import plus TauCeti itself, so the intentionally empty
 # root also receives text checks. The TauCeti argument makes lint-style's package-root filter retain
 # those imports, while contributing none of its own. The copyright audit is separate because the
