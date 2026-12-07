@@ -412,6 +412,144 @@ def batch_commits(git, base, head, members):
     return mapped
 
 
+# Lake configuration has its own attestation, which accepts only a narrow class of changes; an admin
+# approval never carries it into a shared source candidate (the queue agrees: TauCetiWorker
+# `scope_grants.UNGRANTED_PATHS`).
+UNGRANTED_PATHS = frozenset({"lakefile.toml", "lakefile.lean"})
+
+
+def member_scope_approval(request, policy, context, workspace, *, approvals, administrator, lean_root="TauCeti"):
+    """Whether a repository admin approved every path of this candidate outside the library scope.
+
+    Source-candidate CI otherwise fails `scope` on any such path (`ci_git.out_of_scope`). The GitHub
+    batch route accepts them when the queue records an admin approval of the member that changes
+    them (`bors_scope_approval.py`); this applies the same authority, per commit:
+
+    - every first-parent commit of the candidate that changes a path outside the scope is a
+      single-parent queue squash commit whose `Source-PR` and `Accepted-Head` trailers name exactly
+      one GitHub member, and that member's own diff (its merge base with the candidate base to its
+      accepted head) changes each of those paths;
+    - each such member has exactly one approval in `approvals()` (the queue's observation feed),
+      equal to `{pr, actor_id, head_sha: accepted head, merge_base_sha: that merge base}`, and
+      `administrator(actor_id)` says the actor is a repository admin now;
+    - each of those paths has in the commit exactly the entry (mode and object, or absence) it has at
+      the member's accepted head, so neither a repair nor a replay changes what the admin approved.
+
+    A native member, a new head or a repair that adds such a path to another member's commit is never
+    approved, nor is a Lake configuration change (`UNGRANTED_PATHS`). Returns `{}` when the
+    candidate has no such path, `{"SOURCE_SCOPE_APPROVED": "1"}`, `{"SOURCE_SCOPE_REFUSED": "1"}`, or,
+    when the feed, a permission or a tree cannot be read, `{"SOURCE_SCOPE_APPROVAL_UNAVAILABLE": "1"}`,
+    which the workflow reports as an infrastructure result to retry rather than a scope failure to
+    repair. Restricted paths with neither approval nor refusal recorded are also infrastructure.
+    """
+    check_workflow_context(request, policy, context)
+    objects = Path(workspace) / ci_checkout.STORE / "objects"
+    github = next((source for source in policy.member_sources if source.repository.forge == GITHUB), None)
+
+    def refuse(reason):
+        print(f"::notice::restricted paths are not admin-approved for this candidate: {reason}", flush=True)
+        return {"SOURCE_SCOPE_REFUSED": "1"}
+
+    def unavailable(reason):
+        print(f"::warning::restricted path approvals cannot be checked now: {reason}", flush=True)
+        return {"SOURCE_SCOPE_APPROVAL_UNAVAILABLE": "1"}
+
+    def tree_entry(commit, path):
+        out = git.run("--literal-pathspecs", "ls-tree", "-z", "--full-tree", commit, "--", path).stdout
+        for record in out.split(b"\0"):
+            meta, _, name = record.partition(b"\t")
+            if os.fsdecode(name) == path:
+                return meta
+        return None
+
+    with tempfile.TemporaryDirectory(prefix="source-member-scope-") as home:
+        git = ci_git.Git(Path(home) / "reader.git", home, objects=objects)
+        git.commit(request.head)
+        git.commit(request.base)
+        if not ci_git.out_of_scope(ci_git.changed_paths(git, request.base, request.head), lean_root):
+            return {}
+        if github is None:
+            return refuse("no GitHub member source can hold an approval")
+        try:
+            feed = approvals()
+        except Exception as error:  # noqa: BLE001 - unreadable authority never approves
+            return unavailable(f"the queue's approval feed is unavailable ({type(error).__name__})")
+        if not isinstance(feed, list):
+            return unavailable("the queue's approval feed has no approval list")
+        members = {}
+        for member in request.accepted_members:
+            if (member.source or policy.source) == github:
+                members.setdefault((member.pr, member.head), []).append(member)
+        approved = {}
+
+        def own_paths(number, head):
+            """The member's restricted paths when its approval holds, else None."""
+            if (number, head) in approved:
+                return approved[(number, head)]
+            approved[(number, head)] = None
+            git.commit(head)
+            comparison = git.run("merge-base", "--all", request.base, head, check=False)
+            if comparison.returncode not in (0, 1) or (comparison.returncode == 1 and comparison.stdout):
+                raise ValueError("merge base unreadable")
+            bases = comparison.stdout.decode().split()
+            if len(bases) != 1:
+                return None
+            merge_base = bases[0]
+            matches = [entry for entry in feed if isinstance(entry, dict) and entry.get("pr") == number]
+            if len(matches) != 1:
+                return None
+            actor = matches[0].get("actor_id")
+            if matches[0] != {"pr": number, "actor_id": actor, "head_sha": head, "merge_base_sha": merge_base}:
+                return None
+            if type(actor) is not int or actor <= 0 or not administrator(actor):
+                return None
+            approved[(number, head)] = frozenset(
+                ci_git.out_of_scope(ci_git.changed_paths(git, merge_base, head), lean_root)
+            )
+            return approved[(number, head)]
+
+        raw = git.run("log", "-z", "--first-parent", "--format=%H %P%n%B", f"{request.base}..{request.head}", "--")
+        for entry in raw.stdout.decode("utf-8", "replace").split("\0"):
+            identity, _, message = entry.strip("\n").partition("\n")
+            if not identity:
+                continue
+            commit, *parents = identity.split()
+            if len(parents) != 1:
+                return refuse(f"commit {commit} is not a single-parent queue commit")
+            restricted = ci_git.out_of_scope(ci_git.changed_paths(git, parents[0], commit), lean_root)
+            if not restricted:
+                continue
+            values = {"Source-PR": set(), "Accepted-Head": set()}
+            for token, value in CHAIN_TRAILER.findall(message):
+                values[token].add(value)
+            if len(values["Source-PR"]) != 1 or len(values["Accepted-Head"]) != 1:
+                return refuse(f"commit {commit} changes restricted paths and names no single member")
+            (source_pr,), (accepted,) = values["Source-PR"], values["Accepted-Head"]
+            prefix = github.repository.name + "#"
+            number = source_pr[len(prefix):] if source_pr.startswith(prefix) else ""
+            if not number.isdigit() or str(int(number)) != number or not re.fullmatch(r"[0-9a-f]{40}", accepted):
+                return refuse(f"commit {commit} changes restricted paths for no GitHub member")
+            if len(members.get((int(number), accepted), [])) != 1:
+                return refuse(f"commit {commit} names no unique GitHub member of this candidate")
+            try:
+                allowed = own_paths(int(number), accepted)
+            except Exception as error:  # noqa: BLE001 - unreadable authority never approves
+                return unavailable(f"the approval of #{number} cannot be checked ({type(error).__name__})")
+            if allowed is None:
+                return refuse(f"#{number} at {accepted} has no current repository admin approval")
+            if not set(restricted) <= allowed:
+                return refuse(f"commit {commit} changes restricted paths #{number} itself does not change")
+            if UNGRANTED_PATHS.intersection(restricted):
+                return refuse(f"commit {commit} changes the Lake configuration, which an approval never carries")
+            try:
+                moved = any(tree_entry(commit, path) != tree_entry(accepted, path) for path in restricted)
+            except subprocess.CalledProcessError as error:
+                return unavailable(f"a tree of #{number} cannot be read ({type(error).__name__})")
+            if moved:
+                return refuse(f"commit {commit} differs from the approved head of #{number} in a restricted path")
+    return {"SOURCE_SCOPE_APPROVED": "1"}
+
+
 def member_size_policy(request, policy, context, workspace, *, read=None):
     """Apply the shared PR-level diff guards to each member's diff as it lands, from local Git objects.
 
@@ -580,6 +718,41 @@ class PublicationPending(EvidenceUnavailable):
     """Authenticated job/step evidence is not complete yet; retry within the deadline."""
 
 
+class PublicationLagging(EvidenceUnavailable):
+    """Completed evidence that a lagging Jobs API can serve briefly; retry within a short grace."""
+
+
+# A completed publisher whose step or job records still look partial or out of
+# order is re-read for this long before the finalizer decides "infrastructure":
+# during GitHub incidents step records have lagged job completion. Definitive
+# mismatches (isolation, conclusions, run metadata) never wait for it.
+PUBLICATION_LAG_GRACE = 180
+
+
+def printable(text, limit, unsafe=r"[^A-Za-z0-9 ._:+/@=-]"):
+    """Keep one line of plain text: no control characters, `%` escapes or `::` command syntax."""
+    text = re.sub(unsafe, "?", text, flags=re.ASCII)
+    while "::" in text:
+        text = text.replace("::", ":?")
+    return text[:limit] + ("..." if len(text) > limit else "")
+
+
+def observed(value, limit=80):
+    """Render an API value for a workflow warning; these fields carry no credentials."""
+    if value is None or isinstance(value, (bool, int)):
+        return str(value)
+    if isinstance(value, str):
+        return printable(value, limit)
+    if isinstance(value, list):
+        return "[" + ",".join(observed(item, 40) for item in value[:12]) + (",..." if len(value) > 12 else "") + "]"
+    return f"<{type(value).__name__}>"
+
+
+def publication_warning(reason):
+    text = printable(str(reason), 800, unsafe=r"[^A-Za-z0-9 ._:+/@=,;'()<>\[\]?-]")
+    print(f"::warning::source candidate publication not verified: {text}", flush=True)
+
+
 def publication_timestamp(value):
     """Normalize bounded RFC3339 times to the job/run API's whole-second precision."""
     if value is None:
@@ -587,22 +760,47 @@ def publication_timestamp(value):
     if not isinstance(value, str) or not re.fullmatch(
         r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})", value, re.ASCII
     ):
-        raise EvidenceUnavailable("invalid publication execution timestamp")
+        raise EvidenceUnavailable(f"invalid publication execution timestamp {observed(value)}")
     try:
         # Fractions are intentionally discarded before parsing, including on
         # Python 3.10 whose fromisoformat accepts fewer fractional formats.
         seconds = re.sub(r"\.\d{1,9}(?=Z|[+-])", "", value)
         return datetime.fromisoformat(seconds.replace("Z", "+00:00")).astimezone(timezone.utc)
     except (ValueError, OverflowError) as error:
-        raise EvidenceUnavailable("invalid publication execution timestamp") from error
+        raise EvidenceUnavailable(f"invalid publication execution timestamp {observed(value)}") from error
+
+
+PENDING_STATUSES = frozenset({None, "queued", "in_progress", "waiting", "pending", "requested"})
+def reject_recorded_failure(role, job):
+    """Recorded failures decide before any wait for missing or lagging evidence."""
+    status, conclusion = job.get("status"), job.get("conclusion")
+    if status not in PENDING_STATUSES | {"completed"}:
+        raise EvidenceUnavailable(f"{role} status {observed(status)}")
+    if conclusion is not None and conclusion != "success":
+        raise EvidenceUnavailable(f"{role} conclusion {observed(conclusion)}")
+
+
+CONFIRMATION_STEP = "Confirm the exact revision map on the public endpoint"
 
 
 def publication_execution(run, builder, publisher):
-    """Reused jobs can have new IDs/current run_attempt but retain old timestamps."""
+    """Return True for this attempt's ordered, successful publication; raise otherwise.
+
+    Reused jobs can have new IDs/current run_attempt but retain old timestamps.
+    Raises PublicationPending for evidence still being written, PublicationLagging
+    for completed evidence that can be a lagging read, and EvidenceUnavailable
+    for a definitive mismatch.
+    """
+    for role, entry in (("build job", builder), ("publisher job", publisher)):
+        reject_recorded_failure(role, entry)
     attempt_start = publication_timestamp(run.get("run_started_at"))
     build_start = publication_timestamp(builder.get("started_at"))
     if build_start <= attempt_start:
-        return False
+        # A build job reused from an earlier attempt; settled data, not lag.
+        raise EvidenceUnavailable(
+            f"build job started {observed(builder.get('started_at'))}, not after this attempt's"
+            f" start {observed(run.get('run_started_at'))}"
+        )
     build_end = publication_timestamp(builder.get("completed_at"))
     publish_start = publication_timestamp(publisher.get("started_at"))
     publish_end = publication_timestamp(publisher.get("completed_at"))
@@ -610,126 +808,203 @@ def publication_execution(run, builder, publisher):
     if steps is None:
         raise PublicationPending("missing publisher step evidence")
     if not isinstance(steps, list):
-        raise EvidenceUnavailable("missing publisher step evidence")
-    confirmations = [
-        step
-        for step in steps
-        if isinstance(step, dict) and step.get("name") == "Confirm the exact revision map on the public endpoint"
-    ]
+        raise EvidenceUnavailable(f"publisher steps are {observed(steps)}")
+    confirmations = [step for step in steps if isinstance(step, dict) and step.get("name") == CONFIRMATION_STEP]
     if not confirmations and not steps:
         raise PublicationPending("missing publisher confirmation")
+    if not confirmations:
+        names = [step.get("name") if isinstance(step, dict) else step for step in steps]
+        raise PublicationLagging(f"publisher confirmation step missing from {len(steps)} steps {observed(names)}")
     if len(confirmations) != 1:
-        raise EvidenceUnavailable("missing or ambiguous publisher confirmation")
+        raise EvidenceUnavailable(f"publisher confirmation step appears {len(confirmations)} times")
     confirmation = confirmations[0]
-    for entry in (builder, publisher, confirmation):
-        if entry.get("status") in {None, "queued", "in_progress", "waiting", "pending", "requested"}:
+    for role, entry in (("build job", builder), ("publisher job", publisher), ("confirmation step", confirmation)):
+        status, conclusion = entry.get("status"), entry.get("conclusion")
+        if status in PENDING_STATUSES:
             raise PublicationPending("publication execution is not complete")
-        if entry.get("status") != "completed":
-            return False
-        if entry.get("conclusion") is None:
+        if status != "completed":
+            raise EvidenceUnavailable(f"{role} status {observed(status)}")
+        if conclusion is None:
             raise PublicationPending("publication conclusion is not available")
-        if entry.get("conclusion") != "success":
-            return False
+        if conclusion != "success":
+            raise EvidenceUnavailable(f"{role} conclusion {observed(conclusion)}")
     confirm_start = publication_timestamp(confirmation.get("started_at"))
     confirm_end = publication_timestamp(confirmation.get("completed_at"))
     # Strictly later: equal second-resolution timestamps cannot distinguish a
     # reused job from a fresh execution in an immediately requested rerun.
-    return attempt_start < build_start <= build_end <= publish_start <= confirm_start <= confirm_end <= publish_end
+    if not build_start <= build_end <= publish_start <= confirm_start <= confirm_end <= publish_end:
+        times = (
+            ("build", builder.get("started_at")),
+            ("build end", builder.get("completed_at")),
+            ("publish", publisher.get("started_at")),
+            ("confirm", confirmation.get("started_at")),
+            ("confirm end", confirmation.get("completed_at")),
+            ("publish end", publisher.get("completed_at")),
+        )
+        raise PublicationLagging(
+            "execution timestamps out of order (need build <= build end <= publish <= confirm"
+            " <= confirm end <= publish end): " + ", ".join(f"{name} {observed(value)}" for name, value in times)
+        )
+    return True
 
 
-def publication_verdict(request, policy, context, reader, *, clock=time.monotonic, sleep=time.sleep):
+def publication_verdict(
+    request, policy, context, reader, *, clock=time.monotonic, sleep=time.sleep, warn=publication_warning
+):
     """Require this attempt's isolated publisher and its exact-map confirmation."""
     if not requires_publication(request, policy):
         return "not_required"
     start = clock()
     acquired = False
+    lagging_since = None
+    reason = "publisher job never completed within the finalizer deadline"
+
+    lag_reason = None
+    publisher_completed = False
+
+    def infrastructure(why):
+        warn(why)
+        return "infrastructure"
+
+    def lag_timeout():
+        return infrastructure(f"{lag_reason}; then {reason} (after {int(clock() - lagging_since)} s of re-reads)")
+
+    def lag_expired():
+        return lagging_since is not None and clock() - lagging_since >= PUBLICATION_LAG_GRACE
+
     while clock() - start < 2700:  # within the finalizer job's 55 min; the publisher may run 40
         try:
             run = reader.get(f"/actions/runs/{context['run_id']}")
             value = reader.get(f"/actions/runs/{context['run_id']}/attempts/{context['attempt']}/jobs?per_page=100")
-        except EvidenceUnavailable:
+        except EvidenceUnavailable as error:
+            reason = f"Jobs API read failed: {error}"
+            if lag_expired():
+                return lag_timeout()
             if not acquired and clock() - start >= 300:
-                return "infrastructure"
+                return infrastructure(f"no publisher runner within 300 s; last {reason}")
             sleep(30)
             continue
         check_run_metadata(
             request, policy, run, run_id=context["run_id"], attempt=context["attempt"], require_completed=False
         )
-        if (
-            not isinstance(value, dict)
-            or not isinstance(value.get("jobs"), list)
-            or type(value.get("total_count")) is not int
-            or value["total_count"] != len(value["jobs"])
-            or len(value["jobs"]) > 100
-        ):
-            raise EvidenceUnavailable("incomplete publisher job evidence")
+        try:
+            if (
+                not isinstance(value, dict)
+                or not isinstance(value.get("jobs"), list)
+                or type(value.get("total_count")) is not int
+                or len(value["jobs"]) > 100
+            ):
+                raise EvidenceUnavailable("incomplete publisher job evidence")
+            def matching(suffix, jobs=value["jobs"]):
+                return [
+                    job
+                    for job in jobs
+                    if isinstance(job, dict)
+                    and isinstance(job.get("name"), str)
+                    and (job["name"] == suffix or job["name"].endswith(" / " + suffix))
+                ]
 
-        def matching(suffix, jobs=value["jobs"]):
-            return [
-                job
-                for job in jobs
-                if isinstance(job, dict)
-                and isinstance(job.get("name"), str)
-                and (job["name"] == suffix or job["name"].endswith(" / " + suffix))
-            ]
-
-        publishers, builders = matching("publish-merge-group-cache / publish"), matching("sandboxed-build")
-        if len(publishers) > 1 or len(builders) != 1:
-            raise EvidenceUnavailable("ambiguous publisher/build job evidence")
-        if publishers:
-            job = publishers[0]
-            runner = job.get("runner_id")
-            isolated = False
-            if type(runner) is int and runner > 0:
-                acquired = True
-                build_runner = builders[0].get("runner_id")
-                expected = context.get("publisher_runner", "ubuntu-24.04")
-                if expected == "ubuntu-24.04":
-                    runner_matches = (
-                        job.get("runner_group_id") == 0
-                        and job.get("runner_group_name") == "GitHub Actions"
-                        and job.get("labels") == ["ubuntu-24.04"]
-                    )
-                else:
-                    # This selector comes only from the protected caller input,
-                    # outside the candidate sandbox. Require explicit group
-                    # membership as well as every requested label; plain custom
-                    # labels cannot establish publisher isolation.
-                    runner_matches = (
-                        isinstance(expected, dict)
-                        and set(expected) == {"group", "labels"}
-                        and isinstance(expected["group"], str)
-                        and bool(expected["group"])
-                        and isinstance(expected["labels"], list)
-                        and bool(expected["labels"])
-                        and all(isinstance(label, str) and label for label in expected["labels"])
-                        and "self-hosted" in expected["labels"]
-                        and type(job.get("runner_group_id")) is int
-                        and job["runner_group_id"] > 0
-                        # Jobs API lowercases custom group names even though
-                        # the group configuration preserves their case.
-                        and isinstance(job.get("runner_group_name"), str)
-                        and job["runner_group_name"].casefold() == expected["group"].casefold()
-                        and isinstance(job.get("labels"), list)
-                        and all(isinstance(label, str) for label in job["labels"])
-                        and sorted(job["labels"]) == sorted(expected["labels"])
-                    )
-                if not runner_matches or type(build_runner) is not int or build_runner <= 0 or build_runner == runner:
-                    raise EvidenceUnavailable("publisher did not acquire the caller's isolated runner")
-                isolated = True
-            if job.get("status") == "completed":
-                if isolated and job.get("conclusion") == "success":
+            publishers, builders = matching("publish-merge-group-cache / publish"), matching("sandboxed-build")
+            if len(publishers) > 1 or len(builders) > 1:
+                raise EvidenceUnavailable(
+                    f"ambiguous jobs: {len(publishers)} publisher and {len(builders)} sandboxed-build jobs"
+                )
+            for role, jobs in (("publisher job", publishers), ("build job", builders)):
+                for job in jobs:
+                    reject_recorded_failure(role, job)
+            if publishers and publishers[0].get("status") == "completed":
+                publisher_completed = True
+            if value["total_count"] != len(value["jobs"]):
+                raise PublicationLagging(
+                    f"jobs response total_count {value['total_count']} but {len(value['jobs'])} jobs listed"
+                )
+            if not builders:
+                raise PublicationLagging(f"no sandboxed-build job among {len(value['jobs'])} jobs")
+            verdict = None
+            if publishers:
+                job = publishers[0]
+                runner = job.get("runner_id")
+                isolated = False
+                if type(runner) is int and runner > 0:
+                    acquired = True
+                    build_runner = builders[0].get("runner_id")
+                    expected = context.get("publisher_runner", "ubuntu-24.04")
+                    if expected == "ubuntu-24.04":
+                        runner_matches = (
+                            job.get("runner_group_id") == 0
+                            and job.get("runner_group_name") == "GitHub Actions"
+                            and job.get("labels") == ["ubuntu-24.04"]
+                        )
+                    else:
+                        # This selector comes only from the protected caller input,
+                        # outside the candidate sandbox. Require explicit group
+                        # membership as well as every requested label; plain custom
+                        # labels cannot establish publisher isolation.
+                        runner_matches = (
+                            isinstance(expected, dict)
+                            and set(expected) == {"group", "labels"}
+                            and isinstance(expected["group"], str)
+                            and bool(expected["group"])
+                            and isinstance(expected["labels"], list)
+                            and bool(expected["labels"])
+                            and all(isinstance(label, str) and label for label in expected["labels"])
+                            and "self-hosted" in expected["labels"]
+                            and type(job.get("runner_group_id")) is int
+                            and job["runner_group_id"] > 0
+                            # Jobs API lowercases custom group names even though
+                            # the group configuration preserves their case.
+                            and isinstance(job.get("runner_group_name"), str)
+                            and job["runner_group_name"].casefold() == expected["group"].casefold()
+                            and isinstance(job.get("labels"), list)
+                            and all(isinstance(label, str) for label in job["labels"])
+                            and sorted(job["labels"]) == sorted(expected["labels"])
+                        )
+                    if (
+                        not runner_matches
+                        or type(build_runner) is not int
+                        or build_runner <= 0
+                        or build_runner == runner
+                    ):
+                        raise EvidenceUnavailable(
+                            "publisher did not acquire the caller's isolated runner: publisher runner"
+                            f" {observed(runner)} group {observed(job.get('runner_group_id'))}"
+                            f" {observed(job.get('runner_group_name'))} labels {observed(job.get('labels'))};"
+                            f" build runner {observed(build_runner)}"
+                        )
+                    isolated = True
+                if job.get("status") == "completed":
+                    if not isolated:
+                        raise EvidenceUnavailable(f"completed publisher has runner_id {observed(runner)}")
+                    if job.get("conclusion") != "success":
+                        raise EvidenceUnavailable(f"publisher job conclusion {observed(job.get('conclusion'))}")
                     try:
-                        if publication_execution(run, builders[0], job):
-                            return "success"
-                    except PublicationPending:
-                        sleep(30)
-                        continue
-                return "infrastructure"
-        if not acquired and clock() - start >= 300:
-            return "infrastructure"
+                        publication_execution(run, builders[0], job)
+                        verdict = "success"
+                    except PublicationPending as error:
+                        reason = f"publisher completed but {error}"
+                        verdict = "pending"
+        except PublicationLagging as error:
+            lagging_since = clock() if lagging_since is None else lagging_since
+            lag_reason = reason = str(error)
+            if lag_expired():
+                return infrastructure(f"{lag_reason} (still after {int(clock() - lagging_since)} s of re-reads)")
+            sleep(30)
+            continue
+        except EvidenceUnavailable as error:
+            return infrastructure(str(error))
+        if not publisher_completed:
+            # Only a clean read before any completed publisher restarts the
+            # grace; once one completed, pending, failed or partial rereads
+            # (even ones missing the publisher) keep its clock.
+            lagging_since = None
+        if verdict == "success":
+            return "success"
+        if lag_expired():
+            return lag_timeout()
+        if verdict is None and not acquired and clock() - start >= 300:
+            return infrastructure("publisher job acquired no runner within 300 s")
         sleep(30)
-    return "infrastructure"
+    return infrastructure(f"finalizer deadline reached; last observation: {reason}")
 
 
 def finalize(request, policy, context, evidence, *, reader=None):
@@ -790,11 +1065,14 @@ def finalize(request, policy, context, evidence, *, reader=None):
     if build == "success":
         if requires_publication(request, policy) and evidence.get("publication_staged") != "true":
             verdicts["publication"] = "infrastructure"
+            staged = observed(evidence.get("publication_staged"))
+            publication_warning(f"build staged no publication (publication_staged {staged})")
         else:
             try:
                 verdicts["publication"] = publication_verdict(request, policy, context, reader)
-            except (EvidenceUnavailable, ValueError, OSError):
+            except (EvidenceUnavailable, ValueError, OSError) as error:
                 verdicts["publication"] = "infrastructure"
+                publication_warning(f"{type(error).__name__}: {error}")
     return make_result(
         request, policy, context, tested_commit=tested_commit, tested_tree=tested_tree, verdicts=verdicts
     )
@@ -972,6 +1250,48 @@ def main(argv=None):
                 return evidence.get("/" + path[len(prefix):])
 
         result = member_size_policy(request, policy, context, args.workspace, read=read)
+        from .assets.scripts import bors_observation
+
+        # Admin scope approvals need the GitHub member source to be the execution repository, whose
+        # permissions the execution credential reads, and the repository the queue's feed serves.
+        if not (
+            read is not None
+            and policy.execution in policy.member_sources
+            and bors_observation.REPO == policy.execution.repository.name
+        ):
+            # No approval can be read here, so restricted paths are definitively not approved.
+            result["SOURCE_SCOPE_REFUSED"] = "1"
+        else:
+
+            def approvals():
+                # The queue's fixed-authority feed, the one the GitHub batch route reads.
+                return bors_observation.observation(branch=policy.base_branch).get("scope_approvals")
+
+            def administrator(actor_id):
+                from urllib.parse import quote
+
+                login = evidence.user_login(actor_id)
+                permission = read(f"{prefix}collaborators/{quote(login, safe='')}/permission")
+                if not isinstance(permission, dict):
+                    raise ValueError("unreadable collaborator permission")
+                return (permission.get("role_name") or permission.get("permission")) == "admin" and (
+                    permission.get("user") or {}
+                ).get("id") == actor_id
+
+            try:
+                approval = member_scope_approval(
+                    request,
+                    policy,
+                    context,
+                    args.workspace,
+                    approvals=approvals,
+                    administrator=administrator,
+                    lean_root=args.lean_root or "TauCeti",
+                )
+            except (OSError, ValueError, subprocess.SubprocessError, EvidenceUnavailable) as error:
+                print(f"::warning::restricted path approvals cannot be checked now: {type(error).__name__}")
+                approval = {"SOURCE_SCOPE_APPROVAL_UNAVAILABLE": "1"}
+            result.update(approval)
     elif args.command == "bump-policy":
         if not args.base_dir or not args.mergebase_dir or not args.checkout:
             parser.error("bump-policy requires --base-dir, --mergebase-dir and --checkout")
@@ -1040,7 +1360,11 @@ def main(argv=None):
                 result["verdicts"]["publication"] = "infrastructure"
                 Path(args.output).write_text(json.dumps(result, sort_keys=True) + "\n")
                 print("::warning::source candidate status publication unavailable; retaining infrastructure result")
-        return 0 if all(value in {"success", "not_required"} for value in result["verdicts"].values()) else 1
+        if all(value in {"success", "not_required"} for value in result["verdicts"].values()):
+            return 0
+        verdicts = ", ".join(f"{key}={observed(value)}" for key, value in sorted(result["verdicts"].items()))
+        print(f"::warning::source candidate finalize verdicts: {verdicts}", flush=True)
+        return 1
     if args.command == "member-policy" and any(
         result.get(flag) == "1"
         for flag in ("TOO_LARGE", "DIFF_UNKNOWN", "NEWFILE_TOO_LONG", "CONTENT_FORBIDDEN",

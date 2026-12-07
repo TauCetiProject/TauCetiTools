@@ -33,6 +33,9 @@ on:
       lean_root: {type: string, required: true}
       roadmap_dir: {type: string, required: true}
       source_candidate_enabled: {type: boolean, default: false}
+      # The login of the GitHub App that opens the project's lint repair PRs (lint-full.yml): the
+      # automation App of the project's `APP_ID`. Project templates render it from the configuration.
+      repair_bot_login: {type: string, default: "tauceti-review-bot[bot]"}
       source_candidate_github_statuses:
         type: boolean
         default: false
@@ -701,6 +704,7 @@ jobs:
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
           PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           PR_USER: ${{ github.event.pull_request.user.login }}
+          REPAIR_BOT_LOGIN: ${{ inputs.repair_bot_login }}
           SCOPE_BASE: ${{ env.IS_BATCH == 'true' && steps.pr.outputs.base_ref || steps.pr.outputs.mergebase }}
           SCOPE_HEAD: ${{ steps.pr.outputs.sha }}
           SCOPE_MERGEBASE: ${{ steps.pr.outputs.mergebase }}
@@ -751,9 +755,10 @@ jobs:
           # not tell that apart from a PR with no pin change at all — so it posted the required
           # bump-guard status green, asserting a validation that had not happened, to the human
           # being asked to merge exactly that kind of PR by hand.
-          # A lint repair PR starts as an empty commit on `lint-repair/...` opened by the review
-          # bot (lint-full.yml); its first build is the full lint that shows what to repair. Only
-          # that exact shape is exempt from routing an empty diff to a human.
+          # A lint repair PR starts as an empty commit on `lint-repair/...` opened by the
+          # project's app (lint-full.yml, login `repair_bot_login`); its first build is the full
+          # lint that shows what to repair. Only that exact shape is exempt from routing an empty
+          # diff to a human.
           repair_pr=0
           if [ -z "$files" ] && { [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$EVENT_ACTION" = "tauceti-bors-pr-approved" ]; }; then
             # A dispatched rebuild (e.g. `gh workflow run pr-build.yml -f pr=N`) carries no PR payload.
@@ -767,9 +772,9 @@ jobs:
                    || [ "$EVENT_ACTION" = "tauceti-bors-pr-approved" ]; } \
               && [ "$PR_HEAD_REPO" = "$REPOSITORY" ] \
               && [[ "$PR_HEAD_REF" == lint-repair/* ]] \
-              && [ "$PR_USER" = "tauceti-review-bot[bot]" ]; then
+              && [ -n "${REPAIR_BOT_LOGIN:-}" ] && [ "$PR_USER" = "${REPAIR_BOT_LOGIN:-}" ]; then
             repair_pr=1
-            echo "empty lint repair PR from the review bot: building it for its full lint"
+            echo "empty lint repair PR from $REPAIR_BOT_LOGIN: building it for its full lint"
           fi
           if [ -z "$files" ] && [ "$repair_pr" = 0 ]; then
             if [ "${SOURCE_CANDIDATE:-false}" = true ] && [ "$scope_diff_available" = 1 ]; then
@@ -880,6 +885,7 @@ jobs:
         run: |
           python3 -m tauceti_tools.ci_candidate_workflow member-policy \
             --policy gate/.tauceti/ci-source.json --configuration gate/tauceti.toml \
+            --lean-root "$LEAN_ROOT" \
             --members-file "$RUNNER_TEMP/source-members.json" \
             --workspace "$GITHUB_WORKSPACE" --output "$RUNNER_TEMP/source-member-policy.json" --github-env "$GITHUB_ENV"
 
@@ -964,6 +970,8 @@ jobs:
         # admission and the staging member policy apply the same guard to every landing on
         # either forge; this step is the fast PR-time report. Exact paths in
         # `ci_git.TEXT_CONTENT_ALLOWLIST` (empty) are exempt from the UTF-8 and NUL checks.
+        # It also rejects a .lean file whose mode is not 100644: main's security
+        # audit refuses executable library files, so one that lands holds the audit.
         if: ${{ env.IS_BATCH != 'true' }}
         run: |
           measured="$RUNNER_TEMP/review-size.json"
@@ -976,7 +984,7 @@ jobs:
             echo "CONTENT_FORBIDDEN=1" >> "$GITHUB_ENV"
             # JSON-quoted paths: a hostile file name cannot start a workflow command of its own.
             jq -r '.forbidden_content[] | "::error::" + (.[0] | @json) + " " + (.[1] | @json)' "$measured"
-            echo "::error::Every added or modified file must be UTF-8 text without NUL bytes or control characters. Binary files, Git LFS pointers, submodules and .gitattributes that mark files binary or set a diff, merge or filter driver are not accepted."
+            echo "::error::Every added or modified file must be UTF-8 text without NUL bytes or control characters. Binary files, Git LFS pointers, submodules and .gitattributes that mark files binary or set a diff, merge or filter driver are not accepted. .lean files must be ordinary non-executable files (mode 100644); git update-index --chmod=-x PATH clears the executable bit."
           fi
 
       # Capture B once: both forward-bump policy and ordinary PR integration use this
@@ -2329,10 +2337,20 @@ jobs:
             if [ "${MAIN_INTEGRATION:-false}" = true ]; then return 0; fi
             if [ "${SOURCE_CANDIDATE:-false}" = true ]; then
               if [ "$ctx" = scope ]; then
-                if [ "${OUT_OF_SCOPE:-}" = 1 ] || [ "${BUMP_BAD:-}" = 1 ] || [ "${TOO_LARGE:-}" = 1 ] \
+                # Restricted paths pass only when member-policy found a current repository admin's
+                # approval, recorded by the queue, for the exact member that changes each of them.
+                # Without a recorded refusal (an unreadable approval, or member-policy not finishing),
+                # restricted paths are an infrastructure result to retry, not a failure to repair.
+                out_of_scope="${OUT_OF_SCOPE:-}"
+                approval_unknown=
+                if [ "${SOURCE_SCOPE_APPROVED:-}" = 1 ]; then out_of_scope=; fi
+                if [ "$out_of_scope" = 1 ] && [ "${SOURCE_SCOPE_REFUSED:-}" != 1 ]; then
+                  out_of_scope=; approval_unknown=1
+                fi
+                if [ "$out_of_scope" = 1 ] || [ "${BUMP_BAD:-}" = 1 ] || [ "${TOO_LARGE:-}" = 1 ] \
                      || [ "${NEWFILE_TOO_LONG:-}" = 1 ] || [ "${CONTENT_FORBIDDEN:-}" = 1 ] || [ "${CONFIG_BAD:-}" = 1 ] || [ "${SOURCE_MEMBER_POLICY_REJECTED:-}" = 1 ] || [ "${SOURCE_EMPTY_DIFF:-}" = 1 ]; then
                   st=failure
-                elif [ "${SCOPE_OK:-}" != 1 ] || [ "${SOURCE_SIZE_POLICY_COMPLETE:-}" != 1 ] || [ "${DIFF_UNKNOWN:-}" = 1 ] || [ "${SOURCE_SCOPE_DIFF_UNKNOWN:-}" = 1 ]; then
+                elif [ "$approval_unknown" = 1 ] || [ "${SCOPE_OK:-}" != 1 ] || [ "${SOURCE_SIZE_POLICY_COMPLETE:-}" != 1 ] || [ "${DIFF_UNKNOWN:-}" = 1 ] || [ "${SOURCE_SCOPE_DIFF_UNKNOWN:-}" = 1 ]; then
                   st=infrastructure
                 else
                   st=success
@@ -2511,7 +2529,7 @@ jobs:
           elif [ "${NEWFILE_TOO_LONG:-}" = "1" ]; then
             sc_state=failure; sc_desc="a newly added .lean file exceeds 1250 lines — split it (existing files may grow to 1500)"
           elif [ "${CONTENT_FORBIDDEN:-}" = "1" ]; then
-            sc_state=failure; sc_desc="adds binary or non-UTF-8 content, an LFS pointer, a submodule or a diff-hiding .gitattributes; see the run"
+            sc_state=failure; sc_desc="adds binary or non-UTF-8 content, an executable .lean file, an LFS pointer, a submodule or a diff-hiding .gitattributes; see the run"
           elif [ "${OUT_OF_SCOPE:-}" = "1" ]; then
             # Only the path restriction is waivable. Every other scope/config/size
             # guard above must pass first. Approval comes from bors's HTTPS state,

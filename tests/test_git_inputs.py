@@ -1,5 +1,6 @@
 """Exact Git snapshots reuse objects and handle filenames through machine output."""
 
+import contextlib
 import fcntl
 import os
 import signal
@@ -11,7 +12,18 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from tauceti_tools.git_inputs import _git, changed_paths, snapshot, merge_base
+from tauceti_tools.git_inputs import _git, _git_env, changed_paths, snapshot, merge_base
+
+
+@contextlib.contextmanager
+def without_waitid():
+    """CPython has no os.waitid on macOS before 3.13."""
+    saved = os.__dict__.pop("waitid", None)
+    try:
+        yield
+    finally:
+        if saved is not None:
+            os.waitid = saved
 
 
 class GitInputs(unittest.TestCase):
@@ -210,6 +222,22 @@ class GitInputs(unittest.TestCase):
             git("commit", "-qm", "rename")
             head = git("rev-parse", "HEAD")
             self.assertEqual(changed_paths(str(root), base, head), ["space and\nnewline.lean"])
+
+    def test_git_runs_fails_and_is_killed_without_waitid(self):
+        with without_waitid(), tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _git(directory, ["init", "-q", "--bare"], _git_env(), 30)
+            self.assertTrue((root / "HEAD").is_file())
+            with self.assertRaisesRegex(RuntimeError, "git rev-parse failed"):
+                _git(directory, ["rev-parse", "--verify", "missing"], _git_env(), 30)
+            # A guardian that closes its own stdout and lives on: EOF arrives at once, so the
+            # timer has to interrupt the fallback wait itself.
+            stand_in = "import os,time\nos.close(1)\ntime.sleep(60)\n"
+            started = time.monotonic()
+            with patch("tauceti_tools.git_inputs._GIT_OWNER", stand_in):
+                with self.assertRaisesRegex(RuntimeError, "git diff timed out"):
+                    _git(directory, ["diff"], _git_env(), 1)
+            self.assertLess(time.monotonic() - started, 20)
 
 
 if __name__ == "__main__":

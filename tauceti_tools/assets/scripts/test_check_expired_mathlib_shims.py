@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
+import os
 import pathlib
 import sys
 import tempfile
@@ -336,9 +339,22 @@ class ExpiredMathlibShimTests(unittest.TestCase):
                 "note": "exact replacement",
             }]), encoding="utf-8")
             common = ["--repo-root", str(root), "--manifest", str(manifest)]
-            with mock.patch.object(check, "probe_declarations", return_value={"Upstream.done"}):
-                self.assertEqual(check.main(common), 0)
-                self.assertEqual(check.main([*common, "--fail-on-available"]), 3)
+            # The probe is mocked, so `Upstream.done` is not a real Mathlib declaration. Capture
+            # the workflow commands and the summary, so running this test inside a GitHub job
+            # does not raise a real annotation or write to that job's step summary.
+            annotation = ("file=TauCeti/Old.lean::Pinned Mathlib now provides declaration "
+                          "Upstream.done; ")
+            environment = {k: v for k, v in os.environ.items() if k != "GITHUB_STEP_SUMMARY"}
+            with mock.patch.object(check, "probe_declarations", return_value={"Upstream.done"}), \
+                    mock.patch.dict(os.environ, environment, clear=True):
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(check.main(common), 0)
+                self.assertIn(f"::warning {annotation}", output.getvalue())
+                self.assertNotIn("::error ", output.getvalue())
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(check.main([*common, "--fail-on-available"]), 3)
+                self.assertIn(f"::error {annotation}", output.getvalue())
+                self.assertNotIn("::warning ", output.getvalue())
 
     def test_unexpected_checker_failure_is_infrastructure_not_migration(self):
         with mock.patch.object(check, "load_registry", side_effect=OSError("bad bytes")):

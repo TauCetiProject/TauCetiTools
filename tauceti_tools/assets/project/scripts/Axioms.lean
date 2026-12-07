@@ -9,6 +9,8 @@ user theorems. Ownership comes from each module's `constNames`, before the axiom
 uses merged constants. Reserved auxiliaries with no explicit source declaration are exempt.
 
 Every TauCeti declaration must depend only on `propext`, `Classical.choice`, and `Quot.sound`.
+Every deferred reference in a TauCeti Verso docstring (a name declared later in its module, see
+`DocReferences`) must resolve.
 This catches `sorry`/`admit`, native-decision axioms, and custom axioms, including private
 ones and dependencies reached through imports. Enumerating sources includes the empty
 root and orphan modules. `--duplicates-only` isolates the ownership fixtures.
@@ -415,6 +417,54 @@ def reportImportCollisions (modules : Array Name) : IO Nat := do
 
 end DuplicateDeclarations
 
+namespace DocReferences
+
+/-- A deferred check site, described as in `lake lint --builtin-lint`. -/
+def describeSite : Doc.DeferredCheckSite → String
+  | .decl n => s!"the docstring of `{n}`"
+  | .moduleDoc i => s!"module docstring #{i + 1}"
+
+/-- The source line of a deferred check's docstring, when the import carries it. -/
+def siteLine? (mod : Name) : Doc.DeferredCheckSite → CoreM (Option Nat)
+  | .decl n => return (← findDeclarationRanges? n).map (·.range.pos.line)
+  | .moduleDoc i => do
+    let some snippets := getVersoModuleDoc? (← getEnv) mod | return none
+    return snippets[i]?.map (·.declarationRange.pos.line)
+
+/-- Run the deferred checks that TauCeti's Verso docstrings recorded, such as references to
+declarations later in the same module. Lean elaborates a docstring before those declarations
+exist, so it records the reference instead of resolving it; `lake lint --builtin-lint` would
+resolve it later. This runs the same `Lean.Doc.DeferredCheck.run` on the environment the audit
+has already imported: no second import, and one pass over the recorded checks. Failures are
+rendered inside the callback, like every other imported name. -/
+def check (env : Environment) : IO UInt32 := do
+  let modules := env.allImportedModuleNames
+  let mut recorded := 0
+  for i in [:modules.size] do
+    if AxiomAudit.inAuditedLib modules[i]! then
+      recorded := recorded + (Doc.deferredCheckExt.getModuleEntries env i).size
+  let ctx : Core.Context := { fileName := "<doc-references>", fileMap := default }
+  let report : CoreM Nat := do
+    let failures ← Doc.DeferredCheck.run AxiomAudit.inAuditedLib
+    for (mod, c, msg) in failures do
+      let file := (System.mkFilePath (mod.components.map toString)).withExtension "lean"
+      let line := match ← siteLine? mod c.site with
+        | some l => s!":{l}"
+        | none => ""
+      let context := if c.sourceString.isEmpty then "" else s!" ({c.sourceString})"
+      IO.eprintln s!"{file}{line}: error: in {describeSite c.site}{context}: {← msg.toString}"
+    return failures.size
+  let (failed, _) ← report.toIO ctx { env }
+  if failed == 0 then
+    IO.println s!"doc-references: resolved {recorded} deferred docstring references in TauCeti \
+      modules."
+    return 0
+  IO.eprintln s!"doc-references: {failed} of {recorded} deferred docstring references do not \
+    resolve. Fix the name, or declare it before the docstring and use an ordinary role."
+  return 1
+
+end DocReferences
+
 namespace ShadowAudit
 
 /-- Data-only module inventory for the isolated shadow harness. Paths and imported names are
@@ -469,7 +519,8 @@ Byte integrity alone does not establish proof correctness.
 
 `withImportModules` keeps mmap-backed names alive through both checks and frees the
 regions before returning an exit code. Render every imported name inside the callback.
-The ownership and axiom checks both run and report, and the exit status fails if either fails.
+The ownership, axiom and docstring-reference checks all run and report, and the exit status
+fails if any fails.
 When the import itself fails on an incompatible duplicate, the metadata scan then reports every
 colliding declaration, not only the first; the axiom scan needs that environment, so it does not run.
 -/
@@ -487,8 +538,8 @@ def phase (name : String) : IO Unit := do
         file.putStr s!"{name}\t{timestamp.stdout.trimAscii}\n"
     catch _ => pure ()
 
-/-- Run ownership then axioms (both always, failing if either fails), or ownership alone with
-`--duplicates-only`.
+/-- Run ownership, axioms, then deferred docstring references (all always, failing if any fails),
+or ownership alone with `--duplicates-only`.
 The research-only `--shadow-inventory` prints the complete JSON module inventory and returns 0.
 `--shadow-snapshot` runs full ownership/axiom checks and emits JSON results per owner;
 `--shadow-incremental` does the same with the axiom scope from `AXIOMS_ONLY_MODULES`
@@ -529,7 +580,10 @@ def main (args : List String) : IO UInt32 := do
         let (audited, messages, _) ← Prod.fst <$> Core.CoreM.toIO (AxiomAudit.auditResults only)
           { fileName := "<axioms>", fileMap := default } { env }
         let axioms ← AxiomAudit.report only audited messages
-        return max ownership axioms) (trustLevel := 1024)
+        -- Docstring references are independent of both, so they run and report regardless.
+        phase "audit-doc-references"
+        let docs ← DocReferences.check env
+        return max (max ownership axioms) docs) (trustLevel := 1024)
   catch e =>
     IO.eprintln s!"audit-driver: {e}"
     -- `Lean.throwAlreadyImported`. The scan only adds diagnostics; the status stays a failure.

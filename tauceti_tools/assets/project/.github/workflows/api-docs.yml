@@ -195,6 +195,10 @@ jobs:
           # exact links for {name} and {lean} references, instead of through their Markdown export.
           # Markdown docstrings are unaffected, and doc-gen4 revisions without this mode ignore it.
           DOCGEN_VERSO_RENDER: native
+          # Show the signature of each linked declaration, Mathlib's included, and the type of each
+          # variable in a signature, on hover. Each page lists the signatures it links to once, and
+          # signatures.js applies them. doc-gen4 revisions without this mode use their default.
+          DOCGEN_LINK_HOVERS: table
           # The restore above placed what this needs, so do not reach for a remote cache.
           LAKE_NO_CACHE: "true"
         run: |

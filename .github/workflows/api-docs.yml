@@ -257,8 +257,13 @@ jobs:
         # the backstop.
         timeout-minutes: 270
         env:
-          # Give doc-gen4 more memory without doubling Lake's runtime worker count.
-          LEAN_NUM_THREADS: "8"
+          # Lake runs at most LEAN_NUM_THREADS jobs at once, so this caps how many doc-gen4
+          # `single` processes analyze modules in parallel. Each spends 2 to 4 s loading its
+          # imports, and a landing invalidates 30k to 45k TauCeti modules, so at 8 a run analyzes
+          # only about 30k modules in 255 minutes and the docs fall behind main. The Fleet docs
+          # guest has 32 vCPUs and 24 GiB, and 8 processes peaked at about 5.6 GB, so it runs 16.
+          # The 4-core hosted fallback keeps 8.
+          LEAN_NUM_THREADS: ${{ runner.environment == 'self-hosted' && '16' || '8' }}
           # Expanding large definition bodies into equations can exhaust memory.
           # Generate every declaration's signature and docstring without those equations.
           DISABLE_EQUATIONS: "1"
@@ -269,6 +274,10 @@ jobs:
           # exact links for {name} and {lean} references, instead of through their Markdown export.
           # Markdown docstrings are unaffected, and doc-gen4 revisions without this mode ignore it.
           DOCGEN_VERSO_RENDER: native
+          # Show the signature of each linked declaration, Mathlib's included, and the type of each
+          # variable in a signature, on hover. Each page lists the signatures it links to once, and
+          # signatures.js applies them. doc-gen4 revisions without this mode use their default.
+          DOCGEN_LINK_HOVERS: table
           # The restore above placed what this needs, so do not reach for a remote cache.
           LAKE_NO_CACHE: "true"
           # Lake restores each cached module with its own leantar, about one per CPU at once;
