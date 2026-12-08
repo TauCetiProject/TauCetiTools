@@ -1,6 +1,9 @@
 """Shared fixed-authority, bounded bors observation and exact batch validation."""
+import http.client
 import json
 import re
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -9,6 +12,19 @@ OBSERVATION_ROOT = "https://bors.taucetiproject.org/repositories/1/active-batche
 MAX_BYTES = 2 * 1024 * 1024
 ADMISSION_HEADER = "TauCeti-Admission"
 FROZEN_ADMISSION = "frozen-accepted-head/v1"
+# A busy queue can answer slowly or drop a connection; one such read must not fail a staging build.
+# Each attempt gets ATTEMPT_TIMEOUT seconds per socket operation, transient failures (connection
+# errors, timeouts, HTTP 5xx) are retried after RETRY_DELAYS, and no attempt starts or runs past
+# TOTAL_BUDGET seconds from the first.
+ATTEMPT_TIMEOUT = 20
+RETRY_DELAYS = (3, 8)
+TOTAL_BUDGET = 85
+
+
+def _transient(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code >= 500
+    return isinstance(error, (OSError, http.client.HTTPException))
 
 
 def sha(value):
@@ -31,7 +47,18 @@ def _observation(batch_id=None, branch="main", *, admission=False):
     request = urllib.request.Request(OBSERVATION_ROOT + "?" + urllib.parse.urlencode(query), headers={
         "Cache-Control": "no-cache", "User-Agent": "TauCetiBorsObservation/1.0"
     })
-    with urllib.request.urlopen(request, timeout=30) as response:
+    deadline = time.monotonic() + TOTAL_BUDGET
+    for delay in (*RETRY_DELAYS, None):
+        try:
+            return _fetch(request, branch, admission, min(ATTEMPT_TIMEOUT, deadline - time.monotonic()))
+        except Exception as error:
+            if delay is None or not _transient(error) or time.monotonic() + delay >= deadline:
+                raise
+        time.sleep(delay)
+
+
+def _fetch(request, branch, admission, timeout):
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         capability = None
         if admission:
             if response.geturl() != request.full_url:
