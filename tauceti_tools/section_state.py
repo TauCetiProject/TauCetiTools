@@ -520,7 +520,7 @@ def _judge(item, assessments, graph, revisions, history):
     overridden = [a for a in covering if before(a)]
     after = [a for a in covering if not before(a)]
 
-    _record_history(item, naming, assessments, graph, revisions, history)
+    _record_history(item, naming, assessments, graph, before, history)
 
     if rejects:
         return "none", set(), set(), {a["id"] for a in rejects}
@@ -599,16 +599,15 @@ def _conflicting(assessments, items, graph, revisions):
             for key in pair[0]["evidence"] | pair[1]["evidence"]}
 
 
-def _record_history(item, naming, assessments, graph, revisions, history):
+def _record_history(item, naming, assessments, graph, before, history):
     versions = set()
     if item.standing == "complete" and item.basis is not None:
         versions.add(item.basis)
-    versions |= {a["version"] for a in naming if a["verdict"] == "confirms"
-                 and revisions.at_or_before(item.material, a["revision"])}
+    versions |= {a["version"] for a in naming if a["verdict"] == "confirms" and before(a)}
     for version in versions - {graph.current}:
         refused = any(a["version"] == version and (
-            (a["verdict"] == "rejects" and item.key in a["evidence"])
-            or (a["verdict"] == "incomplete" and revisions.at_or_before(item.material, a["revision"])))
+            (a["verdict"] == "rejects" and item.key in a["evidence"] and before(a) is not False)
+            or (a["verdict"] == "incomplete" and before(a)))
             for a in assessments)
         if not refused:
             history.append(Completion(version[0], version[1], item.key, graph.carries(version)))
