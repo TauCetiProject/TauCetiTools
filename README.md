@@ -124,8 +124,10 @@ An assessment of the current text decides evidence recorded at an earlier text o
 `carried_texts(classifications, current)` returns the texts editorial changes carry to the
 current one, as `effective` reads them, for a consumer that selects records by text.
 A due section also names, in `due_evidence`, the evidence that made it due for the reported reason
-(for `conflicting-assessments`, everything a settling judgment must name), so an audit queue can
-judge those pieces and not the whole section.
+(for `conflicting-assessments`, a sufficient set: a later judgment at one revision naming all of it
+settles the conflict, and a narrower one may too when the earlier assessments it supersedes were
+the only ones disputing the rest), so an audit queue can judge those pieces and not the whole
+section.
 The result does not depend on the order of the records. Consumers call it and use its answer; they
 do not derive a section's state from the records themselves. The module docstring gives each
 record's fields.

@@ -7830,6 +7830,330 @@
     "due_evidence": [],
     "history": []
    }
+  },
+  {
+   "name": "assessment-conflict-overlapping-history-due",
+   "design": "Assessment (ruling): due_evidence for a conflict is a sufficient set to request, not a necessary one; a narrower later judgment that settles an earlier pair supersedes its assessments, ending their later disputes without naming that evidence",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "10",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "11",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "12",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "rejects",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       },
+       {
+        "kind": "marker",
+        "ref": "11"
+       }
+      ]
+     },
+     {
+      "id": "a3",
+      "verdict": "rejects",
+      "revision": "r4",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     },
+     {
+      "id": "a4",
+      "verdict": "rejects",
+      "revision": "r5",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     },
+     {
+      "id": "a5",
+      "verdict": "confirms",
+      "revision": "r6",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "11"
+       },
+       {
+        "kind": "marker",
+        "ref": "12"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4,
+     "r5": 5,
+     "r6": 6,
+     "r7": 7
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "conflicting-assessments",
+    "basis": [
+     "assessment:a5",
+     "marker:12"
+    ],
+    "due_evidence": [
+     "marker:10",
+     "marker:11",
+     "marker:12"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "assessment-conflict-overlapping-history-narrower-judgment-settles",
+   "design": "Assessment (ruling): due_evidence for a conflict is a sufficient set to request, not a necessary one; a narrower later judgment that settles an earlier pair supersedes its assessments, ending their later disputes without naming that evidence",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "10",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "11",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "12",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "rejects",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       },
+       {
+        "kind": "marker",
+        "ref": "11"
+       }
+      ]
+     },
+     {
+      "id": "a3",
+      "verdict": "rejects",
+      "revision": "r4",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     },
+     {
+      "id": "a4",
+      "verdict": "rejects",
+      "revision": "r5",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     },
+     {
+      "id": "a5",
+      "verdict": "confirms",
+      "revision": "r6",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "11"
+       },
+       {
+        "kind": "marker",
+        "ref": "12"
+       }
+      ]
+     },
+     {
+      "id": "a6",
+      "verdict": "confirms",
+      "revision": "r7",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "11"
+       }
+      ]
+     },
+     {
+      "id": "a7",
+      "verdict": "rejects",
+      "revision": "r7",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4,
+     "r5": 5,
+     "r6": 6,
+     "r7": 7
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a5",
+     "marker:12"
+    ],
+    "due_evidence": [],
+    "history": []
+   }
   }
  ]
 }

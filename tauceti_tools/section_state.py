@@ -85,14 +85,17 @@ reopen a dispute with an assessment the judgment at R settled, and an assessment
 superseded by a later judgment covering such a non-dispute. It still disputes assessments the
 judgment did not settle, and a later disagreement with R is a new dispute, settled in turn by a
 judgment after it. The section is due as ``conflicting-assessments`` while some disputing pair is
-unsettled and has neither assessment superseded. ``not-assessed`` disputes and settles nothing. The status is unchanged by this: the rejection or ``incomplete`` verdict still
+unsettled and has neither assessment superseded, so a judgment that settles an earlier pair also
+ends the disputes of the assessments it supersedes without naming their evidence. ``not-assessed`` disputes and settles nothing. The status is unchanged by this: the rejection or ``incomplete`` verdict still
 decides.
 
 Due evidence. ``due_evidence`` holds evidence keys in the form assessments name them
 (``marker:<ref>``, ``credit:<id>``, ``mark:<ref>``), for the reported reason only, and is empty when
 the section is not due. For ``conflicting-assessments`` it is the union of the evidence named by
-either assessment of every unsettled disputing pair, the set a later judgment must name to settle
-them all. For ``malformed-chain`` it is the unreadable chains themselves, as ``chain:<id>``, since
+either assessment of every unsettled disputing pair: a sufficient set to request, since a later
+judgment at one revision that names all of it settles them all, not a necessary one. A narrower
+judgment may also clear the conflict, when the earlier assessments it supersedes were the only ones
+disputing the rest. For ``malformed-chain`` it is the unreadable chains themselves, as ``chain:<id>``, since
 their credits cannot be read as evidence. For every other reason it is the evidence whose own state
 gives that reason: the live, expired or confirmed credits; the unreviewed or unknown-basis markers
 and marks; the evidence with material after an ``incomplete`` verdict's revision; the evidence
