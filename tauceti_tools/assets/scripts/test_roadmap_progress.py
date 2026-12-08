@@ -100,6 +100,69 @@ class Headings(unittest.TestCase):
         self.assertEqual(rp.layer_headings(text), ["L0 — the engine", "L1 — Montel"])
 
 
+def tag_anchor(n):
+    """A section tag's anchor: six characters, a digit first, a letter among the rest."""
+    return f'<a id="{2 + n % 8}k2qx{"bcdfghjkm"[n % 9]}"></a>'
+
+
+def tagged(readme):
+    """`readme` with a section tag glued to the end of every heading and after every bold label."""
+    out = []
+    for n, line in enumerate(readme.split("\n")):
+        if line.startswith("#"):
+            line += tag_anchor(n)
+        elif line.startswith("- **") and "**" in line[4:]:
+            end = line.index("**", 4) + 2
+            line = line[:end] + tag_anchor(n) + line[end:]
+        out.append(line)
+    return "\n".join(out)
+
+
+class SectionTags(unittest.TestCase):
+    def test_tags_change_neither_the_hash_nor_the_headings(self):
+        bullets = "# R\n\n- **Layer 0: the widget.** text\n- **Layer 1** more\n"
+        untitled = "# R\n\n## Layer 3\ntext\n### Layer 4: gadgets\n"
+        for readme in (README, bullets, untitled):
+            twin = tagged(readme)
+            self.assertNotEqual(twin, readme)
+            self.assertEqual(rp.strip_tags(twin), readme)
+            self.assertEqual(rp.readme_sha(twin), rp.sha256(readme))
+            self.assertEqual(rp.layer_headings_with_lines(twin), rp.layer_headings_with_lines(readme))
+        self.assertEqual([rp.layer_id(t) for t in rp.layer_headings(tagged(untitled))], ["Layer 3", "Layer 4"])
+        self.assertEqual(rp.readme_sha(README), rp.sha256(README))
+
+    def test_a_marker_made_before_the_tags_still_applies(self):
+        st = rp.parse_status(MARKER + STATUS)
+        twin = tagged(README)
+        self.assertEqual(rp.states_from_marker(st["coverage"], "Widgets", rp.layer_headings(twin), SHA,
+                                               rp.readme_sha(twin)),
+                         (["done", "partial", "untouched"], None))
+        # the raw hash of the tagged README is another README's: only the stripped text is the identity
+        states, why = rp.states_from_marker(st["coverage"], "Widgets", rp.layer_headings(twin), SHA, rp.sha256(twin))
+        self.assertIsNone(states)
+        self.assertIn("different README", why)
+
+    def test_only_the_tag_syntax_is_taken_out(self):
+        for anchor in ('<a id="old-heading-slug"></a>', '<a id="442288"></a>', '<a id="7K2QXM"></a>',
+                       '<a id="7k2qx"></a>', '<a id="7k2qxm">x</a>', '<a name="7k2qxm"></a>'):
+            text = f"### Layer 1: gadgets{anchor}\n"
+            self.assertEqual(rp.strip_tags(text), text)
+            self.assertNotEqual(rp.readme_sha(text), rp.readme_sha("### Layer 1: gadgets\n"))
+        self.assertEqual(rp.strip_tags('### Layer 1: gadgets<a id="7k2qxm"></a>\n'), "### Layer 1: gadgets\n")
+
+    def test_a_row_of_a_tagged_roadmap_is_its_untagged_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = []
+            for name, text in (("plain", README), ("tagged", tagged(README))):
+                d = pathlib.Path(tmp) / name / "Widgets"
+                d.mkdir(parents=True)
+                (d / "README.md").write_text(text, encoding="utf-8")
+                rows.append(rp.read_roadmap(d, "TauCetiRoadmap", {}))
+            for key in ("readme_sha", "layers", "layer_ids", "layer_lines", "title", "states"):
+                self.assertEqual(rows[0][key], rows[1][key], key)
+            self.assertEqual(rows[1]["readme_sha"], rp.sha256(README))
+
+
 class Status(unittest.TestCase):
     def test_glance_is_the_whole_wrapped_paragraph(self):
         st = rp.parse_status(STATUS)

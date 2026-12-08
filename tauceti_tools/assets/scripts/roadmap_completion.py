@@ -84,7 +84,7 @@ def assessment(readme, report, name):
         marker = (report["sub_coverage"].get(name) if "/" in name else report["coverage"])
         if marker is not None:
             found, why = progress.states_from_marker(
-                marker, name, titles, report["to_sha"], progress.sha256(readme))
+                marker, name, titles, report["to_sha"], progress.readme_sha(readme))
             if why == progress.DIFFERENT_README:
                 found, _ = progress.states_from_marker(
                     marker, name, titles, report["to_sha"], marker["readme_sha"])
