@@ -47,7 +47,8 @@ parsed by the code that owns its format. Any list may be absent.
 The result is a ``State``: ``status`` (``open``, ``in-flight``, ``provisional``, ``done`` or
 ``held``); ``unlocks_dependants``; ``due_for_audit`` with ``reason``, one of ``REASONS`` (the
 first in that order when several apply); ``basis``, the records that decided the result as
-``kind:id`` strings; and ``history``, completion recorded against fingerprints other than the
+``kind:id`` strings; ``due_evidence``, what the audit for that reason should judge (below); and
+``history``, completion recorded against fingerprints other than the
 current one, each marked ``carried`` when editorial changes lead from that text to the current
 one. The result does not depend on the order of any input list. Input that is not of this shape,
 or two records with one id and different contents, raise ``ValueError``.
@@ -70,6 +71,17 @@ known to be strictly after both of theirs, whatever its verdict; both assessment
 are then superseded and dispute nothing further. The section is due as ``conflicting-assessments``
 while some disputing pair has neither assessment superseded. ``not-assessed`` disputes and settles
 nothing. The status is unchanged by this: the rejection or ``incomplete`` verdict still decides.
+
+Due evidence. ``due_evidence`` holds evidence keys in the form assessments name them
+(``marker:<ref>``, ``credit:<id>``, ``mark:<ref>``), for the reported reason only, and is empty when
+the section is not due. For ``conflicting-assessments`` it is the union of the evidence named by
+either assessment of every unsettled disputing pair, the set a later assessment must name to settle
+them all. For ``malformed-chain`` it is the unreadable chains themselves, as ``chain:<id>``, since
+their credits cannot be read as evidence. For every other reason it is the evidence whose own state
+gives that reason: the live, expired or confirmed credits; the unreviewed or unknown-basis markers
+and marks; the evidence with material after an ``incomplete`` verdict's revision; the evidence
+completed against a text no editorial change carries to the current one, to be judged against the
+current text; and the evidence whose declarations changed or were removed.
 """
 
 from __future__ import annotations
@@ -118,11 +130,13 @@ class State:
     due_for_audit: bool
     reason: str | None
     basis: tuple[str, ...]
+    due_evidence: tuple[str, ...]
     history: tuple[Completion, ...]
 
     def as_dict(self) -> dict:
         out = asdict(self)
         out["basis"] = list(self.basis)
+        out["due_evidence"] = list(self.due_evidence)
         out["history"] = [asdict(c) for c in self.history]
         return out
 
@@ -420,19 +434,21 @@ def effective(spec, records) -> State:
     _apply_facts(items, _rows(records, "evidence"), revisions)
 
     found = {"count": set(), "hold": set(), "in-flight": set(), "due": set(), "none": set()}
-    decided, reasons, history = set(), set(), []
+    decided, history, due_evidence = set(), [], {}
     for item in items.values():
         kind, support, due, deciders = _judge(item, assessments, graph, revisions, history)
         found[kind] |= support
         decided |= deciders
-        reasons |= due
+        for reason in due:
+            due_evidence.setdefault(reason, set()).add(item.key)
     counted, holding, in_flight = found["count"], found["hold"], found["in-flight"]
 
     held = {key for key, version in malformed.items() if graph.carries(version)}
     if held:
-        reasons.add("malformed-chain")
-    if _conflicting(assessments, items, graph, revisions):
-        reasons.add("conflicting-assessments")
+        due_evidence["malformed-chain"] = held
+    disputed = _conflicting(assessments, items, graph, revisions)
+    if disputed:
+        due_evidence["conflicting-assessments"] = disputed
     earlier = {(c.fp_rule, c.fp) for c in history if not c.carried}
     if spec.archived:
         status, basis = "done", {"archived"}
@@ -447,10 +463,10 @@ def effective(spec, records) -> State:
     else:
         status, basis = "open", decided | found["due"] | graph.cuts_from(earlier)
     if spec.archived:
-        reasons = set()
-    reason = next((r for r in REASONS if r in reasons), None)
+        due_evidence = {}
+    reason = next((r for r in REASONS if r in due_evidence), None)
     return State(status, status == "done", reason is not None, reason, tuple(sorted(basis)),
-                 tuple(sorted(set(history))))
+                 tuple(sorted(due_evidence.get(reason, ()))), tuple(sorted(set(history))))
 
 
 def _judge(item, assessments, graph, revisions, history):
@@ -508,7 +524,7 @@ def _judge(item, assessments, graph, revisions, history):
 
 
 def _conflicting(assessments, items, graph, revisions):
-    """Whether a confirms and a rejects or incomplete verdict on shared evidence stand unsettled."""
+    """The evidence named by every unsettled pair of a confirms and a rejects or incomplete verdict."""
     decided = [a for a in assessments if a["verdict"] != "not-assessed" and graph.carries(a["version"])]
 
     def speaks(a, key):
@@ -527,7 +543,8 @@ def _conflicting(assessments, items, graph, revisions):
     for c, x in pairs:
         if any(s["evidence"] >= c["evidence"] | x["evidence"] and later(s, c) and later(s, x) for s in decided):
             superseded |= {c["id"], x["id"]}
-    return any(c["id"] not in superseded and x["id"] not in superseded for c, x in pairs)
+    return {key for c, x in pairs if c["id"] not in superseded and x["id"] not in superseded
+            for key in c["evidence"] | x["evidence"]}
 
 
 def _record_history(item, naming, assessments, graph, revisions, history):

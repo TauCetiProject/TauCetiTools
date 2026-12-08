@@ -65,6 +65,7 @@
     "basis": [
      "marker:8"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -122,6 +123,7 @@
     "basis": [
      "assessment:a1"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -200,6 +202,7 @@
     "basis": [
      "assessment:a1"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -269,6 +272,7 @@
     "basis": [
      "assessment:a1"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -331,6 +335,9 @@
      "assessment:a1",
      "credit:c2"
     ],
+    "due_evidence": [
+     "credit:c2"
+    ],
     "history": []
    }
   },
@@ -382,6 +389,9 @@
     "reason": "new-material",
     "basis": [
      "assessment:a1",
+     "marker:9"
+    ],
+    "due_evidence": [
      "marker:9"
     ],
     "history": []
@@ -451,6 +461,7 @@
      "assessment:a2",
      "marker:9"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -508,6 +519,7 @@
     "basis": [
      "marker:9"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -562,6 +574,9 @@
     "basis": [
      "marker:9"
     ],
+    "due_evidence": [
+     "marker:9"
+    ],
     "history": []
    }
   },
@@ -613,6 +628,7 @@
      "classification:e1",
      "marker:7"
     ],
+    "due_evidence": [],
     "history": [
      {
       "fp_rule": 1,
@@ -669,6 +685,9 @@
     "reason": "spec-changed",
     "basis": [
      "classification:s1",
+     "marker:7"
+    ],
+    "due_evidence": [
      "marker:7"
     ],
     "history": [
@@ -744,6 +763,9 @@
     "basis": [
      "credit:c1"
     ],
+    "due_evidence": [
+     "credit:c1"
+    ],
     "history": []
    }
   },
@@ -801,6 +823,7 @@
     "basis": [
      "marker:7"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -846,6 +869,10 @@
     "due_for_audit": true,
     "reason": "expired-credit",
     "basis": [
+     "credit:c1",
+     "credit:c2"
+    ],
+    "due_evidence": [
      "credit:c1",
      "credit:c2"
     ],
@@ -920,6 +947,9 @@
      "assessment:a1",
      "credit:c2"
     ],
+    "due_evidence": [
+     "credit:c1"
+    ],
     "history": []
    }
   },
@@ -961,6 +991,7 @@
     "basis": [
      "marker:7"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -999,6 +1030,9 @@
     "due_for_audit": true,
     "reason": "unreviewed-marker",
     "basis": [
+     "marker:7"
+    ],
+    "due_evidence": [
      "marker:7"
     ],
     "history": []
@@ -1040,6 +1074,7 @@
     "due_for_audit": false,
     "reason": null,
     "basis": [],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -1080,6 +1115,7 @@
     "basis": [
      "marker:7"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -1121,6 +1157,7 @@
     "basis": [
      "marker:7"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -1160,6 +1197,7 @@
     "due_for_audit": false,
     "reason": null,
     "basis": [],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -1203,6 +1241,7 @@
     "basis": [
      "marker:7"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -1246,6 +1285,9 @@
     "basis": [
      "marker:7"
     ],
+    "due_evidence": [
+     "marker:7"
+    ],
     "history": []
    }
   },
@@ -1283,6 +1325,9 @@
     "due_for_audit": true,
     "reason": "unknown-basis-marker",
     "basis": [
+     "marker:7"
+    ],
+    "due_evidence": [
      "marker:7"
     ],
     "history": []
@@ -1337,6 +1382,7 @@
      "marker:7",
      "migration:m1"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -1393,6 +1439,7 @@
      "assessment:a1",
      "marker:7"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -1456,6 +1503,9 @@
      "migration:m1",
      "migration:m2"
     ],
+    "due_evidence": [
+     "marker:7"
+    ],
     "history": []
    }
   },
@@ -1498,6 +1548,7 @@
      "mark:Alpha.1.1",
      "migration:m1"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -1537,6 +1588,7 @@
     "due_for_audit": false,
     "reason": null,
     "basis": [],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -1590,6 +1642,7 @@
      "assessment:a1",
      "mark:Alpha.1.1"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -1631,6 +1684,9 @@
     "due_for_audit": true,
     "reason": "unconfirmed-credit",
     "basis": [
+     "credit:c1"
+    ],
+    "due_evidence": [
      "credit:c1"
     ],
     "history": []
@@ -1678,6 +1734,9 @@
     "reason": "confirmed-credit",
     "basis": [
      "confirmation:k1",
+     "credit:c1"
+    ],
+    "due_evidence": [
      "credit:c1"
     ],
     "history": []
@@ -1751,6 +1810,7 @@
      "confirmation:k1",
      "credit:c1"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -1792,6 +1852,9 @@
     "due_for_audit": true,
     "reason": "expired-credit",
     "basis": [
+     "credit:c1"
+    ],
+    "due_evidence": [
      "credit:c1"
     ],
     "history": []
@@ -1838,6 +1901,7 @@
     "due_for_audit": false,
     "reason": null,
     "basis": [],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -1874,6 +1938,9 @@
     "due_for_audit": true,
     "reason": "malformed-chain",
     "basis": [
+     "chain:p1"
+    ],
+    "due_evidence": [
      "chain:p1"
     ],
     "history": []
@@ -1917,6 +1984,9 @@
     "due_for_audit": true,
     "reason": "malformed-chain",
     "basis": [
+     "chain:p1"
+    ],
+    "due_evidence": [
      "chain:p1"
     ],
     "history": []
@@ -1969,6 +2039,9 @@
     "basis": [
      "marker:7"
     ],
+    "due_evidence": [
+     "chain:p1"
+    ],
     "history": []
    }
   },
@@ -2020,6 +2093,9 @@
     "reason": "unconfirmed-credit",
     "basis": [
      "classification:e1",
+     "credit:c1"
+    ],
+    "due_evidence": [
      "credit:c1"
     ],
     "history": []
@@ -2081,6 +2157,9 @@
     "basis": [
      "classification:e1",
      "classification:e2",
+     "credit:c1"
+    ],
+    "due_evidence": [
      "credit:c1"
     ],
     "history": []
@@ -2155,6 +2234,10 @@
      "credit:c1",
      "credit:c2"
     ],
+    "due_evidence": [
+     "credit:c1",
+     "credit:c2"
+    ],
     "history": []
    }
   },
@@ -2220,6 +2303,10 @@
      "credit:c1",
      "credit:c2"
     ],
+    "due_evidence": [
+     "credit:c1",
+     "credit:c2"
+    ],
     "history": []
    }
   },
@@ -2270,6 +2357,7 @@
     "due_for_audit": false,
     "reason": null,
     "basis": [],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -2325,6 +2413,9 @@
     "basis": [
      "classification:e1",
      "confirmation:k1",
+     "credit:c1"
+    ],
+    "due_evidence": [
      "credit:c1"
     ],
     "history": [
@@ -2414,6 +2505,9 @@
     "basis": [
      "assessment:a2"
     ],
+    "due_evidence": [
+     "credit:c1"
+    ],
     "history": []
    }
   },
@@ -2485,6 +2579,9 @@
     "basis": [
      "assessment:a1"
     ],
+    "due_evidence": [
+     "marker:7"
+    ],
     "history": []
    }
   },
@@ -2546,6 +2643,7 @@
     "basis": [
      "assessment:a1"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -2610,6 +2708,9 @@
     "basis": [
      "marker:7"
     ],
+    "due_evidence": [
+     "marker:7"
+    ],
     "history": [
      {
       "fp_rule": 1,
@@ -2672,6 +2773,9 @@
      "assessment:a1",
      "credit:c1"
     ],
+    "due_evidence": [
+     "credit:c1"
+    ],
     "history": []
    }
   },
@@ -2731,6 +2835,7 @@
      "classification:e2",
      "marker:7"
     ],
+    "due_evidence": [],
     "history": [
      {
       "fp_rule": 1,
@@ -2794,6 +2899,9 @@
     "reason": "spec-changed",
     "basis": [
      "classification:s2",
+     "marker:7"
+    ],
+    "due_evidence": [
      "marker:7"
     ],
     "history": [
@@ -2861,6 +2969,9 @@
      "confirmation:k1",
      "credit:c1"
     ],
+    "due_evidence": [
+     "credit:c1"
+    ],
     "history": [
      {
       "fp_rule": 1,
@@ -2907,6 +3018,9 @@
     "due_for_audit": true,
     "reason": "spec-changed",
     "basis": [
+     "marker:7"
+    ],
+    "due_evidence": [
      "marker:7"
     ],
     "history": [
@@ -2973,6 +3087,9 @@
     "basis": [
      "classification:e1",
      "classification:s1",
+     "marker:7"
+    ],
+    "due_evidence": [
      "marker:7"
     ],
     "history": [
@@ -3048,6 +3165,7 @@
     "basis": [
      "assessment:a1"
     ],
+    "due_evidence": [],
     "history": [
      {
       "fp_rule": 1,
@@ -3104,6 +3222,9 @@
     "basis": [
      "marker:7"
     ],
+    "due_evidence": [
+     "marker:7"
+    ],
     "history": []
    }
   },
@@ -3157,6 +3278,9 @@
     "due_for_audit": true,
     "reason": "declaration-changed",
     "basis": [
+     "credit:c1"
+    ],
+    "due_evidence": [
      "credit:c1"
     ],
     "history": []
@@ -3225,6 +3349,7 @@
      "assessment:a1",
      "marker:7"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -3290,6 +3415,9 @@
     "basis": [
      "marker:7"
     ],
+    "due_evidence": [
+     "marker:7"
+    ],
     "history": []
    }
   },
@@ -3345,6 +3473,7 @@
     "basis": [
      "marker:7"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -3404,6 +3533,9 @@
     "basis": [
      "marker:8"
     ],
+    "due_evidence": [
+     "marker:7"
+    ],
     "history": []
    }
   },
@@ -3458,6 +3590,7 @@
     "basis": [
      "archived"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -3542,6 +3675,10 @@
     "reason": "conflicting-assessments",
     "basis": [
      "assessment:a1",
+     "marker:8"
+    ],
+    "due_evidence": [
+     "marker:7",
      "marker:8"
     ],
     "history": []
@@ -3649,6 +3786,7 @@
      "assessment:a3",
      "marker:8"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -3753,6 +3891,7 @@
      "assessment:a2",
      "assessment:a3"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -3853,6 +3992,10 @@
      "assessment:a1",
      "marker:8"
     ],
+    "due_evidence": [
+     "marker:7",
+     "marker:8"
+    ],
     "history": []
    }
   },
@@ -3923,6 +4066,9 @@
     "reason": "conflicting-assessments",
     "basis": [
      "assessment:a2"
+    ],
+    "due_evidence": [
+     "marker:7"
     ],
     "history": []
    }
@@ -4006,6 +4152,7 @@
      "assessment:a1",
      "marker:8"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -4092,6 +4239,7 @@
      "assessment:a1",
      "marker:7"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -4196,6 +4344,10 @@
      "assessment:a1",
      "marker:8"
     ],
+    "due_evidence": [
+     "marker:7",
+     "marker:8"
+    ],
     "history": []
    }
   },
@@ -4290,6 +4442,10 @@
     "basis": [
      "assessment:a1",
      "classification:e1",
+     "marker:8"
+    ],
+    "due_evidence": [
+     "marker:7",
      "marker:8"
     ],
     "history": [
@@ -4400,6 +4556,7 @@
      "marker:7",
      "marker:8"
     ],
+    "due_evidence": [],
     "history": [
      {
       "fp_rule": 1,
@@ -4479,6 +4636,7 @@
      "assessment:a2",
      "marker:9"
     ],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -4529,6 +4687,9 @@
      "classification:e1",
      "marker:7"
     ],
+    "due_evidence": [
+     "marker:7"
+    ],
     "history": []
    }
   },
@@ -4576,6 +4737,7 @@
     "due_for_audit": false,
     "reason": null,
     "basis": [],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -4634,6 +4796,9 @@
      "classification:e2",
      "marker:7"
     ],
+    "due_evidence": [
+     "marker:7"
+    ],
     "history": []
    }
   },
@@ -4688,6 +4853,7 @@
     "due_for_audit": false,
     "reason": null,
     "basis": [],
+    "due_evidence": [],
     "history": []
    }
   },
@@ -4737,6 +4903,9 @@
     "reason": "unreviewed-marker",
     "basis": [
      "classification:b1",
+     "marker:7"
+    ],
+    "due_evidence": [
      "marker:7"
     ],
     "history": []
@@ -4804,6 +4973,9 @@
      "credit:c1",
      "marker:7"
     ],
+    "due_evidence": [
+     "credit:c1"
+    ],
     "history": []
    }
   },
@@ -4854,6 +5026,583 @@
     "reason": "unknown-basis-marker",
     "basis": [
      "marker:7"
+    ],
+    "due_evidence": [
+     "marker:7"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "due-evidence-conflict-names-only-unsettled-pairs",
+   "design": "Due evidence: of two disputing pairs, the one a later assessment of all its evidence settled names nothing; untouched evidence is not due",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "8",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "9",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "rejects",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     },
+     {
+      "id": "a3",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "8"
+       }
+      ]
+     },
+     {
+      "id": "a4",
+      "verdict": "rejects",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "8"
+       }
+      ]
+     },
+     {
+      "id": "a5",
+      "verdict": "confirms",
+      "revision": "r4",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "8"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "conflicting-assessments",
+    "basis": [
+     "marker:9"
+    ],
+    "due_evidence": [
+     "marker:7"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "due-evidence-conflict-is-the-union-over-unsettled-pairs",
+   "design": "Due evidence: with several unsettled disputing pairs, an audit must name the evidence of every one of them to settle them all",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "8",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "9",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "rejects",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     },
+     {
+      "id": "a3",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "8"
+       }
+      ]
+     },
+     {
+      "id": "a4",
+      "verdict": "rejects",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "8"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "conflicting-assessments",
+    "basis": [
+     "marker:9"
+    ],
+    "due_evidence": [
+     "marker:7",
+     "marker:8"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "due-evidence-unreviewed-marker-beside-reviewed-one",
+   "design": "Due evidence: only the landing no reviewer compared with the whole section is due, though a reviewed landing already completes it",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "8",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "unreviewed-marker",
+    "basis": [
+     "marker:7"
+    ],
+    "due_evidence": [
+     "marker:8"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "due-evidence-unknown-basis-marker-beside-known-one",
+   "design": "Due evidence: only the marker whose authoring text is unknown is due, though a marker with a known basis already completes the section",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "8",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "unknown-basis-marker",
+    "basis": [
+     "marker:7"
+    ],
+    "due_evidence": [
+     "marker:8"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "due-evidence-new-material-is-the-later-landing",
+   "design": "Due evidence: an incomplete verdict at R overrides the landing at R; only the landing after R is new material to judge",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "9",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "incomplete",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": []
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "provisional",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "new-material",
+    "basis": [
+     "assessment:a1",
+     "marker:9"
+    ],
+    "due_evidence": [
+     "marker:9"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "due-evidence-spec-changed-beside-open-pull-request",
+   "design": "Due evidence: the landing completed against a text no editorial change carries to the current one is due, to be judged against the current text; an open pull request is not",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "reviewer": "reviewer-a",
+      "fp": "f1",
+      "fp_rule": 1
+     },
+     {
+      "ref": "8",
+      "landing": "open",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "in-flight",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "spec-changed",
+    "basis": [
+     "marker:8"
+    ],
+    "due_evidence": [
+     "marker:7"
+    ],
+    "history": [
+     {
+      "fp_rule": 1,
+      "fp": "f1",
+      "evidence": "marker:7",
+      "carried": false
+     }
+    ]
+   }
+  },
+  {
+   "name": "due-evidence-confirmed-credit-not-yet-assessed",
+   "design": "Due evidence: of two confirmed credits, only the one no assessment has covered is due",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "credit_chains": [
+     {
+      "id": "p1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "state": "confirmed",
+      "credits": [
+       {
+        "id": "c1",
+        "state": "confirmed",
+        "confirmations": [
+         "k1"
+        ]
+       },
+       {
+        "id": "c2",
+        "state": "confirmed",
+        "confirmations": [
+         "k2"
+        ]
+       }
+      ]
+     }
+    ],
+    "evidence": [
+     {
+      "kind": "credit",
+      "ref": "c2",
+      "material_revision": "r1"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "credit",
+        "ref": "c2"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "confirmed-credit",
+    "basis": [
+     "assessment:a1",
+     "confirmation:k1",
+     "confirmation:k2",
+     "credit:c1",
+     "credit:c2"
+    ],
+    "due_evidence": [
+     "credit:c1"
     ],
     "history": []
    }
