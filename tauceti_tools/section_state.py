@@ -428,6 +428,16 @@ def _migrations(rows):
     return out
 
 
+def carried_texts(classifications: list[dict], current: tuple[int, str]) -> frozenset[tuple[int, str]]:
+    """The texts ``(fp_rule, fp)`` that editorial changes carry to ``current``, ``current`` among
+    them, as ``effective`` reads ``classifications`` (one section's rows, in its shape)."""
+    if (not isinstance(current, tuple) or len(current) != 2
+            or isinstance(current[0], bool) or not isinstance(current[0], int)
+            or not isinstance(current[1], str) or not current[1]):
+        raise ValueError(f"current must be (fp_rule, fp): {current!r}")
+    return frozenset(_Graph(_rows({"classifications": classifications}, "classifications"), current).equivalent)
+
+
 def effective(spec, records) -> State:
     if isinstance(spec, dict):
         spec = Spec(_need(spec, "key", str), _need(spec, "fp", str), _need(spec, "fp_rule", int),

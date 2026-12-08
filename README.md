@@ -121,6 +121,8 @@ against confirmations of material it covered; while such a verdict and a confirm
 about the same evidence, the section is due as `conflicting-assessments`, until assessments at one
 later revision together name all the evidence the two name, whatever verdict each gives.
 An assessment of the current text decides evidence recorded at an earlier text of the same section.
+`carried_texts(classifications, current)` returns the texts editorial changes carry to the
+current one, as `effective` reads them, for a consumer that selects records by text.
 A due section also names, in `due_evidence`, the evidence that made it due for the reported reason
 (for `conflicting-assessments`, everything a settling judgment must name), so an audit queue can
 judge those pieces and not the whole section.

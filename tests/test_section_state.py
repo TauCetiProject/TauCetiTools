@@ -10,7 +10,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from tauceti_tools.section_state import Spec, effective
+from tauceti_tools.section_state import Spec, carried_texts, effective
 
 MODULE = Path(__file__).parents[1] / "tauceti_tools" / "section_state.py"
 VECTORS = json.loads((Path(__file__).parent / "fixtures" / "section_state_vectors.json").read_text())
@@ -99,6 +99,36 @@ class ContractVectors(unittest.TestCase):
         self.assertEqual(len(seen), MAX_ORDERS)
         spec = {"key": "Alpha.1.1", "fp": "f2", "fp_rule": 1}
         self.assertEqual({effective(spec, r).basis for r in seen}, {tuple(sorted(f"marker:{i}" for i in range(7)))})
+
+
+class CarriedTexts(unittest.TestCase):
+    def test_agrees_with_the_history_effective_marks_carried(self):
+        seen = set()
+        for case in VECTORS["cases"]:
+            rows = case["records"].get("classifications")
+            if not rows:
+                continue
+            spec = case["spec"]
+            current = (spec["fp_rule"], spec["fp"])
+            carried = carried_texts(rows, current)
+            with self.subTest(case["name"]):
+                self.assertIn(current, carried)
+                for completion in case["expected"]["history"]:
+                    text = (completion["fp_rule"], completion["fp"])
+                    self.assertEqual(text in carried, completion["carried"])
+                    seen.add(completion["carried"])
+        self.assertEqual(seen, {True, False})
+
+    def test_rows_and_text_of_the_wrong_shape_are_refused(self):
+        row = {"id": "c1", "kind": "editorial", "from_fp": "f1", "to_fp": "f2", "fp_rule": 1}
+        for rows, current in (
+            ([dict(row, kind="minor")], (1, "f2")),
+            ({"c1": row}, (1, "f2")),
+            ([row], ("1", "f2")),
+            ([row], (1, "")),
+        ):
+            with self.subTest(rows=rows, current=current), self.assertRaises(ValueError):
+                carried_texts(rows, current)
 
 
 class Inputs(unittest.TestCase):
