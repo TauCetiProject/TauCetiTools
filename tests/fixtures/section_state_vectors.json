@@ -5606,6 +5606,412 @@
     ],
     "history": []
    }
+  },
+  {
+   "name": "earlier-text-credit-baseline-is-spec-changed",
+   "design": "Changed specification: a credit confirmed at a text a strengthened step separates from the current one leaves the section open and due for judgment against the current text",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "credit_chains": [
+     {
+      "id": "p1",
+      "fp": "f1",
+      "fp_rule": 1,
+      "state": "confirmed",
+      "credits": [
+       {
+        "id": "c1",
+        "state": "confirmed",
+        "confirmations": [
+         "k1"
+        ]
+       }
+      ]
+     }
+    ],
+    "classifications": [
+     {
+      "id": "s1",
+      "kind": "strengthened",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "spec-changed",
+    "basis": [
+     "classification:s1",
+     "credit:c1"
+    ],
+    "due_evidence": [
+     "credit:c1"
+    ],
+    "history": [
+     {
+      "fp_rule": 1,
+      "fp": "f1",
+      "evidence": "credit:c1",
+      "carried": false
+     }
+    ]
+   }
+  },
+  {
+   "name": "earlier-text-credit-confirmed-against-current-text-is-done",
+   "design": "Changed specification: an assessment of the current text decides evidence recorded at an earlier text of the same section; a confirmation of material known to be present at its revision makes the section done",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "credit_chains": [
+     {
+      "id": "p1",
+      "fp": "f1",
+      "fp_rule": 1,
+      "state": "confirmed",
+      "credits": [
+       {
+        "id": "c1",
+        "state": "confirmed",
+        "confirmations": [
+         "k1"
+        ]
+       }
+      ]
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "evidence": [
+       {
+        "kind": "credit",
+        "ref": "c1"
+       }
+      ]
+     }
+    ],
+    "classifications": [
+     {
+      "id": "s1",
+      "kind": "strengthened",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "evidence": [
+     {
+      "kind": "credit",
+      "ref": "c1",
+      "material_revision": "r1"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a1",
+     "confirmation:k1",
+     "credit:c1"
+    ],
+    "due_evidence": [],
+    "history": [
+     {
+      "fp_rule": 1,
+      "fp": "f1",
+      "evidence": "credit:c1",
+      "carried": false
+     }
+    ]
+   }
+  },
+  {
+   "name": "earlier-text-credit-confirmation-without-material-revision-does-not-count",
+   "design": "Changed specification: a confirmation of the current text speaks only to evidence whose material is known to be at or before its revision; without that, the earlier-text credit stays due as spec-changed",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "credit_chains": [
+     {
+      "id": "p1",
+      "fp": "f1",
+      "fp_rule": 1,
+      "state": "confirmed",
+      "credits": [
+       {
+        "id": "c1",
+        "state": "confirmed",
+        "confirmations": [
+         "k1"
+        ]
+       }
+      ]
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "evidence": [
+       {
+        "kind": "credit",
+        "ref": "c1"
+       }
+      ]
+     }
+    ],
+    "classifications": [
+     {
+      "id": "s1",
+      "kind": "strengthened",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "spec-changed",
+    "basis": [
+     "classification:s1",
+     "credit:c1"
+    ],
+    "due_evidence": [
+     "credit:c1"
+    ],
+    "history": [
+     {
+      "fp_rule": 1,
+      "fp": "f1",
+      "evidence": "credit:c1",
+      "carried": false
+     }
+    ]
+   }
+  },
+  {
+   "name": "earlier-text-credit-rejected-against-current-text",
+   "design": "Changed specification: a rejection by an assessment of the current text decides the earlier-text credit; the section is open and not due for it, and the completion at the earlier text stays in history",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "credit_chains": [
+     {
+      "id": "p1",
+      "fp": "f1",
+      "fp_rule": 1,
+      "state": "confirmed",
+      "credits": [
+       {
+        "id": "c1",
+        "state": "confirmed",
+        "confirmations": [
+         "k1"
+        ]
+       }
+      ]
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "rejects",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "evidence": [
+       {
+        "kind": "credit",
+        "ref": "c1"
+       }
+      ]
+     }
+    ],
+    "classifications": [
+     {
+      "id": "s1",
+      "kind": "strengthened",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "evidence": [
+     {
+      "kind": "credit",
+      "ref": "c1",
+      "material_revision": "r1"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a1",
+     "classification:s1"
+    ],
+    "due_evidence": [],
+    "history": [
+     {
+      "fp_rule": 1,
+      "fp": "f1",
+      "evidence": "credit:c1",
+      "carried": false
+     }
+    ]
+   }
+  },
+  {
+   "name": "earlier-text-credit-incomplete-against-current-text",
+   "design": "Changed specification: an incomplete verdict on the current text covers the earlier-text credit's material; the section is open and not due until new material lands",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "credit_chains": [
+     {
+      "id": "p1",
+      "fp": "f1",
+      "fp_rule": 1,
+      "state": "confirmed",
+      "credits": [
+       {
+        "id": "c1",
+        "state": "confirmed",
+        "confirmations": [
+         "k1"
+        ]
+       }
+      ]
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "incomplete",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "evidence": [
+       {
+        "kind": "credit",
+        "ref": "c1"
+       }
+      ]
+     }
+    ],
+    "classifications": [
+     {
+      "id": "s1",
+      "kind": "strengthened",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "evidence": [
+     {
+      "kind": "credit",
+      "ref": "c1",
+      "material_revision": "r1"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a1",
+     "classification:s1"
+    ],
+    "due_evidence": [],
+    "history": [
+     {
+      "fp_rule": 1,
+      "fp": "f1",
+      "evidence": "credit:c1",
+      "carried": false
+     }
+    ]
+   }
   }
  ]
 }

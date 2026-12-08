@@ -31,7 +31,8 @@ parsed by the code that owns its format. Any list may be absent.
   ``not-assessed``), ``evidence`` (``[{kind, ref}]``, kind ``marker``, ``credit`` or ``mark``),
   ``revision`` (R), ``fp``, ``fp_rule``; ``independent`` is accepted and does not change the result.
   A rejection of a piece of evidence stands whatever other assessments say of it, and an
-  ``incomplete`` verdict at R stands against any confirmation of material present at R.
+  ``incomplete`` verdict at R stands against any confirmation of material present at R. An
+  assessment of the current text decides evidence recorded at an earlier text of the same section.
 - ``classifications``: fingerprint changes: ``id``, ``kind`` (``editorial`` or ``strengthened``),
   ``from_fp``, ``to_fp`` and either ``fp_rule`` or ``from_rule`` and ``to_rule``. A bulk entry for a
   whole roadmap is passed as one record per section it covers.

@@ -118,6 +118,7 @@ texts share one credit expiry window. A rejection stands, and so does an `incomp
 against confirmations of material it covered; while such a verdict and a confirmation disagree
 about the same evidence, the section is due as `conflicting-assessments`, until a later assessment
 names all the evidence the two name.
+An assessment of the current text decides evidence recorded at an earlier text of the same section.
 A due section also names, in `due_evidence`, the evidence that made it due for the reported reason
 (for `conflicting-assessments`, everything a settling assessment must name), so an audit queue can
 judge those pieces and not the whole section.
