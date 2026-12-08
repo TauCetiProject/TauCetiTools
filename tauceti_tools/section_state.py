@@ -19,6 +19,8 @@ parsed by the code that owns its format. Any list may be absent.
   and ``fp_rule`` (the text the author worked against), optional ``recovered`` (``{fp, fp_rule}``
   at the recovered authoring revision of a marker that records none), optional ``reviewer`` (the
   reviewer who compared the landing with the whole section), optional ``revision`` (where it landed).
+  A marker recorded against a text that editorial changes carry to the current one counts as a
+  marker for the current text; a recovered fingerprint must equal the current one.
 - ``credit_chains``: one per section-and-fingerprint pair: ``id``, ``fp``, ``fp_rule``, ``state``
   (``none``, ``live``, ``confirmed``, ``expired``, ``withdrawn`` or ``malformed``) and ``credits``,
   each with ``id``, ``state`` (``live``, ``confirmed``, ``expired``, ``unconfirmed`` or
@@ -28,6 +30,8 @@ parsed by the code that owns its format. Any list may be absent.
 - ``assessments``: ``id``, ``verdict`` (``confirms``, ``rejects``, ``incomplete`` or
   ``not-assessed``), ``evidence`` (``[{kind, ref}]``, kind ``marker``, ``credit`` or ``mark``),
   ``revision`` (R), ``fp``, ``fp_rule``; ``independent`` is accepted and does not change the result.
+  A rejection of a piece of evidence stands whatever other assessments say of it, and an
+  ``incomplete`` verdict at R stands against any confirmation of material present at R.
 - ``classifications``: fingerprint changes: ``id``, ``kind`` (``editorial`` or ``strengthened``),
   ``from_fp``, ``to_fp`` and either ``fp_rule`` or ``from_rule`` and ``to_rule``. A bulk entry for a
   whole roadmap is passed as one record per section it covers.
@@ -49,12 +53,23 @@ one. The result does not depend on the order of any input list. Input that is no
 or two records with one id and different contents, raise ``ValueError``.
 
 The reasons: ``malformed-chain`` (a credit chain that cannot be read, or whose pair state its
-credits do not give), ``unconfirmed-credit`` (a live credit), ``expired-credit`` (an expired
-credit, or one recorded after its window), ``unreviewed-marker`` (a full landing with a known
-basis and no reviewer named), ``unknown-basis-marker``, ``new-material`` (evidence including
+credits do not give), ``conflicting-assessments`` (below), ``unconfirmed-credit`` (a live
+credit), ``expired-credit`` (an expired credit, or one recorded after its window),
+``unreviewed-marker`` (a full landing with a known basis and no reviewer named), ``unknown-basis-marker``, ``new-material`` (evidence including
 material landed after an ``incomplete`` verdict's revision), ``spec-changed`` (completion against
 a text no editorial change carries to the current one), ``declaration-changed`` and
 ``confirmed-credit`` (a confirmed credit no assessment has covered yet).
+
+Conflicting assessments. Only assessments of the current text, or of a text editorial changes
+carry to it, take part. A ``confirms`` and a ``rejects`` or ``incomplete`` dispute each other when
+some piece of evidence both name is one both speak to: a confirmation speaks to evidence whose
+material is known to be at or before its revision, the other verdicts to evidence whose material
+is not known to be after theirs. A disputing pair is settled when another assessment with a verdict
+other than ``not-assessed`` names every piece of evidence either of the two names, at a revision
+known to be strictly after both of theirs, whatever its verdict; both assessments of a settled pair
+are then superseded and dispute nothing further. The section is due as ``conflicting-assessments``
+while some disputing pair has neither assessment superseded. ``not-assessed`` disputes and settles
+nothing. The status is unchanged by this: the rejection or ``incomplete`` verdict still decides.
 """
 
 from __future__ import annotations
@@ -64,6 +79,7 @@ from dataclasses import asdict, dataclass
 STATUSES = ("open", "in-flight", "provisional", "done", "held")
 REASONS = (
     "malformed-chain",
+    "conflicting-assessments",
     "unconfirmed-credit",
     "expired-credit",
     "unreviewed-marker",
@@ -415,6 +431,8 @@ def effective(spec, records) -> State:
     held = {key for key, version in malformed.items() if graph.carries(version)}
     if held:
         reasons.add("malformed-chain")
+    if _conflicting(assessments, items, graph, revisions):
+        reasons.add("conflicting-assessments")
     earlier = {(c.fp_rule, c.fp) for c in history if not c.carried}
     if spec.archived:
         status, basis = "done", {"archived"}
@@ -470,12 +488,11 @@ def _judge(item, assessments, graph, revisions, history):
         outcome, reason = "count", None
     elif item.standing == "complete" and graph.carries(item.basis):
         outcome, support, reason = "count", item.support | graph.path(item.basis), item.reason
-    elif item.standing == "provisional" and (item.basis == graph.current or (
-            item.key.startswith("credit:") and graph.carries(item.basis))):
+    elif item.standing == "provisional" and graph.carries(item.basis):
         outcome, support, reason = "hold", item.support | graph.path(item.basis), item.reason
     elif item.standing == "unknown":
         outcome, support, reason = "hold", set(item.support), item.reason
-    elif item.standing in ("provisional", "lapsed") and graph.carries(item.basis):
+    elif item.standing == "lapsed" and graph.carries(item.basis):
         outcome, support, reason = "due", due, item.reason
     elif item.standing == "complete":
         outcome, support, reason = "due", due, "spec-changed"
@@ -483,14 +500,34 @@ def _judge(item, assessments, graph, revisions, history):
         outcome, support, reason = "none", set(), None
 
     deciders = {a["id"] for a in overridden}
-    if overridden and confirms:
-        # Two assessments of the same material disagree; the verdict stands and the section is due.
-        return "due", due | deciders | {a["id"] for a in confirms}, {item.reason or "unknown-basis-marker"}, deciders
     if overridden:
         return "none", set(), set(), deciders
     if after and not confirms and outcome in ("count", "hold"):
         return "hold", support | {a["id"] for a in after}, {reason, "new-material"} - {None}, set()
     return outcome, support, {reason} - {None}, set()
+
+
+def _conflicting(assessments, items, graph, revisions):
+    """Whether a confirms and a rejects or incomplete verdict on shared evidence stand unsettled."""
+    decided = [a for a in assessments if a["verdict"] != "not-assessed" and graph.carries(a["version"])]
+
+    def speaks(a, key):
+        item = items.get(key)
+        known = revisions.at_or_before(item.material if item else None, a["revision"])
+        return known is True if a["verdict"] == "confirms" else known is not False
+
+    def later(s, a):
+        return bool(revisions.at_or_before(a["revision"], s["revision"])) and not revisions.at_or_before(
+            s["revision"], a["revision"])
+
+    pairs = [(c, x) for c in decided if c["verdict"] == "confirms"
+             for x in decided if x["verdict"] != "confirms"
+             and any(speaks(c, key) and speaks(x, key) for key in c["evidence"] & x["evidence"])]
+    superseded = set()
+    for c, x in pairs:
+        if any(s["evidence"] >= c["evidence"] | x["evidence"] and later(s, c) and later(s, x) for s in decided):
+            superseded |= {c["id"], x["id"]}
+    return any(c["id"] not in superseded and x["id"] not in superseded for c, x in pairs)
 
 
 def _record_history(item, naming, assessments, graph, revisions, history):

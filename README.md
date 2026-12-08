@@ -110,10 +110,14 @@ classifications, reviewed migrations of old marks, and per-evidence facts (the r
 was all present at, whether its declarations still say the same thing). `effective(spec, records)`
 returns a `State` with the status, whether dependants are unlocked, whether the section is due for
 audit and why, the records that decided it, and completion recorded against earlier fingerprints.
-The reasons are the audit queue's, in its order: `malformed-chain`, `unconfirmed-credit`,
-`expired-credit`, `unreviewed-marker`, `unknown-basis-marker`, `new-material`, `spec-changed`,
-`declaration-changed`, `confirmed-credit`. A live credit holds the section across editorial
-fingerprint changes, and those texts share one expiry window.
+The reasons are the audit queue's, in its order, exported as `REASONS`: `malformed-chain`,
+`conflicting-assessments`, `unconfirmed-credit`, `expired-credit`, `unreviewed-marker`,
+`unknown-basis-marker`, `new-material`, `spec-changed`, `declaration-changed`, `confirmed-credit`.
+A live credit or a target marker holds the section across editorial fingerprint changes, and those
+texts share one credit expiry window. A rejection stands, and so does an `incomplete` verdict
+against confirmations of material it covered; while such a verdict and a confirmation disagree
+about the same evidence, the section is due as `conflicting-assessments`, until a later assessment
+names all the evidence the two name.
 The result does not depend on the order of the records. Consumers call it and use its answer; they
 do not derive a section's state from the records themselves. The module docstring gives each
 record's fields.

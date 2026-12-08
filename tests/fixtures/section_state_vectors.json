@@ -2339,7 +2339,7 @@
   },
   {
    "name": "credit-rejected-beats-confirmation",
-   "design": "Assessment: rejections persist",
+   "design": "Assessment: rejections persist; the unsettled disagreement with the earlier confirmation is due as conflicting-assessments",
    "spec": {
     "key": "Alpha.1.1",
     "fp": "f2",
@@ -2409,8 +2409,8 @@
    "expected": {
     "status": "open",
     "unlocks_dependants": false,
-    "due_for_audit": false,
-    "reason": null,
+    "due_for_audit": true,
+    "reason": "conflicting-assessments",
     "basis": [
      "assessment:a2"
     ],
@@ -2419,7 +2419,7 @@
   },
   {
    "name": "assessment-contradicting-confirmation-of-pre-R-material",
-   "design": "Assessment: a confirmation whose evidence was all present at R does not change the verdict",
+   "design": "Assessment: a confirmation whose evidence was all present at R does not change the verdict; the two verdicts disagree about the same evidence, so the section is due as conflicting-assessments",
    "spec": {
     "key": "Alpha.1.1",
     "fp": "f2",
@@ -2481,11 +2481,9 @@
     "status": "open",
     "unlocks_dependants": false,
     "due_for_audit": true,
-    "reason": "unknown-basis-marker",
+    "reason": "conflicting-assessments",
     "basis": [
-     "assessment:a1",
-     "assessment:a2",
-     "marker:7"
+     "assessment:a1"
     ],
     "history": []
    }
@@ -3459,6 +3457,1403 @@
     "reason": null,
     "basis": [
      "archived"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "assessment-conflict-present",
+   "design": "Assessment (ruling): verdicts that disagree about the same evidence make the section due as conflicting-assessments; the rejection still removes that evidence",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "8",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       },
+       {
+        "kind": "marker",
+        "ref": "8"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "rejects",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "conflicting-assessments",
+    "basis": [
+     "assessment:a1",
+     "marker:8"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "assessment-conflict-settled-by-later-confirms",
+   "design": "Assessment (ruling): verdicts that disagree about the same evidence make the section due as conflicting-assessments; a later confirmation over the union settles it, and the rejection still stands",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "8",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       },
+       {
+        "kind": "marker",
+        "ref": "8"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "rejects",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     },
+     {
+      "id": "a3",
+      "verdict": "confirms",
+      "revision": "r4",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       },
+       {
+        "kind": "marker",
+        "ref": "8"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a1",
+     "assessment:a3",
+     "marker:8"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "assessment-conflict-settled-by-later-rejects",
+   "design": "Assessment (ruling): verdicts that disagree about the same evidence make the section due as conflicting-assessments; a later rejection over the union settles it",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "8",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       },
+       {
+        "kind": "marker",
+        "ref": "8"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "rejects",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     },
+     {
+      "id": "a3",
+      "verdict": "rejects",
+      "revision": "r4",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       },
+       {
+        "kind": "marker",
+        "ref": "8"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a2",
+     "assessment:a3"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "assessment-conflict-later-assessment-of-part-does-not-settle",
+   "design": "Assessment (ruling): verdicts that disagree about the same evidence make the section due as conflicting-assessments; a later assessment that leaves out disputed evidence does not settle it",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "8",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       },
+       {
+        "kind": "marker",
+        "ref": "8"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "rejects",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     },
+     {
+      "id": "a3",
+      "verdict": "confirms",
+      "revision": "r4",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "conflicting-assessments",
+    "basis": [
+     "assessment:a1",
+     "marker:8"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "assessment-conflict-confirms-and-incomplete-at-one-revision",
+   "design": "Assessment (ruling): verdicts that disagree about the same evidence make the section due as conflicting-assessments; the incomplete verdict keeps the section open",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "incomplete",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "conflicting-assessments",
+    "basis": [
+     "assessment:a2"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "assessment-differ-on-disjoint-evidence-no-conflict",
+   "design": "Assessment (ruling): verdicts that disagree about the same evidence make the section due as conflicting-assessments; verdicts on disjoint evidence do not conflict",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "8",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "8"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "rejects",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a1",
+     "marker:8"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "assessment-not-assessed-never-conflicts",
+   "design": "Assessment (ruling): verdicts that disagree about the same evidence make the section due as conflicting-assessments; not assessed neither accepts nor rejects, so it conflicts with nothing",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "not-assessed",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     },
+     {
+      "id": "a3",
+      "verdict": "not-assessed",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a1",
+     "marker:7"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "assessment-not-assessed-does-not-settle-a-conflict",
+   "design": "Assessment (ruling): verdicts that disagree about the same evidence make the section due as conflicting-assessments; not assessed goes neither way, so it settles nothing",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "8",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       },
+       {
+        "kind": "marker",
+        "ref": "8"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "rejects",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     },
+     {
+      "id": "a3",
+      "verdict": "not-assessed",
+      "revision": "r4",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       },
+       {
+        "kind": "marker",
+        "ref": "8"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "conflicting-assessments",
+    "basis": [
+     "assessment:a1",
+     "marker:8"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "assessment-conflict-at-editorial-predecessor-applies",
+   "design": "Assessment (ruling): verdicts that disagree about the same evidence make the section due as conflicting-assessments; assessments at a text an editorial change carries to the current one count",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "8",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f1",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       },
+       {
+        "kind": "marker",
+        "ref": "8"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "rejects",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     }
+    ],
+    "classifications": [
+     {
+      "id": "e1",
+      "kind": "editorial",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "conflicting-assessments",
+    "basis": [
+     "assessment:a1",
+     "classification:e1",
+     "marker:8"
+    ],
+    "history": [
+     {
+      "fp_rule": 1,
+      "fp": "f1",
+      "evidence": "marker:7",
+      "carried": true
+     },
+     {
+      "fp_rule": 1,
+      "fp": "f1",
+      "evidence": "marker:8",
+      "carried": true
+     }
+    ]
+   }
+  },
+  {
+   "name": "assessment-conflict-at-strengthened-away-text-does-not-apply",
+   "design": "Assessment (ruling): verdicts that disagree about the same evidence make the section due as conflicting-assessments; assessments of a text a strengthened change left behind do not",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "8",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f1",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       },
+       {
+        "kind": "marker",
+        "ref": "8"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "rejects",
+      "revision": "r3",
+      "fp": "f1",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     }
+    ],
+    "classifications": [
+     {
+      "id": "s1",
+      "kind": "strengthened",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "marker:7",
+     "marker:8"
+    ],
+    "history": [
+     {
+      "fp_rule": 1,
+      "fp": "f1",
+      "evidence": "marker:8",
+      "carried": false
+     }
+    ]
+   }
+  },
+  {
+   "name": "assessment-before-landing-does-not-conflict",
+   "design": "Assessment (ruling): verdicts that disagree about the same evidence make the section due as conflicting-assessments; an assessment from before a landing says nothing about it, so it disputes nothing",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "9",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "rejects",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "9"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "confirms",
+      "revision": "r4",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "9"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a2",
+     "marker:9"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "marker-unreviewed-at-editorial-predecessor-holds",
+   "design": "Fingerprint change (ruling): a target marker holds the section across editorial changes, as a live credit does",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f1",
+      "fp_rule": 1
+     }
+    ],
+    "classifications": [
+     {
+      "id": "e1",
+      "kind": "editorial",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "provisional",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "unreviewed-marker",
+    "basis": [
+     "classification:e1",
+     "marker:7"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "marker-unreviewed-behind-strengthened-step-does-not-hold",
+   "design": "Fingerprint change (ruling): a target marker holds the section across editorial changes, as a live credit does; a strengthened change breaks the chain",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f1",
+      "fp_rule": 1
+     }
+    ],
+    "classifications": [
+     {
+      "id": "s1",
+      "kind": "strengthened",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [],
+    "history": []
+   }
+  },
+  {
+   "name": "marker-unreviewed-carried-over-two-editorial-steps",
+   "design": "Fingerprint change (ruling): a target marker holds the section across editorial changes, as a live credit does; over a chain of editorial changes",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f0",
+      "fp_rule": 1
+     }
+    ],
+    "classifications": [
+     {
+      "id": "e1",
+      "kind": "editorial",
+      "from_fp": "f0",
+      "to_fp": "f1",
+      "fp_rule": 1
+     },
+     {
+      "id": "e2",
+      "kind": "editorial",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "provisional",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "unreviewed-marker",
+    "basis": [
+     "classification:e1",
+     "classification:e2",
+     "marker:7"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "marker-unreviewed-chain-broken-by-strengthened-step",
+   "design": "Fingerprint change (ruling): a target marker holds the section across editorial changes, as a live credit does; a strengthened change anywhere on the chain breaks it",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f0",
+      "fp_rule": 1
+     }
+    ],
+    "classifications": [
+     {
+      "id": "e1",
+      "kind": "editorial",
+      "from_fp": "f0",
+      "to_fp": "f1",
+      "fp_rule": 1
+     },
+     {
+      "id": "s1",
+      "kind": "strengthened",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [],
+    "history": []
+   }
+  },
+  {
+   "name": "marker-unreviewed-bulk-editorial-classification",
+   "design": "Fingerprint change (ruling): a target marker holds the section across editorial changes, as a live credit does; a roadmap-level editorial classification carries it too",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f1",
+      "fp_rule": 1
+     }
+    ],
+    "classifications": [
+     {
+      "id": "b1",
+      "kind": "editorial",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1,
+      "scope": "roadmap"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "provisional",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "unreviewed-marker",
+    "basis": [
+     "classification:b1",
+     "marker:7"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "marker-and-credit-across-editorial-change",
+   "design": "Fingerprint change (ruling): a target marker holds the section across editorial changes, as a live credit does; beside a live credit at the same earlier text",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f1",
+      "fp_rule": 1
+     }
+    ],
+    "credit_chains": [
+     {
+      "id": "p1",
+      "fp": "f1",
+      "fp_rule": 1,
+      "state": "live",
+      "credits": [
+       {
+        "id": "c1",
+        "state": "live"
+       }
+      ]
+     }
+    ],
+    "classifications": [
+     {
+      "id": "e1",
+      "kind": "editorial",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "provisional",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "unconfirmed-credit",
+    "basis": [
+     "classification:e1",
+     "credit:c1",
+     "marker:7"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "marker-recovered-basis-at-editorial-predecessor-stays-unknown",
+   "design": "Fingerprint change (ruling): a target marker holds the section across editorial changes, as a live credit does; a marker that records no fingerprint is not carried by a recovered one",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "recovered": {
+       "fp": "f1",
+       "fp_rule": 1
+      }
+     }
+    ],
+    "classifications": [
+     {
+      "id": "e1",
+      "kind": "editorial",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "provisional",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "unknown-basis-marker",
+    "basis": [
+     "marker:7"
     ],
     "history": []
    }
