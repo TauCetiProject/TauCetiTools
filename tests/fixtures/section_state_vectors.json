@@ -6680,6 +6680,1156 @@
     ],
     "history": []
    }
+  },
+  {
+   "name": "assessment-conflict-settled-by-mixed-judgment-at-one-revision",
+   "design": "Assessment (ruling): a later judgment at one revision settles a dispute when, across its records, it names every piece of evidence the disputing pair names; a complete re-audit written as a confirmation of the sufficient evidence and a rejection of the rest settles the dispute that queued it, and its rejection does not reopen a dispute with the confirmation it settled",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "10",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "11",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       },
+       {
+        "kind": "marker",
+        "ref": "11"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "rejects",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     },
+     {
+      "id": "a3",
+      "verdict": "confirms",
+      "revision": "r4",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "11"
+       }
+      ]
+     },
+     {
+      "id": "a4",
+      "verdict": "rejects",
+      "revision": "r4",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4,
+     "r5": 5,
+     "r6": 6
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a1",
+     "assessment:a3",
+     "marker:11"
+    ],
+    "due_evidence": [],
+    "history": []
+   }
+  },
+  {
+   "name": "assessment-conflict-mixed-judgment-repeated-stays-settled",
+   "design": "Assessment (ruling): a later judgment at one revision settles a dispute when, across its records, it names every piece of evidence the disputing pair names; repeating the same mixed judgment at a later revision leaves the section settled",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "10",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "11",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       },
+       {
+        "kind": "marker",
+        "ref": "11"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "rejects",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     },
+     {
+      "id": "a3",
+      "verdict": "confirms",
+      "revision": "r4",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "11"
+       }
+      ]
+     },
+     {
+      "id": "a4",
+      "verdict": "rejects",
+      "revision": "r4",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     },
+     {
+      "id": "a5",
+      "verdict": "confirms",
+      "revision": "r5",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "11"
+       }
+      ]
+     },
+     {
+      "id": "a6",
+      "verdict": "rejects",
+      "revision": "r5",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4,
+     "r5": 5,
+     "r6": 6
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a1",
+     "assessment:a3",
+     "assessment:a5",
+     "marker:11"
+    ],
+    "due_evidence": [],
+    "history": []
+   }
+  },
+  {
+   "name": "assessment-conflict-mixed-judgment-of-part-does-not-settle",
+   "design": "Assessment (ruling): a later judgment at one revision settles a dispute when, across its records, it names every piece of evidence the disputing pair names; a later judgment that leaves out disputed evidence does not settle the dispute",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "10",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "11",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       },
+       {
+        "kind": "marker",
+        "ref": "11"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "rejects",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     },
+     {
+      "id": "a3",
+      "verdict": "confirms",
+      "revision": "r4",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "11"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4,
+     "r5": 5,
+     "r6": 6
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "conflicting-assessments",
+    "basis": [
+     "assessment:a1",
+     "assessment:a3",
+     "marker:11"
+    ],
+    "due_evidence": [
+     "marker:10",
+     "marker:11"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "assessment-conflict-mixed-halves-at-two-revisions-do-not-settle",
+   "design": "Assessment (ruling): a later judgment at one revision settles a dispute when, across its records, it names every piece of evidence the disputing pair names; records at different later revisions are not one judgment and do not combine",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "10",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "11",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       },
+       {
+        "kind": "marker",
+        "ref": "11"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "rejects",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     },
+     {
+      "id": "a3",
+      "verdict": "confirms",
+      "revision": "r4",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "11"
+       }
+      ]
+     },
+     {
+      "id": "a4",
+      "verdict": "rejects",
+      "revision": "r5",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4,
+     "r5": 5,
+     "r6": 6
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "conflicting-assessments",
+    "basis": [
+     "assessment:a1",
+     "assessment:a3",
+     "marker:11"
+    ],
+    "due_evidence": [
+     "marker:10",
+     "marker:11"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "assessment-conflict-after-mixed-settlement-new-disagreement-is-due",
+   "design": "Assessment (ruling): a later judgment at one revision settles a dispute when, across its records, it names every piece of evidence the disputing pair names; a later confirmation that disagrees with the settling judgment is a new dispute, and the audit names its evidence",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "10",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "11",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       },
+       {
+        "kind": "marker",
+        "ref": "11"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "rejects",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     },
+     {
+      "id": "a3",
+      "verdict": "confirms",
+      "revision": "r4",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "11"
+       }
+      ]
+     },
+     {
+      "id": "a4",
+      "verdict": "rejects",
+      "revision": "r4",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     },
+     {
+      "id": "a5",
+      "verdict": "confirms",
+      "revision": "r5",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4,
+     "r5": 5,
+     "r6": 6
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "conflicting-assessments",
+    "basis": [
+     "assessment:a1",
+     "assessment:a3",
+     "marker:11"
+    ],
+    "due_evidence": [
+     "marker:10"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "assessment-conflict-new-disagreement-settled-in-turn",
+   "design": "Assessment (ruling): a later judgment at one revision settles a dispute when, across its records, it names every piece of evidence the disputing pair names; the new dispute after a settling judgment is settled in turn by a judgment after it",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "10",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "11",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       },
+       {
+        "kind": "marker",
+        "ref": "11"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "rejects",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     },
+     {
+      "id": "a3",
+      "verdict": "confirms",
+      "revision": "r4",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "11"
+       }
+      ]
+     },
+     {
+      "id": "a4",
+      "verdict": "rejects",
+      "revision": "r4",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     },
+     {
+      "id": "a5",
+      "verdict": "confirms",
+      "revision": "r5",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     },
+     {
+      "id": "a6",
+      "verdict": "rejects",
+      "revision": "r6",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4,
+     "r5": 5,
+     "r6": 6
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a1",
+     "assessment:a3",
+     "marker:11"
+    ],
+    "due_evidence": [],
+    "history": []
+   }
+  },
+  {
+   "name": "assessment-conflict-after-mixed-settlement-uniform-confirmation-is-due",
+   "design": "Assessment (ruling): a later judgment at one revision settles a dispute when, across its records, it names every piece of evidence the disputing pair names; a later confirmation of everything disputes the settling judgment's rejection and is not excused by the dispute it settled",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "10",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "11",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       },
+       {
+        "kind": "marker",
+        "ref": "11"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "rejects",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     },
+     {
+      "id": "a3",
+      "verdict": "confirms",
+      "revision": "r4",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "11"
+       }
+      ]
+     },
+     {
+      "id": "a4",
+      "verdict": "rejects",
+      "revision": "r4",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     },
+     {
+      "id": "a5",
+      "verdict": "confirms",
+      "revision": "r5",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       },
+       {
+        "kind": "marker",
+        "ref": "11"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4,
+     "r5": 5,
+     "r6": 6
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "conflicting-assessments",
+    "basis": [
+     "assessment:a1",
+     "assessment:a3",
+     "assessment:a5",
+     "marker:11"
+    ],
+    "due_evidence": [
+     "marker:10",
+     "marker:11"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "assessment-conflict-mixed-judgment-at-unplaced-revision-does-not-settle",
+   "design": "Assessment (ruling): a later judgment at one revision settles a dispute when, across its records, it names every piece of evidence the disputing pair names; records at one revision whose position is unknown are one judgment but are not known to be later, so they settle nothing",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "10",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "11",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       },
+       {
+        "kind": "marker",
+        "ref": "11"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "rejects",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     },
+     {
+      "id": "a3",
+      "verdict": "confirms",
+      "revision": "rx",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "11"
+       }
+      ]
+     },
+     {
+      "id": "a4",
+      "verdict": "rejects",
+      "revision": "rx",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4,
+     "r5": 5,
+     "r6": 6
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "conflicting-assessments",
+    "basis": [
+     "assessment:a1",
+     "marker:11"
+    ],
+    "due_evidence": [
+     "marker:10",
+     "marker:11"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "assessment-conflict-settled-by-mixed-judgment-with-incomplete",
+   "design": "Assessment (ruling): a later judgment at one revision settles a dispute when, across its records, it names every piece of evidence the disputing pair names; an incomplete verdict takes part in a settling judgment like a rejection; the status still follows the incomplete verdict",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "10",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     },
+     {
+      "ref": "11",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "reviewer-a"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       },
+       {
+        "kind": "marker",
+        "ref": "11"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "rejects",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     },
+     {
+      "id": "a3",
+      "verdict": "confirms",
+      "revision": "r4",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "11"
+       }
+      ]
+     },
+     {
+      "id": "a4",
+      "verdict": "incomplete",
+      "revision": "r4",
+      "fp": "f2",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "10"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4,
+     "r5": 5,
+     "r6": 6
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a2",
+     "assessment:a4"
+    ],
+    "due_evidence": [],
+    "history": []
+   }
   }
  ]
 }

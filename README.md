@@ -118,11 +118,11 @@ texts share one credit expiry window: a credit that ever expired unconfirmed at 
 it, even when another credit of that pair was confirmed later or the credit itself was confirmed
 or withdrawn after expiring. A rejection stands, and so does an `incomplete` verdict
 against confirmations of material it covered; while such a verdict and a confirmation disagree
-about the same evidence, the section is due as `conflicting-assessments`, until a later assessment
-names all the evidence the two name.
+about the same evidence, the section is due as `conflicting-assessments`, until assessments at one
+later revision together name all the evidence the two name, whatever verdict each gives.
 An assessment of the current text decides evidence recorded at an earlier text of the same section.
 A due section also names, in `due_evidence`, the evidence that made it due for the reported reason
-(for `conflicting-assessments`, everything a settling assessment must name), so an audit queue can
+(for `conflicting-assessments`, everything a settling judgment must name), so an audit queue can
 judge those pieces and not the whole section.
 The result does not depend on the order of the records. Consumers call it and use its answer; they
 do not derive a section's state from the records themselves. The module docstring gives each

@@ -70,17 +70,28 @@ Conflicting assessments. Only assessments of the current text, or of a text edit
 carry to it, take part. A ``confirms`` and a ``rejects`` or ``incomplete`` dispute each other when
 some piece of evidence both name is one both speak to: a confirmation speaks to evidence whose
 material is known to be at or before its revision, the other verdicts to evidence whose material
-is not known to be after theirs. A disputing pair is settled when another assessment with a verdict
-other than ``not-assessed`` names every piece of evidence either of the two names, at a revision
-known to be strictly after both of theirs, whatever its verdict; both assessments of a settled pair
-are then superseded and dispute nothing further. The section is due as ``conflicting-assessments``
-while some disputing pair has neither assessment superseded. ``not-assessed`` disputes and settles
-nothing. The status is unchanged by this: the rejection or ``incomplete`` verdict still decides.
+is not known to be after theirs. A disputing pair is settled by a later judgment at revision R:
+every piece of evidence either of the two names is named by some assessment at R, R is known to be
+strictly after both of their revisions, and the verdicts at R may differ by evidence. An audit that
+finds some evidence sufficient and some not writes its judgment as several records at one
+revision, so the assessments at R are read together whoever made them: they judged one library
+state, and the records do not require one auditor. Assessments at different later revisions do not
+combine, since partial re-audits at different times are not one judgment of the whole dispute.
+"At R" means the revision id is R, whether or not its position is known; "strictly after" needs
+both positions. Both assessments of a settled pair are superseded and dispute nothing further. A
+pair settles, and so supersedes, only while neither of its assessments was already superseded at
+a revision its other assessment is not known to be strictly before: so an assessment at R does not
+reopen a dispute with an assessment the judgment at R settled, and an assessment at R is not
+superseded by a later judgment covering such a non-dispute. It still disputes assessments the
+judgment did not settle, and a later disagreement with R is a new dispute, settled in turn by a
+judgment after it. The section is due as ``conflicting-assessments`` while some disputing pair is
+unsettled and has neither assessment superseded. ``not-assessed`` disputes and settles nothing. The status is unchanged by this: the rejection or ``incomplete`` verdict still
+decides.
 
 Due evidence. ``due_evidence`` holds evidence keys in the form assessments name them
 (``marker:<ref>``, ``credit:<id>``, ``mark:<ref>``), for the reported reason only, and is empty when
 the section is not due. For ``conflicting-assessments`` it is the union of the evidence named by
-either assessment of every unsettled disputing pair, the set a later assessment must name to settle
+either assessment of every unsettled disputing pair, the set a later judgment must name to settle
 them all. For ``malformed-chain`` it is the unreadable chains themselves, as ``chain:<id>``, since
 their credits cannot be read as evidence. For every other reason it is the evidence whose own state
 gives that reason: the live, expired or confirmed credits; the unreviewed or unknown-basis markers
@@ -544,15 +555,35 @@ def _conflicting(assessments, items, graph, revisions):
         return bool(revisions.at_or_before(a["revision"], s["revision"])) and not revisions.at_or_before(
             s["revision"], a["revision"])
 
+    named = {}
+    for a in decided:
+        named.setdefault(a["revision"], set()).update(a["evidence"])
+
+    def settles(revision, pair):
+        c, x = pair
+        return (named[revision] >= c["evidence"] | x["evidence"]
+                and later({"revision": revision}, c) and later({"revision": revision}, x))
+
     pairs = [(c, x) for c in decided if c["verdict"] == "confirms"
              for x in decided if x["verdict"] != "confirms"
              and any(speaks(c, key) and speaks(x, key) for key in c["evidence"] & x["evidence"])]
-    superseded = set()
-    for c, x in pairs:
-        if any(s["evidence"] >= c["evidence"] | x["evidence"] and later(s, c) and later(s, x) for s in decided):
-            superseded |= {c["id"], x["id"]}
-    return {key for c, x in pairs if c["id"] not in superseded and x["id"] not in superseded
-            for key in c["evidence"] | x["evidence"]}
+    memo = {}
+
+    def active(pair):
+        # A pair consults only pairs settled at an R its other member is not strictly before, and
+        # those lie wholly before R: among placed revisions the recursion descends and ends.
+        ident = (pair[0]["id"], pair[1]["id"])
+        if ident not in memo:
+            memo[ident] = not any(
+                m in other and settles(r, other) and not later({"revision": r}, o) and active(other)
+                for m, o in (pair, pair[::-1]) for other in pairs if other is not pair for r in named)
+        return memo[ident]
+
+    superseded = {a["id"] for pair in pairs if active(pair) and any(settles(r, pair) for r in named)
+                  for a in pair}
+    return {key for pair in pairs if not any(settles(r, pair) for r in named)
+            and pair[0]["id"] not in superseded and pair[1]["id"] not in superseded
+            for key in pair[0]["evidence"] | pair[1]["evidence"]}
 
 
 def _record_history(item, naming, assessments, graph, revisions, history):
