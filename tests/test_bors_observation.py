@@ -16,9 +16,14 @@ import urllib.error
 from unittest import mock
 
 SCRIPTS = Path(__file__).parents[1] / 'tauceti_tools/assets/scripts'
+# Only for these imports: left on the path, the scripts' own test_*.py would shadow this directory's
+# for the rest of `unittest discover`.
 sys.path.insert(0, str(SCRIPTS))
-import bors_observation  # noqa: E402
-import bors_train_identity  # noqa: E402
+try:
+    import bors_observation
+    import bors_train_identity
+finally:
+    sys.path.remove(str(SCRIPTS))
 
 HEAD, BASE = 'a' * 40, 'b' * 40
 BATCH = dict(id=7, base='main', state='running', head_sha=HEAD, base_sha=BASE)
@@ -47,8 +52,18 @@ def response(body=OBSERVATION):
     return reply
 
 
+ERRORS = []
+
+
 def http_error(code):
-    return urllib.error.HTTPError(bors_observation.OBSERVATION_ROOT, code, 'error', {}, io.BytesIO(b''))
+    error = urllib.error.HTTPError(bors_observation.OBSERVATION_ROOT, code, 'error', {}, io.BytesIO(b''))
+    ERRORS.append(error)
+    return error
+
+
+def tearDownModule():
+    for error in ERRORS:
+        error.close()
 
 
 class Retries(unittest.TestCase):
