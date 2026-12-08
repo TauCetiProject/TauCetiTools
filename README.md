@@ -114,7 +114,9 @@ The reasons are the audit queue's, in its order, exported as `REASONS`: `malform
 `conflicting-assessments`, `unconfirmed-credit`, `expired-credit`, `unreviewed-marker`,
 `unknown-basis-marker`, `new-material`, `spec-changed`, `declaration-changed`, `confirmed-credit`.
 A live credit or a target marker holds the section across editorial fingerprint changes, and those
-texts share one credit expiry window. A rejection stands, and so does an `incomplete` verdict
+texts share one credit expiry window: a credit that ever expired unconfirmed at one of them spends
+it, even when another credit of that pair was confirmed later or the credit itself was confirmed
+or withdrawn after expiring. A rejection stands, and so does an `incomplete` verdict
 against confirmations of material it covered; while such a verdict and a confirmation disagree
 about the same evidence, the section is due as `conflicting-assessments`, until a later assessment
 names all the evidence the two name.

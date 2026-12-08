@@ -24,9 +24,13 @@ parsed by the code that owns its format. Any list may be absent.
 - ``credit_chains``: one per section-and-fingerprint pair: ``id``, ``fp``, ``fp_rule``, ``state``
   (``none``, ``live``, ``confirmed``, ``expired``, ``withdrawn`` or ``malformed``) and ``credits``,
   each with ``id``, ``state`` (``live``, ``confirmed``, ``expired``, ``unconfirmed`` or
-  ``withdrawn``) and optional ``confirmations`` and ``withdrawals`` (record ids). The texts that
-  editorial changes carry to the current one share one expiry window: once a chain at any of them
-  has expired, a live credit at another of them holds nothing until it is confirmed.
+  ``withdrawn``) and optional ``confirmations`` and ``withdrawals`` (record ids), and optional
+  ``window_spent``: whether some credit of the chain has ever been ``expired`` or ``unconfirmed``,
+  including one since confirmed or withdrawn. Absent, it is read from the credits' states alone; a
+  ``false`` beside an expired or unconfirmed credit, or a ``true`` beside a live one, makes the
+  chain malformed. The texts that editorial changes carry to the current one share one expiry
+  window: once a chain at any of them has spent its window, whatever its pair state now, a live
+  credit at another of them holds nothing until it is confirmed. A strengthened text has its own.
 - ``assessments``: ``id``, ``verdict`` (``confirms``, ``rejects``, ``incomplete`` or
   ``not-assessed``), ``evidence`` (``[{kind, ref}]``, kind ``marker``, ``credit`` or ``mark``),
   ``revision`` (R), ``fp``, ``fp_rule``; ``independent`` is accepted and does not change the result.
@@ -319,17 +323,20 @@ def _migrated(key, migrations, material):
 
 
 def _credits(rows):
-    items, malformed, expired = {}, {}, set()
+    items, malformed, spent = {}, {}, set()
     for chain in _unique(rows, lambda r: "chain:" + _need(r, "id", str)).values():
         version = _version(chain)
         state = _choice(chain, "state", PAIR_STATES)
         credits = _unique(_rows(chain, "credits"), lambda r: "credit:" + _need(r, "id", str))
         states = {_choice(c, "state", CREDIT_STATES) for c in credits.values()}
-        if state == "malformed" or state != _pair_overall(states):
+        stated = _need(chain, "window_spent", bool, optional=True)
+        shown = bool(states & {"expired", "unconfirmed"})
+        if (state == "malformed" or state != _pair_overall(states)
+                or (stated is False and shown) or (stated and "live" in states)):
             malformed["chain:" + chain["id"]] = version
             continue
-        if state == "expired":
-            expired.add(version)
+        if shown or stated:
+            spent.add(version)
         for key, credit in credits.items():
             if key in items:
                 raise ValueError(f"{key} appears in two credit chains")
@@ -343,12 +350,12 @@ def _credits(rows):
             }[credit["state"]]
             support = {key} | (confirmations if standing == "complete" else set())
             items[key] = _Item(key, standing, version, support, reason)
-    return items, malformed, expired
+    return items, malformed, spent
 
 
-def _one_window(credits, expired, graph):
+def _one_window(credits, spent, graph):
     """The expiry bound is counted once over every text an editorial chain carries to the current one."""
-    spent = {version for version in expired if graph.carries(version)}
+    spent = {version for version in spent if graph.carries(version)}
     for item in credits.values():
         if item.standing == "provisional" and graph.carries(item.basis) and spent - {item.basis}:
             item.standing, item.reason = "lapsed", "expired-credit"
@@ -421,8 +428,8 @@ def effective(spec, records) -> State:
     graph = _Graph(_rows(records, "classifications"), current)
     migrations = _migrations(_rows(records, "migrations"))
     items = _markers(_rows(records, "markers"), migrations, current)
-    credits, malformed, expired = _credits(_rows(records, "credit_chains"))
-    _one_window(credits, expired, graph)
+    credits, malformed, spent = _credits(_rows(records, "credit_chains"))
+    _one_window(credits, spent, graph)
     items.update(credits)
     for key in migrations:
         if key.startswith("mark:"):

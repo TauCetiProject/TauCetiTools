@@ -6012,6 +6012,674 @@
      }
     ]
    }
+  },
+  {
+   "name": "credit-expired-beside-confirmed-spends-the-window",
+   "design": "Credits: a credit that ever expired unconfirmed spends its text's window, whatever the pair state now (one window per editorially equivalent text)",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "credit_chains": [
+     {
+      "id": "p1",
+      "fp": "f1",
+      "fp_rule": 1,
+      "state": "confirmed",
+      "credits": [
+       {
+        "id": "c1",
+        "state": "expired"
+       },
+       {
+        "id": "c2",
+        "state": "confirmed",
+        "confirmations": [
+         "k1"
+        ]
+       }
+      ]
+     },
+     {
+      "id": "p2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "state": "live",
+      "credits": [
+       {
+        "id": "c3",
+        "state": "live"
+       }
+      ]
+     }
+    ],
+    "classifications": [
+     {
+      "id": "e1",
+      "kind": "editorial",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "rejects",
+      "evidence": [
+       {
+        "kind": "credit",
+        "ref": "c2"
+       }
+      ],
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "expired-credit",
+    "basis": [
+     "assessment:a1",
+     "credit:c1",
+     "credit:c3"
+    ],
+    "due_evidence": [
+     "credit:c1",
+     "credit:c3"
+    ],
+    "history": [
+     {
+      "fp_rule": 1,
+      "fp": "f1",
+      "evidence": "credit:c2",
+      "carried": true
+     }
+    ]
+   }
+  },
+  {
+   "name": "credit-expired-beside-confirmed-done-on-the-confirmed",
+   "design": "Credits: a credit that ever expired unconfirmed spends its text's window, whatever the pair state now (one window per editorially equivalent text)",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "credit_chains": [
+     {
+      "id": "p1",
+      "fp": "f1",
+      "fp_rule": 1,
+      "state": "confirmed",
+      "credits": [
+       {
+        "id": "c1",
+        "state": "expired"
+       },
+       {
+        "id": "c2",
+        "state": "confirmed",
+        "confirmations": [
+         "k1"
+        ]
+       }
+      ]
+     },
+     {
+      "id": "p2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "state": "live",
+      "credits": [
+       {
+        "id": "c3",
+        "state": "live"
+       }
+      ]
+     }
+    ],
+    "classifications": [
+     {
+      "id": "e1",
+      "kind": "editorial",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "expired-credit",
+    "basis": [
+     "classification:e1",
+     "confirmation:k1",
+     "credit:c2"
+    ],
+    "due_evidence": [
+     "credit:c1",
+     "credit:c3"
+    ],
+    "history": [
+     {
+      "fp_rule": 1,
+      "fp": "f1",
+      "evidence": "credit:c2",
+      "carried": true
+     }
+    ]
+   }
+  },
+  {
+   "name": "credit-withdrawn-before-expiry-leaves-the-window",
+   "design": "Credits: a credit that ever expired unconfirmed spends its text's window, whatever the pair state now (one window per editorially equivalent text)",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "credit_chains": [
+     {
+      "id": "p1",
+      "fp": "f1",
+      "fp_rule": 1,
+      "state": "withdrawn",
+      "window_spent": false,
+      "credits": [
+       {
+        "id": "c1",
+        "state": "withdrawn",
+        "withdrawals": [
+         "w1"
+        ]
+       }
+      ]
+     },
+     {
+      "id": "p2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "state": "live",
+      "credits": [
+       {
+        "id": "c3",
+        "state": "live"
+       }
+      ]
+     }
+    ],
+    "classifications": [
+     {
+      "id": "e1",
+      "kind": "editorial",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "provisional",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "unconfirmed-credit",
+    "basis": [
+     "credit:c3"
+    ],
+    "due_evidence": [
+     "credit:c3"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "credit-withdrawn-after-expiry-spends-the-window",
+   "design": "Credits: a credit that ever expired unconfirmed spends its text's window, whatever the pair state now (one window per editorially equivalent text)",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "credit_chains": [
+     {
+      "id": "p1",
+      "fp": "f1",
+      "fp_rule": 1,
+      "state": "withdrawn",
+      "window_spent": true,
+      "credits": [
+       {
+        "id": "c1",
+        "state": "withdrawn",
+        "withdrawals": [
+         "w1"
+        ]
+       }
+      ]
+     },
+     {
+      "id": "p2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "state": "live",
+      "credits": [
+       {
+        "id": "c3",
+        "state": "live"
+       }
+      ]
+     }
+    ],
+    "classifications": [
+     {
+      "id": "e1",
+      "kind": "editorial",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "expired-credit",
+    "basis": [
+     "credit:c3"
+    ],
+    "due_evidence": [
+     "credit:c3"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "credit-window-spent-then-strengthened-is-a-fresh-window",
+   "design": "Credits: a credit that ever expired unconfirmed spends its text's window, whatever the pair state now (one window per editorially equivalent text)",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "credit_chains": [
+     {
+      "id": "p1",
+      "fp": "f1",
+      "fp_rule": 1,
+      "state": "confirmed",
+      "credits": [
+       {
+        "id": "c1",
+        "state": "expired"
+       },
+       {
+        "id": "c2",
+        "state": "confirmed",
+        "confirmations": [
+         "k1"
+        ]
+       }
+      ]
+     },
+     {
+      "id": "p2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "state": "live",
+      "credits": [
+       {
+        "id": "c3",
+        "state": "live"
+       }
+      ]
+     }
+    ],
+    "classifications": [
+     {
+      "id": "s1",
+      "kind": "strengthened",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "rejects",
+      "evidence": [
+       {
+        "kind": "credit",
+        "ref": "c2"
+       }
+      ],
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "provisional",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "unconfirmed-credit",
+    "basis": [
+     "credit:c3"
+    ],
+    "due_evidence": [
+     "credit:c3"
+    ],
+    "history": [
+     {
+      "fp_rule": 1,
+      "fp": "f1",
+      "evidence": "credit:c2",
+      "carried": false
+     }
+    ]
+   }
+  },
+  {
+   "name": "credit-window-spent-carries-through-two-editorial-changes",
+   "design": "Credits: a credit that ever expired unconfirmed spends its text's window, whatever the pair state now (one window per editorially equivalent text)",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f3",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "credit_chains": [
+     {
+      "id": "p1",
+      "fp": "f1",
+      "fp_rule": 1,
+      "state": "confirmed",
+      "credits": [
+       {
+        "id": "c1",
+        "state": "expired"
+       },
+       {
+        "id": "c2",
+        "state": "confirmed",
+        "confirmations": [
+         "k1"
+        ]
+       }
+      ]
+     },
+     {
+      "id": "p2",
+      "fp": "f3",
+      "fp_rule": 1,
+      "state": "live",
+      "credits": [
+       {
+        "id": "c3",
+        "state": "live"
+       }
+      ]
+     }
+    ],
+    "classifications": [
+     {
+      "id": "e1",
+      "kind": "editorial",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     },
+     {
+      "id": "e2",
+      "kind": "editorial",
+      "from_fp": "f2",
+      "to_fp": "f3",
+      "fp_rule": 1
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "rejects",
+      "evidence": [
+       {
+        "kind": "credit",
+        "ref": "c2"
+       }
+      ],
+      "revision": "r2",
+      "fp": "f3",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "expired-credit",
+    "basis": [
+     "assessment:a1",
+     "credit:c1",
+     "credit:c3"
+    ],
+    "due_evidence": [
+     "credit:c1",
+     "credit:c3"
+    ],
+    "history": [
+     {
+      "fp_rule": 1,
+      "fp": "f1",
+      "evidence": "credit:c2",
+      "carried": true
+     }
+    ]
+   }
+  },
+  {
+   "name": "credit-confirmed-after-expiry-still-spends-the-window",
+   "design": "Credits: a credit that ever expired unconfirmed spends its text's window, whatever the pair state now (one window per editorially equivalent text)",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "credit_chains": [
+     {
+      "id": "p1",
+      "fp": "f1",
+      "fp_rule": 1,
+      "state": "confirmed",
+      "window_spent": true,
+      "credits": [
+       {
+        "id": "c1",
+        "state": "confirmed",
+        "confirmations": [
+         "k1"
+        ]
+       }
+      ]
+     },
+     {
+      "id": "p2",
+      "fp": "f2",
+      "fp_rule": 1,
+      "state": "live",
+      "credits": [
+       {
+        "id": "c3",
+        "state": "live"
+       }
+      ]
+     }
+    ],
+    "classifications": [
+     {
+      "id": "e1",
+      "kind": "editorial",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "rejects",
+      "evidence": [
+       {
+        "kind": "credit",
+        "ref": "c1"
+       }
+      ],
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "expired-credit",
+    "basis": [
+     "assessment:a1",
+     "credit:c3"
+    ],
+    "due_evidence": [
+     "credit:c3"
+    ],
+    "history": [
+     {
+      "fp_rule": 1,
+      "fp": "f1",
+      "evidence": "credit:c1",
+      "carried": true
+     }
+    ]
+   }
+  },
+  {
+   "name": "credit-window-spent-false-beside-an-expired-credit-is-malformed",
+   "design": "Credits: a credit that ever expired unconfirmed spends its text's window, whatever the pair state now (one window per editorially equivalent text)",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 1,
+    "archived": false
+   },
+   "records": {
+    "credit_chains": [
+     {
+      "id": "p1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "state": "expired",
+      "window_spent": false,
+      "credits": [
+       {
+        "id": "c1",
+        "state": "expired"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "held",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "malformed-chain",
+    "basis": [
+     "chain:p1"
+    ],
+    "due_evidence": [
+     "chain:p1"
+    ],
+    "history": []
+   }
   }
  ]
 }
