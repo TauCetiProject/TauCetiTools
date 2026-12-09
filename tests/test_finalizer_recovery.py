@@ -206,6 +206,23 @@ class Withdrawn(unittest.TestCase):
         self.assertEqual(finalizer.terminal_state(env, wait=wait, observe=observe),
                          ("failure", "publication failed"))
 
+    def test_run_fence_is_read_after_a_slow_bors_read(self):
+        # The observation read can retry for over a minute; a successor attempt that starts meanwhile
+        # must still stop this one from posting success.
+        intent = finalizer.status_intent(self.env, dict(state="success", context="build",
+            description="audited", target_url="https://github.com/TauCetiProject/TauCeti/actions/runs/12"))
+        order = []
+        def observe(*_):
+            order.append("bors")
+            return self.data
+        def api(path, payload=None):
+            order.append(path)
+            return dict(run_attempt=3)
+        with patch.object(finalizer, "observation", side_effect=observe), \
+             patch.object(finalizer, "api", side_effect=api), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(finalizer.publish(intent, resume=True), 0)
+        self.assertEqual(order, ["bors", "/actions/runs/12"])
+
     def test_canceled_run_with_invalid_or_unavailable_bors_still_posts_failure(self):
         intent = finalizer.status_intent(self.env, dict(state="success", context="build",
             description="audited", target_url="https://github.com/TauCetiProject/TauCeti/actions/runs/12"))

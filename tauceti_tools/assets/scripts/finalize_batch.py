@@ -162,14 +162,8 @@ def terminal_state(env, *, wait=wait_publication, observe=observation):
         try:
             batch_id = int(env["BORS_BATCH_ID"])
             branch = env["BORS_BASE_REF"]
-            for attempt in range(3):
-                try:
-                    data = observe(batch_id, branch)
-                    break
-                except OSError:
-                    if attempt == 2:
-                        raise
-                    time.sleep(5 * (attempt + 1))
+            # The observation read retries its own transient failures within a bounded time.
+            data = observe(batch_id, branch)
             if confirmed_withdrawal(data, batch_id=batch_id, branch=branch):
                 return "withdrawn", "batch withdrawn; no verdict posted"
             candidate_ref(data, env["STATUS_SHA"], env["BORS_BASE_SHA"],
@@ -330,6 +324,18 @@ def publish(intent, *, target=None, resume=False):
     deadline = time.monotonic() + post_retry_seconds()
     while time.monotonic() < deadline:
         try:
+            # The bors read comes before the run fence below, so a retried (slow) read cannot leave
+            # the fence stale by the time the status is posted.
+            bors = intent.get("bors") if intent["payload"]["state"] == "success" else None
+            observed = unavailable = None
+            invalid = False
+            if bors:
+                try:
+                    observed = observation(bors["batch_id"], bors["base_ref"])
+                except (ValueError, KeyError, TypeError):
+                    invalid = True
+                except OSError as error:
+                    unavailable = error
             # This read remains authoritative: a previous attempt cannot overwrite
             # a successor. Conditional requests require server revalidation.
             latest = api(f"/actions/runs/{intent['run_id']}")
@@ -344,25 +350,26 @@ def publish(intent, *, target=None, resume=False):
             canceled = latest.get("conclusion") == "cancelled"
             if canceled:
                 payload.update(state="failure", description="batch workflow was canceled; redispatch current batch")
-            if intent["payload"]["state"] == "success" and intent.get("bors"):
-                bors = intent["bors"]
+            if bors:
                 # A staging generation can become obsolete without this run
                 # acquiring a new attempt. Revalidate after every quota wait.
                 try:
-                    observed = observation(bors["batch_id"], bors["base_ref"])
-                    if confirmed_withdrawal(observed, batch_id=bors["batch_id"], branch=bors["base_ref"]):
-                        return finish_withdrawal(target)
-                    if not canceled:
-                        candidate_ref(observed, revision, bors["base_sha"],
-                                      batch_id=bors["batch_id"], branch=bors["base_ref"])
+                    if unavailable is not None:
+                        if not canceled:
+                            raise unavailable
+                    elif not invalid:
+                        if confirmed_withdrawal(observed, batch_id=bors["batch_id"], branch=bors["base_ref"]):
+                            return finish_withdrawal(target)
+                        if not canceled:
+                            candidate_ref(observed, revision, bors["base_sha"],
+                                          batch_id=bors["batch_id"], branch=bors["base_ref"])
+                    if invalid:
+                        raise ValueError("unconfirmed bors generation")
                 except (ValueError, KeyError, TypeError):
                     if not canceled:
                         print("::notice::obsolete or unconfirmed bors generation will not publish success", flush=True)
                         discard_intent(target)
                         return 0 if resume else 1
-                except OSError:
-                    if not canceled:
-                        raise
             api(f"/statuses/{revision}", payload)
             discard_intent(target)
             print(f"Posted build={payload['state']} on {revision}: {payload['description']}", flush=True)

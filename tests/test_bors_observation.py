@@ -2,17 +2,18 @@
 
 `bors_train_identity.py` resolves a staging build's ref from one read of the queue's observation
 feed, and a staging build whose read fails is not run. A busy queue can time out or drop one read,
-so transient failures (connection errors, timeouts, HTTP 5xx) are retried, other failures are not,
-and every attempt finishes within the total budget.
+so transient failures (connection errors, timeouts, truncated answers, HTTP 5xx) are retried, other
+failures are not, and no attempt starts past the total budget.
 """
 
+import http.client
 import io
 import json
-from pathlib import Path
-import socket
+import ssl
 import sys
 import unittest
 import urllib.error
+from pathlib import Path
 from unittest import mock
 
 SCRIPTS = Path(__file__).parents[1] / 'tauceti_tools/assets/scripts'
@@ -49,6 +50,21 @@ class Clock:
 def response(body=OBSERVATION):
     reply = mock.MagicMock()
     reply.__enter__.return_value.read.return_value = json.dumps(body).encode()
+    return reply
+
+
+class Socket:
+    def __init__(self, raw):
+        self.raw = raw
+
+    def makefile(self, *_):
+        return io.BytesIO(self.raw)
+
+
+def real_response(raw):
+    """An `http.client.HTTPResponse` reading `raw`, as `urlopen` returns one."""
+    reply = http.client.HTTPResponse(Socket(raw), method='GET')
+    reply.begin()
     return reply
 
 
@@ -98,7 +114,7 @@ class Retries(unittest.TestCase):
         self.assertEqual(self.clock.sleeps, [])
 
     def test_transient_failures_are_retried(self):
-        for failure in (TimeoutError('timed out'), socket.timeout('timed out'),
+        for failure in (TimeoutError('timed out'),
                         urllib.error.URLError(ConnectionRefusedError()), ConnectionResetError(),
                         BrokenPipeError(), http_error(502), http_error(503)):
             with self.subTest(failure=type(failure).__name__):
@@ -138,6 +154,60 @@ class Retries(unittest.TestCase):
         self.assertEqual(calls, 2)
         self.assertLessEqual(timeouts[-1], bors_observation.TOTAL_BUDGET - (40 + bors_observation.RETRY_DELAYS[0]))
         self.assertLessEqual(self.clock.now - start, bors_observation.TOTAL_BUDGET)
+
+    def test_permanent_transport_failures_are_not_retried(self):
+        certificate = urllib.error.URLError(ssl.SSLCertVerificationError('certificate verify failed'))
+        for outcome in (certificate, http_error(600), http.client.LineTooLong('header line')):
+            with self.subTest(outcome=type(outcome).__name__):
+                result, calls, _ = self.fetch([outcome, response()])
+                self.assertEqual(calls, 1)
+                self.assertIsInstance(result, OSError if isinstance(outcome, http.client.HTTPException)
+                                      else type(outcome))
+
+    def test_a_short_body_that_still_parses_is_retried(self):
+        short = response()
+        short.__enter__.return_value.headers.get.return_value = '999999'
+        result, calls, _ = self.fetch([short, response()])
+        self.assertEqual((result, calls), (OBSERVATION, 2))
+
+    def test_an_exhausted_incomplete_read_is_an_os_error(self):
+        result, calls, _ = self.fetch([http.client.IncompleteRead(b'{')] * 3)
+        self.assertEqual(calls, 3)
+        self.assertIsInstance(result, OSError)
+        self.assertIsInstance(result.__cause__, http.client.IncompleteRead)
+
+    def test_real_responses_cut_short_are_retried(self):
+        body = json.dumps(OBSERVATION).encode()
+        fixed = b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s' % (len(body) + 40, body)
+        chunked = b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n' % (len(body), body)
+        for raw in (fixed, chunked):
+            with self.subTest(chunked=raw is chunked):
+                result, calls, _ = self.fetch([real_response(raw), real_response(raw), response()])
+                self.assertEqual((result, calls), (OBSERVATION, 3))
+
+    def test_an_overslept_backoff_starts_no_attempt(self):
+        def oversleep(seconds):
+            self.clock.sleeps.append(seconds)
+            self.clock.now += bors_observation.TOTAL_BUDGET
+
+        with mock.patch.object(bors_observation.time, 'sleep', oversleep):
+            result, calls, timeouts = self.fetch([TimeoutError(), response()])
+        self.assertIsInstance(result, TimeoutError)
+        self.assertEqual((calls, timeouts), (1, [bors_observation.ATTEMPT_TIMEOUT]))
+
+    def test_each_attempt_is_a_fresh_request(self):
+        requests = []
+
+        def urlopen(request, timeout):
+            requests.append(request)
+            if len(requests) < 3:
+                raise http_error(503)
+            return response()
+
+        with mock.patch.object(bors_observation.urllib.request, 'urlopen', side_effect=urlopen):
+            self.assertEqual(bors_observation.observation(7), OBSERVATION)
+        self.assertEqual(len({id(request) for request in requests}), 3)
+        self.assertEqual({request.full_url for request in requests}, {requests[0].full_url})
 
     def test_admission_reads_retry_too(self):
         reply = response()

@@ -128,7 +128,8 @@ class StatusIntentTests(unittest.TestCase):
         self.assertTrue(result)
         self.assertFalse(path.exists())
         sleep.assert_called_once_with(2)
-        self.assertEqual(sum('/actions/runs/' in call[1] for call in fake.calls), 2)
+        # The scope read precedes the run fence, so only the retry reads the run.
+        self.assertEqual(sum('/actions/runs/' in call[1] for call in fake.calls), 1)
         self.assertEqual([call[0] for call in fake.calls].count('POST'), 1)
 
     def test_quota_without_wait_budget_retains_intent(self):
@@ -245,7 +246,8 @@ class StatusIntentTests(unittest.TestCase):
     def test_resume_succeeds_when_build_passes_and_scope_approval_is_rejected(self):
         records = [self.record(context) for context in ('build', 'bump-guard')]
         records.append(self.approved_scope())
-        fake = FakeGitHub([self.run, self.pull, {}, {}, {}])
+        # The approved scope record reads its run and status fence again after its bors read.
+        fake = FakeGitHub([self.run, self.pull, {}, {}, self.run, self.pull, {}])
         with patch.object(ci_status, 'GitHub', return_value=fake), \
                 patch.object(ci_status, 'scope_approved', side_effect=[True, True, False]), \
                 patch.object(sys, 'argv', ['ci_status.py', 'resume', str(records[0][0].parent)]):

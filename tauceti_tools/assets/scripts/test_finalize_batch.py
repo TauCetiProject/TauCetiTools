@@ -164,11 +164,12 @@ class FinalizerTests(unittest.TestCase):
             self.assertEqual(finalizer.terminal_state(env, wait=wait, observe=lambda *_: stale)[0], "failure")
         with patch.object(finalizer.time, "sleep"):
             self.assertEqual(finalizer.terminal_state(env, wait=wait, observe=Mock(side_effect=OSError()))[0], "failure")
-        observe = Mock(side_effect=[OSError(), OSError(), data])
+        # The observation read retries its own transient failures; the finalizer reads it once.
+        observe = Mock(side_effect=[OSError(), data])
         with patch.object(finalizer.time, "sleep") as sleep:
-            self.assertEqual(finalizer.terminal_state(env, wait=wait, observe=observe)[0], "success")
-            self.assertEqual(observe.call_count, 3)
-            self.assertEqual([call.args for call in sleep.call_args_list], [(5,), (10,)])
+            self.assertEqual(finalizer.terminal_state(env, wait=wait, observe=observe)[0], "failure")
+            self.assertEqual(observe.call_count, 1)
+            sleep.assert_not_called()
 
     def test_status_uses_exact_sha_and_retries_boundedly(self):
         for state in ["success", "failure"]:

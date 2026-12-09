@@ -243,6 +243,12 @@ def publish(records, *, max_wait=600):
             key = binding(record)
             for attempt in range(4):
                 try:
+                    # The scope approval reads bors (with its own bounded retries) before the run and
+                    # status fence, which is then read afresh, so a slow read cannot leave it stale.
+                    approval_ok = scope_approved(api, record)
+                    if record.get("approval") is not None:
+                        fenced.pop(key, None)
+                        statuses.pop(key, None)
                     if key not in fenced:
                         current = fence(api, record)
                         if not current:
@@ -262,7 +268,6 @@ def publish(records, *, max_wait=600):
                         path.unlink(missing_ok=True)
                         break
                     payload = record["payload"]
-                    approval_ok = scope_approved(api, record)
                     if not approval_ok:
                         # Clear an older green waiver on the same SHA. Revocation
                         # cannot be represented by silently skipping publication.
