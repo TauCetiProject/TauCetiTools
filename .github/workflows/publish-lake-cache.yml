@@ -252,7 +252,7 @@ jobs:
 
       - name: Download the staged oleans
         if: ${{ inputs.artifact-parts == 0 }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
         with:
           name: ${{ inputs.artifact-name }}
           path: ${{ runner.temp }}/lake-cache-staging
@@ -260,9 +260,15 @@ jobs:
       # wins). Like the single artifact, the merged directory is hostile data: the next step accepts
       # it only if it holds exactly the files its map names. The part count is not enforced here;
       # only the build job's trusted steps can upload artifacts to the run.
+      #
+      # v4.3.0 of this action never settled a download whose blob stream stalled: Node then exited 0
+      # once the other parts finished, with the stalled parts half extracted. The map check below
+      # failed those publications (batch 1583 attempt 602, run 48226188831, 9 Dec 2026, and run
+      # 47794031701 on 7 Dec). v6.0.0 (@actions/artifact 4.0.0) rejects a stall after 30 seconds
+      # and retries that part, up to five times, so a stall fails or recovers the download itself.
       - name: Download the staged oleans (parts)
         if: ${{ inputs.artifact-parts != 0 }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
         with:
           pattern: ${{ inputs.artifact-name }}-part-*
           merge-multiple: true
