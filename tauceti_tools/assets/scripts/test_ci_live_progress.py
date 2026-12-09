@@ -3,8 +3,11 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).with_name("ci_live_progress.py")
 spec = importlib.util.spec_from_file_location("progress", SCRIPT)
@@ -146,6 +149,38 @@ class Progress(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 7)
         self.assertNotIn("Traceback", result.stderr.decode())
+
+    def test_an_in_flight_report_finishes_before_the_launcher_status_is_returned(self):
+        # Finalizing Python under a daemon thread inside the network stack can crash it, turning a
+        # millisecond-long phase's success into exit 139. main() waits for the reporter instead.
+        finished = threading.Event()
+
+        def in_flight_report(_child, _args, stop):
+            stop.wait()
+            time.sleep(0.2)  # the request that was running when the launcher exited
+            finished.set()
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(progress, "report", in_flight_report):
+            status = progress.main(["--telemetry", directory, "--", sys.executable, "-c", "raise SystemExit(3)"])
+        self.assertEqual(status, 3)
+        self.assertTrue(finished.is_set())
+
+    def test_a_stuck_report_does_not_hold_the_launcher_status(self):
+        release = threading.Event()
+
+        def stuck_report(_child, _args, _stop):
+            release.wait()  # e.g. a name lookup, which has no timeout
+
+        started = time.monotonic()
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(progress, "report", stuck_report),
+            mock.patch.object(progress, "REPORTER_JOIN_SECONDS", 0.2),
+        ):
+            status = progress.main(["--telemetry", directory, "--", sys.executable, "-c", "raise SystemExit(0)"])
+        release.set()
+        self.assertEqual(status, 0)
+        self.assertLess(time.monotonic() - started, 5)
 
 
 if __name__ == "__main__":
