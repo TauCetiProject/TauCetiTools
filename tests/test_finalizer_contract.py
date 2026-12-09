@@ -82,6 +82,21 @@ class PublicationGate(unittest.TestCase):
         self.assertNotIn('--repo "$GITHUB_REPOSITORY"', text)
         self.assertEqual(text.count('--repo "$CACHE_SCOPE"'), 3)
 
+    def test_publisher_downloads_fail_or_retry_a_stalled_part(self):
+        # download-artifact v4.3.0 left a stalled part's promise unsettled, so Node exited 0 with
+        # parts missing and the map check failed publication (run 48226188831, 9 Dec 2026). v6.0.0
+        # rejects a stall after 30 seconds and retries that part.
+        steps = yaml.safe_load((ROOT / ".github/workflows/publish-lake-cache.yml").read_text())["jobs"]["publish"]["steps"]
+        downloads = [step for step in steps if step.get("uses", "").startswith("actions/download-artifact@")]
+        self.assertEqual([step["name"] for step in downloads],
+                         ["Download the staged oleans", "Download the staged oleans (parts)"])
+        for step in downloads:
+            self.assertEqual(step["uses"], "actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53")
+        parts = downloads[1]["with"]
+        self.assertIs(parts["merge-multiple"], True)
+        self.assertEqual(parts["pattern"], "${{ inputs.artifact-name }}-part-*")
+        self.assertEqual(parts["path"], downloads[0]["with"]["path"])
+
     def test_only_staging_candidates_read_the_unaudited_scope(self):
         steps = yaml.safe_load((ROOT / ".github/workflows/pr-build.yml").read_text())["jobs"]["sandboxed-build"]["steps"]
         bors = next(step for step in steps if step.get("id") == "repair_cache")
