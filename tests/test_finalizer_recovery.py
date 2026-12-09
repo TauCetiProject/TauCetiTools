@@ -206,6 +206,28 @@ class Withdrawn(unittest.TestCase):
         self.assertEqual(finalizer.terminal_state(env, wait=wait, observe=observe),
                          ("failure", "publication failed"))
 
+    def test_run_fence_is_read_again_after_a_slow_bors_read(self):
+        # The observation read can retry for over a minute; a successor attempt that starts meanwhile
+        # must still stop this one from posting success. A fast read keeps the one fence read.
+        intent = finalizer.status_intent(self.env, dict(state="success", context="build",
+            description="audited", target_url="https://github.com/TauCetiProject/TauCeti/actions/runs/12"))
+        running = copy.deepcopy(self.data)
+        running["requested_batch"].update(state="running", head_sha="a" * 40, base_sha="b" * 40)
+        for slow, replies, posts in ((True, [dict(run_attempt=2), [], dict(run_attempt=3)], 0),
+                                     (False, [dict(run_attempt=2), [], {}], 1)):
+            now = [0.0]
+            def observe(*_, budget=None, slow=slow, now=now):
+                if slow:
+                    now[0] += finalizer.FENCE_REFRESH_SECONDS + 1
+                return running
+            with self.subTest(slow=slow), patch.object(finalizer, "observation", side_effect=observe), \
+                 patch.object(finalizer, "candidate_ref"), \
+                 patch.object(finalizer, "api", side_effect=replies) as request, \
+                 patch.object(finalizer.time, "monotonic", side_effect=lambda now=now: now[0]), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                finalizer.publish(intent, resume=True)
+            self.assertEqual(sum(call.args[0].startswith("/statuses/") for call in request.call_args_list), posts)
+
     def test_canceled_run_with_invalid_or_unavailable_bors_still_posts_failure(self):
         intent = finalizer.status_intent(self.env, dict(state="success", context="build",
             description="audited", target_url="https://github.com/TauCetiProject/TauCeti/actions/runs/12"))

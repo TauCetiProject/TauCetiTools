@@ -232,6 +232,26 @@ class StatusIntentTests(unittest.TestCase):
             ci_status.record_intent(self.sha, 'build', 'success', 'pass', pr=7, base_ref='main',
                                     approval=record['approval'])
 
+    def test_slow_scope_read_rereads_the_fence_before_posting(self):
+        # The approval's bors read retries for a while; a successor attempt started meanwhile wins.
+        now = [0.0]
+        def slow(api, record):
+            now[0] += ci_status.FENCE_REFRESH_SECONDS + 1
+            return True
+        superseded = dict(self.run, run_attempt=3)
+        with patch.object(ci_status, 'scope_approved', side_effect=slow), \
+                patch.object(ci_status.time, 'monotonic', side_effect=lambda: now[0]):
+            result, fake = self.publish([self.approved_scope()], [self.run, self.pull, superseded], max_wait=10**6)
+        self.assertTrue(result)
+        self.assertNotIn('POST', [call[0] for call in fake.calls])
+        with patch.object(ci_status, 'scope_approved', side_effect=slow), \
+                patch.object(ci_status.time, 'monotonic', side_effect=lambda: now[0]):
+            result, fake = self.publish([self.approved_scope()], [self.run, self.pull, self.run, self.pull, {}],
+                                        max_wait=10**6)
+        self.assertTrue(result)
+        self.assertEqual([call[0] for call in fake.calls].count('POST'), 1)
+        self.assertEqual(sum('/actions/runs/' in call[1] for call in fake.calls), 2)
+
     def test_revoked_scope_posts_red_instead_of_leaving_old_green(self):
         record = self.approved_scope()
         with patch.object(ci_status, 'scope_approved', return_value=False) as approval:

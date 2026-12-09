@@ -23,6 +23,8 @@ CONFIRM = "Confirm the exact revision map on the public endpoint"
 ACQUISITION_SECONDS = 300
 PUBLICATION_SECONDS = 2700
 POST_RETRY_SECONDS = 600
+# A bors read slower than this retried; the run fence is read again before the status is posted.
+FENCE_REFRESH_SECONDS = 10
 MACHINE_LABEL = "ubuntu-24.04"
 API_ROOT = "https://api.github.com/repos/" + REPO
 
@@ -162,14 +164,8 @@ def terminal_state(env, *, wait=wait_publication, observe=observation):
         try:
             batch_id = int(env["BORS_BATCH_ID"])
             branch = env["BORS_BASE_REF"]
-            for attempt in range(3):
-                try:
-                    data = observe(batch_id, branch)
-                    break
-                except OSError:
-                    if attempt == 2:
-                        raise
-                    time.sleep(5 * (attempt + 1))
+            # The observation read retries its own transient failures within a bounded time.
+            data = observe(batch_id, branch)
             if confirmed_withdrawal(data, batch_id=batch_id, branch=branch):
                 return "withdrawn", "batch withdrawn; no verdict posted"
             candidate_ref(data, env["STATUS_SHA"], env["BORS_BASE_SHA"],
@@ -320,6 +316,20 @@ def finish_withdrawal(target):
     return 0
 
 
+def publication_fence(intent, target, resume):
+    """The run as GitHub has it now, and the exit code when this intent must not publish."""
+    latest = api(f"/actions/runs/{intent['run_id']}")
+    if latest["run_attempt"] != intent["attempt"]:
+        print("::notice::superseded run attempt will not overwrite its successor's status", flush=True)
+        discard_intent(target)
+        return latest, 0 if resume else 1
+    if newer_build_status(intent, latest.get("run_started_at")):
+        print("::notice::newer run already published build status; obsolete intent discarded", flush=True)
+        discard_intent(target)
+        return latest, 0 if resume else 1
+    return latest, None
+
+
 def publish(intent, *, target=None, resume=False):
     """Retry only publication, preserving the completed result and attempt fence."""
     validate_intent(intent)
@@ -332,15 +342,9 @@ def publish(intent, *, target=None, resume=False):
         try:
             # This read remains authoritative: a previous attempt cannot overwrite
             # a successor. Conditional requests require server revalidation.
-            latest = api(f"/actions/runs/{intent['run_id']}")
-            if latest["run_attempt"] != intent["attempt"]:
-                print("::notice::superseded run attempt will not overwrite its successor's status", flush=True)
-                discard_intent(target)
-                return 0 if resume else 1
-            if newer_build_status(intent, latest.get("run_started_at")):
-                print("::notice::newer run already published build status; obsolete intent discarded", flush=True)
-                discard_intent(target)
-                return 0 if resume else 1
+            latest, done = publication_fence(intent, target, resume)
+            if done is not None:
+                return done
             canceled = latest.get("conclusion") == "cancelled"
             if canceled:
                 payload.update(state="failure", description="batch workflow was canceled; redispatch current batch")
@@ -348,8 +352,10 @@ def publish(intent, *, target=None, resume=False):
                 bors = intent["bors"]
                 # A staging generation can become obsolete without this run
                 # acquiring a new attempt. Revalidate after every quota wait.
+                started = time.monotonic()
                 try:
-                    observed = observation(bors["batch_id"], bors["base_ref"])
+                    observed = observation(bors["batch_id"], bors["base_ref"],
+                                           budget=max(1, deadline - time.monotonic()))
                     if confirmed_withdrawal(observed, batch_id=bors["batch_id"], branch=bors["base_ref"]):
                         return finish_withdrawal(target)
                     if not canceled:
@@ -363,6 +369,14 @@ def publish(intent, *, target=None, resume=False):
                 except OSError:
                     if not canceled:
                         raise
+                if time.monotonic() - started > FENCE_REFRESH_SECONDS:
+                    # The read was slow (it retried): a successor attempt may have started meanwhile.
+                    latest, done = publication_fence(intent, target, resume)
+                    if done is not None:
+                        return done
+                    if latest.get("conclusion") == "cancelled":
+                        payload.update(state="failure",
+                                       description="batch workflow was canceled; redispatch current batch")
             api(f"/statuses/{revision}", payload)
             discard_intent(target)
             print(f"Posted build={payload['state']} on {revision}: {payload['description']}", flush=True)
