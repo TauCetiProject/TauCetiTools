@@ -36,7 +36,8 @@ def _transient(error):
         # A certificate the fixed authority does not present is not fixed by asking again.
         return False
     if isinstance(reason, http.client.HTTPException):
-        return isinstance(reason, http.client.IncompleteRead)
+        # RemoteDisconnected (no status line) is both an HTTPException and a ConnectionResetError.
+        return isinstance(reason, (http.client.IncompleteRead, http.client.RemoteDisconnected))
     return isinstance(reason, OSError)
 
 
@@ -49,7 +50,7 @@ def valid_observation(data, branch):
             and data.get("repo") == REPO and data.get("base") == branch)
 
 
-def _observation(batch_id=None, branch="main", *, admission=False):
+def _observation(batch_id=None, branch="main", *, admission=False, budget=TOTAL_BUDGET):
     if not isinstance(branch, str) or not branch:
         raise ValueError("invalid bors branch")
     query = {"base": branch}
@@ -58,7 +59,7 @@ def _observation(batch_id=None, branch="main", *, admission=False):
             raise ValueError("invalid bors batch ID")
         query["batch_id"] = batch_id
     url = OBSERVATION_ROOT + "?" + urllib.parse.urlencode(query)
-    deadline = time.monotonic() + TOTAL_BUDGET
+    deadline = time.monotonic() + min(TOTAL_BUDGET, budget)
     for delay in (*RETRY_DELAYS, None):
         try:
             remaining = deadline - time.monotonic()
@@ -70,6 +71,10 @@ def _observation(batch_id=None, branch="main", *, admission=False):
             })
             return _fetch(request, branch, admission, min(ATTEMPT_TIMEOUT, remaining))
         except Exception as error:
+            if admission and getattr(request, "redirect_dict", None):
+                # urllib followed a redirect away from the fixed authority before this failure; the
+                # admission read refuses redirects, so it does not go back to the target again.
+                raise ValueError("redirected scope authority") from error
             if delay is None or not _transient(error) or time.monotonic() + delay >= deadline:
                 if isinstance(error, http.client.HTTPException):
                     # Callers treat an unavailable authority as OSError; keep the cause.
@@ -103,8 +108,9 @@ def _fetch(request, branch, admission, timeout):
     return (data, capability) if admission else data
 
 
-def observation(batch_id=None, branch="main"):
-    return _observation(batch_id, branch)
+def observation(batch_id=None, branch="main", *, budget=TOTAL_BUDGET):
+    """`budget` (seconds) shortens the retry budget for a caller with less time left."""
+    return _observation(batch_id, branch, budget=budget)
 
 
 def observation_with_admission(batch_id=None, branch="main"):

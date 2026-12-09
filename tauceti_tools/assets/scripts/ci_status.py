@@ -226,6 +226,10 @@ def newer_status(record, snapshot, started_at):
         return None
 
 
+# A scope approval read slower than this retried; the run and status fence is read again before posting.
+FENCE_REFRESH_SECONDS = 10
+
+
 def binding(record):
     return tuple(record[key] for key in ("repo", "run_id", "attempt", "sha", "pr", "base_ref"))
 
@@ -243,12 +247,6 @@ def publish(records, *, max_wait=600):
             key = binding(record)
             for attempt in range(4):
                 try:
-                    # The scope approval reads bors (with its own bounded retries) before the run and
-                    # status fence, which is then read afresh, so a slow read cannot leave it stale.
-                    approval_ok = scope_approved(api, record)
-                    if record.get("approval") is not None:
-                        fenced.pop(key, None)
-                        statuses.pop(key, None)
                     if key not in fenced:
                         current = fence(api, record)
                         if not current:
@@ -268,6 +266,21 @@ def publish(records, *, max_wait=600):
                         path.unlink(missing_ok=True)
                         break
                     payload = record["payload"]
+                    started = time.monotonic()
+                    approval_ok = scope_approved(api, record)
+                    if time.monotonic() - started > FENCE_REFRESH_SECONDS:
+                        # The bors read was slow (it retried): read the run and status fence again.
+                        current = fence(api, record)
+                        superseded = None if not current else newer_status(
+                            record, status_snapshot(api, record), current.get("run_started_at"))
+                        if not current or superseded:
+                            print(f"ci-status: obsolete {record['payload']['context']} intent skipped")
+                            path.unlink(missing_ok=True)
+                            break
+                        if superseded is None:
+                            print(f"ci-status: recent history cannot establish {record['payload']['context']} ordering; retaining intent", file=sys.stderr)
+                            failures += 1
+                            break
                     if not approval_ok:
                         # Clear an older green waiver on the same SHA. Revocation
                         # cannot be represented by silently skipping publication.

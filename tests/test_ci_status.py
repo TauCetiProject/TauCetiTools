@@ -128,8 +128,7 @@ class StatusIntentTests(unittest.TestCase):
         self.assertTrue(result)
         self.assertFalse(path.exists())
         sleep.assert_called_once_with(2)
-        # The scope read precedes the run fence, so only the retry reads the run.
-        self.assertEqual(sum('/actions/runs/' in call[1] for call in fake.calls), 1)
+        self.assertEqual(sum('/actions/runs/' in call[1] for call in fake.calls), 2)
         self.assertEqual([call[0] for call in fake.calls].count('POST'), 1)
 
     def test_quota_without_wait_budget_retains_intent(self):
@@ -233,6 +232,26 @@ class StatusIntentTests(unittest.TestCase):
             ci_status.record_intent(self.sha, 'build', 'success', 'pass', pr=7, base_ref='main',
                                     approval=record['approval'])
 
+    def test_slow_scope_read_rereads_the_fence_before_posting(self):
+        # The approval's bors read retries for a while; a successor attempt started meanwhile wins.
+        now = [0.0]
+        def slow(api, record):
+            now[0] += ci_status.FENCE_REFRESH_SECONDS + 1
+            return True
+        superseded = dict(self.run, run_attempt=3)
+        with patch.object(ci_status, 'scope_approved', side_effect=slow), \
+                patch.object(ci_status.time, 'monotonic', side_effect=lambda: now[0]):
+            result, fake = self.publish([self.approved_scope()], [self.run, self.pull, superseded], max_wait=10**6)
+        self.assertTrue(result)
+        self.assertNotIn('POST', [call[0] for call in fake.calls])
+        with patch.object(ci_status, 'scope_approved', side_effect=slow), \
+                patch.object(ci_status.time, 'monotonic', side_effect=lambda: now[0]):
+            result, fake = self.publish([self.approved_scope()], [self.run, self.pull, self.run, self.pull, {}],
+                                        max_wait=10**6)
+        self.assertTrue(result)
+        self.assertEqual([call[0] for call in fake.calls].count('POST'), 1)
+        self.assertEqual(sum('/actions/runs/' in call[1] for call in fake.calls), 2)
+
     def test_revoked_scope_posts_red_instead_of_leaving_old_green(self):
         record = self.approved_scope()
         with patch.object(ci_status, 'scope_approved', return_value=False) as approval:
@@ -246,8 +265,7 @@ class StatusIntentTests(unittest.TestCase):
     def test_resume_succeeds_when_build_passes_and_scope_approval_is_rejected(self):
         records = [self.record(context) for context in ('build', 'bump-guard')]
         records.append(self.approved_scope())
-        # The approved scope record reads its run and status fence again after its bors read.
-        fake = FakeGitHub([self.run, self.pull, {}, {}, self.run, self.pull, {}])
+        fake = FakeGitHub([self.run, self.pull, {}, {}, {}])
         with patch.object(ci_status, 'GitHub', return_value=fake), \
                 patch.object(ci_status, 'scope_approved', side_effect=[True, True, False]), \
                 patch.object(sys, 'argv', ['ci_status.py', 'resume', str(records[0][0].parent)]):

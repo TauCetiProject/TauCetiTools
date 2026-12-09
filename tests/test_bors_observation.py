@@ -123,6 +123,31 @@ class Retries(unittest.TestCase):
                 self.assertEqual((result, calls), (OBSERVATION, 2))
                 self.assertEqual(self.clock.sleeps, [bors_observation.RETRY_DELAYS[0]])
 
+    def test_a_connection_closed_before_the_status_line_is_retried(self):
+        for failure in (http.client.RemoteDisconnected('closed'),
+                        urllib.error.URLError(http.client.RemoteDisconnected('closed'))):
+            with self.subTest(failure=type(failure).__name__):
+                result, calls, _ = self.fetch([failure, response()])
+                self.assertEqual((result, calls), (OBSERVATION, 2))
+
+    def test_a_redirected_admission_read_is_not_retried(self):
+        def redirected(request, timeout):
+            # What urllib's redirect handler leaves on the request before the target fails.
+            request.redirect_dict = {request.full_url: 1}
+            raise http_error(503)
+
+        with mock.patch.object(bors_observation.urllib.request, 'urlopen', side_effect=redirected) as opened, \
+                self.assertRaises(ValueError):
+            bors_observation.observation_with_admission(7)
+        self.assertEqual(opened.call_count, 1)
+
+    def test_a_shorter_caller_budget_is_kept(self):
+        with mock.patch.object(bors_observation.urllib.request, 'urlopen',
+                               side_effect=[TimeoutError()] * 3) as opened, self.assertRaises(TimeoutError):
+            bors_observation.observation(7, budget=5)
+        self.assertEqual([call.kwargs['timeout'] for call in opened.call_args_list],
+                         [5, 5 - bors_observation.RETRY_DELAYS[0]])
+
     def test_three_attempts_at_most(self):
         result, calls, _ = self.fetch([TimeoutError(), TimeoutError(), TimeoutError(), response()])
         self.assertIsInstance(result, TimeoutError)
