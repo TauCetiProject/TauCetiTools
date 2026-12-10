@@ -603,6 +603,18 @@ test('focused surveys opt into the union of primary and consumer roadmaps',async
    [4,'Topology','Roadmap: Topology\n> Consumer roadmap: PDE\n```text\nConsumer roadmap: PDE\n```'],
    [5,'Topology','Roadmap: Topology\nConsumer roadmap: PDE'],
    [6,'Topology','Roadmap: Topology\nConsumer roadmap: pde'],
+   [7,'Topology',[
+    'Roadmap: Topology',
+    '````markdown',
+    '```',
+    'Consumer roadmap: PDE',
+    '```` still inside the example',
+    'Consumer roadmap: PDE',
+    '~~~~',
+    'Consumer roadmap: PDE',
+    '`````  ',
+    'Consumer roadmap: Algebra',
+   ].join('\n')],
   ]) {
    const sha=number.toString(16).repeat(40);
    await state.put('pr',String(number),{number,state:'OPEN',headRefOid:sha,body,labels:[{name:'roadmap/'+area}],author:{login:'fixture'}});
@@ -644,6 +656,9 @@ test('focused surveys opt into the union of primary and consumer roadmaps',async
   assert.equal(prereq.review.meta.states.reuse,'blocking_request');
   assert.ok(expanded.data.every(r=>!Object.hasOwn(r.pr,'body')));
   assert.deepEqual((await query({roadmap:'PDE',numbers:'4',consumers:'1'})).data.map(r=>r.pr.number),[4]);
+  const algebra=await query({roadmap:'Algebra',consumers:'1'});
+  assert.deepEqual(algebra.data.map(r=>r.pr.number),[7]);
+  assert.deepEqual(algebra.data[0].pr.consumer_roadmaps,['Algebra']);
   assert.equal(network,0);
  }finally{await db.close();}
 });

@@ -14,14 +14,17 @@ export function consumerRoadmaps(body:string): string[] {
   const areas=new Set<string>();
   let fence:string | null=null;
   for(const line of (body || '').split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/)) {
-    const stripped=line.trimStart(),marker=stripped.slice(0,3);
-    if(marker==='```' || marker==='~~~') {
-      if(fence===null)fence=marker;
-      else if(fence===marker)fence=null;
-    } else if(fence===null && !stripped.startsWith('>')) {
-      const match=line.match(/^Consumer roadmap:\s*(\S+)\s*$/);
-      if(match)areas.add(match[1]);
+    const marker=line.trimStart().match(/^(`{3,}|~{3,})(.*)$/);
+    if(fence!==null) {
+      if(marker && marker[1][0]===fence[0] && marker[1].length>=fence.length && !marker[2].trim())fence=null;
+      continue;
     }
+    if(marker) {
+      fence=marker[1];
+      continue;
+    }
+    const match=line.match(/^Consumer roadmap:\s*(\S+)\s*$/);
+    if(match)areas.add(match[1]);
   }
   return [...areas].sort();
 }
