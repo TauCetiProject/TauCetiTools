@@ -5,6 +5,30 @@
 #
 # Usage: bash scripts/lake-cache-get.sh <project-dir>
 #        LAKE_CACHE_BASE_REV=<sha> bash scripts/lake-cache-get.sh <project-dir>
+#        bash scripts/lake-cache-get.sh --package <name> <consumer-dir>
+#        TAUCETI_CACHE_PACKAGE=<name> bash scripts/lake-cache-get.sh <consumer-dir>
+#
+# Package mode (`--package <name>`, or TAUCETI_CACHE_PACKAGE) is for projects that depend on
+# Tau Ceti. It is a retry wrapper over native `lake cache get --package=<name>`, run in the
+# consumer's workspace with no LAKE_CONFIG override and no --service/--repo, so Lake reads the
+# dependency's own declared `downloadCacheService` (Tau Ceti's trusted channel) at its manifest
+# revision. Lake prefers LAKE_CACHE_ARTIFACT_ENDPOINT/LAKE_CACHE_REVISION_ENDPOINT to that
+# declaration, so this mode unsets them for Lake. A service of the same name in the caller's
+# LAKE_CONFIG or ~/.lake/config.toml can still shadow the declared one. Name one package: a bare
+# `lake cache get` also asks Reservoir for Mathlib's dependencies, whose outputs it may lack, and
+# then fails. LAKE_CACHE_MAX_REVS is passed on as `--max-revs` only when set;
+# LAKE_CACHE_BASE_REV, PUBLIC_ARTIFACT_ENDPOINT/PUBLIC_REVISION_ENDPOINT and
+# TAUCETI_CACHE_REPOSITORY are not used. The retry, challenge backoff, miss handling and
+# discard-on-failure below are shared. The discard removes Lake's cache directory for that
+# workspace (`lake env printenv LAKE_CACHE_DIR`, a relative one taken from <consumer-dir>) only
+# when it lies inside <consumer-dir>, as with LAKE_CACHE_DIR=<consumer-dir>/.lake/cache.
+# Otherwise the partial cache stays in place, and only the $GITHUB_ENV lines switch it off for
+# later steps. Those lines do not override a later step's own `env:`, so a CI caller that relies
+# on the discard keeps LAKE_CACHE_DIR inside the project and does not re-enable the cache per
+# step. From a consumer's root (the TauCeti shim needs `uv` and runs TauCetiTools main):
+#   bash .lake/packages/TauCeti/scripts/lake-cache-get.sh --package TauCeti .
+#
+# The default mode, described below, is TauCeti's own CI and its contributors' checkouts.
 #
 # Reads PUBLIC_ARTIFACT_ENDPOINT / PUBLIC_REVISION_ENDPOINT from the environment (the
 # LAKE_CACHE_*_PUBLIC repo variables), defaulting to the public cache both this project's CI and
@@ -38,7 +62,26 @@
 # https://github.com/TauCetiProject/TauCeti/issues/2062.
 set -euo pipefail
 
+PACKAGE="${TAUCETI_CACHE_PACKAGE:-}"
+case "${1:-}" in
+  --package)
+    [ "$#" -ge 2 ] || { echo "::error::--package needs a package name"; exit 1; }
+    PACKAGE="$2"; shift 2
+    [ -n "$PACKAGE" ] || { echo "::error::--package needs a package name"; exit 1; } ;;
+  --package=*)
+    PACKAGE="${1#--package=}"; shift
+    [ -n "$PACKAGE" ] || { echo "::error::--package needs a package name"; exit 1; } ;;
+esac
+case "$PACKAGE" in
+  *[[:cntrl:]]*) echo "::error::the package name must not contain control characters"; exit 1 ;;
+  -*) echo "::error::package name '$PACKAGE' must not start with '-'"; exit 1 ;;
+esac
+# Package mode passes `--max-revs` only when the caller chose a limit; Lake's own default applies otherwise.
+MAX_REVS_GIVEN="${LAKE_CACHE_MAX_REVS:+1}"
 PROJECT_DIR="${1:?usage: lake-cache-get.sh <project-dir>}"
+if [ "$#" -gt 1 ]; then
+  echo "::error::usage: lake-cache-get.sh [--package <name>] <project-dir>"; exit 1
+fi
 if [ "${TAUCETI_SOURCE_CANDIDATE:-}" = true ]; then
   : "${TAUCETI_CACHE_REPOSITORY:?source candidate cache scope is required}"
 fi
@@ -52,10 +95,13 @@ esac
 # Define the read services in a Lake system config and select one with `--service`
 # (the env-var form of endpoint config is deprecated). Anonymous GETs, so no key here.
 # lake-cache-services.sh is shared with repair-cache-get.sh, which reads the same file.
+# Package mode reads the dependency's declared service instead, so it writes no config.
 # shellcheck source=lake-cache-services.sh
 . "$(dirname -- "${BASH_SOURCE[0]}")/lake-cache-services.sh"
 CFG="${RUNNER_TEMP:-/tmp}/lake-cache.toml"
-write_lake_cache_config "$CFG" "$PUBLIC_ARTIFACT_ENDPOINT" "$PUBLIC_REVISION_ENDPOINT"
+if [ -z "$PACKAGE" ]; then
+  write_lake_cache_config "$CFG" "$PUBLIC_ARTIFACT_ENDPOINT" "$PUBLIC_REVISION_ENDPOINT"
+fi
 
 # Discarding the cache must never fail. A plain `rm -rf` on a directory that Lake's stragglers
 # are still writing into exits 1 with "Directory not empty", and under `set -e` that killed the
@@ -65,8 +111,23 @@ write_lake_cache_config "$CFG" "$PUBLIC_ARTIFACT_ENDPOINT" "$PUBLIC_REVISION_END
 # attempt, not that the bytes are reclaimed promptly. The rename is rename(2) alone: `mv` copies
 # when rename fails with EXDEV, which is what renaming a lower-layer directory of the shared
 # build tree's overlay does (scripts/shared_tree.py), and that would copy the whole cache up.
+#
+# In package mode the directory is whichever one Lake uses for the consumer's workspace. Without
+# LAKE_CACHE_DIR that is the per-user cache every other project shares, so it is discarded only
+# when it lies inside the project; otherwise the $GITHUB_ENV lines below alone switch it off.
 discard_cache() {
   local d="$PROJECT_DIR/.lake/cache"
+  if [ -n "$PACKAGE" ]; then
+    d="$( (cd "$PROJECT_DIR" && lake env printenv LAKE_CACHE_DIR) 2>/dev/null | tail -n 1 || true)"
+    case "$d" in ''|/*) ;; *) d="$PROJECT_DIR/$d" ;; esac
+    if [ -z "$d" ] || ! python3 -c '
+import os, sys
+project, cache = (os.path.realpath(p) for p in sys.argv[1:])
+sys.exit(cache == project or os.path.commonpath([project, cache]) != project)' "$PROJECT_DIR" "$d"; then
+      echo "::warning::leaving Lake's cache directory ${d:-(unknown)} in place: it is not inside $PROJECT_DIR"
+      return 0
+    fi
+  fi
   [ -e "$d" ] || return 0
   if python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$d" "$d.discard.$$" 2>/dev/null; then
     rm -rf "$d.discard.$$" 2>/dev/null || true
@@ -119,8 +180,13 @@ lookup() {
     LOG="${RUNNER_TEMP:-/tmp}/cache-get-$LOG_INDEX.log"
     rc=0
     started=$SECONDS
-    ( cd "$PROJECT_DIR" && LAKE_CONFIG="$CFG" lake cache get --service tauceti-public \
-        --repo "${TAUCETI_CACHE_REPOSITORY:-TauCetiProject/TauCeti}" "$@" ) > "$LOG" 2>&1 || rc=$?
+    if [ -n "$PACKAGE" ]; then
+      ( cd "$PROJECT_DIR" && unset LAKE_CACHE_ARTIFACT_ENDPOINT LAKE_CACHE_REVISION_ENDPOINT &&
+          lake cache get --package="$PACKAGE" "$@" ) > "$LOG" 2>&1 || rc=$?
+    else
+      ( cd "$PROJECT_DIR" && LAKE_CONFIG="$CFG" lake cache get --service tauceti-public \
+          --repo "${TAUCETI_CACHE_REPOSITORY:-TauCetiProject/TauCeti}" "$@" ) > "$LOG" 2>&1 || rc=$?
+    fi
     # Native --quiet/--log-level still replay informational logs on cache failure
     # (Lake v4.36.0-rc2 LogConfig). Keep complete raw attempts and filter only
     # recognized success records so partial-failure retries are quiet too.
@@ -163,6 +229,7 @@ lookup() {
 # the main commit that has published outputs, so the walk alone would miss it. Only a miss for
 # the base falls back to the walk; a transfer failure is unclean like any other.
 BASE_REV="${LAKE_CACHE_BASE_REV:-}"
+if [ -n "$PACKAGE" ]; then BASE_REV=""; fi
 case "$BASE_REV" in
   '') ;;
   *[!0-9a-f]*) echo "::warning::ignoring LAKE_CACHE_BASE_REV '$BASE_REV', which is not a full commit SHA"; BASE_REV="" ;;
@@ -176,7 +243,14 @@ if [ -n "$BASE_REV" ]; then
     miss) echo "Lake cache: no outputs for base revision $BASE_REV; walking up to $LAKE_CACHE_MAX_REVS revisions from HEAD" ;;
   esac
 fi
-if [ "$outcome" = miss ]; then
+if [ -n "$PACKAGE" ]; then
+  if [ -n "$MAX_REVS_GIVEN" ]; then
+    lookup "$PACKAGE" --max-revs="$LAKE_CACHE_MAX_REVS"
+  else
+    lookup "$PACKAGE"
+  fi
+  if [ "$outcome" = clean ]; then echo "Lake cache: fetched the outputs of package $PACKAGE"; fi
+elif [ "$outcome" = miss ]; then
   lookup walk --max-revs="$LAKE_CACHE_MAX_REVS"
   if [ "$outcome" = clean ]; then echo "Lake cache: fetched outputs found by walking up to $LAKE_CACHE_MAX_REVS revisions from HEAD"; fi
 fi
@@ -193,7 +267,11 @@ if [ "$clean" != 1 ]; then
   # not witness that. A cache the build cannot fully resolve is worse than none, because each
   # unresolvable entry becomes a build failure rather than a rebuild under `--iofail`.
   # Discarding it restores the no-cache path exactly.
-  echo "::warning::lake cache get did not complete cleanly; discarding the cache and building TauCeti/ from scratch"
+  if [ -n "$PACKAGE" ]; then
+    echo "::warning::lake cache get --package=$PACKAGE did not complete cleanly; discarding the cache and building $PACKAGE from source"
+  else
+    echo "::warning::lake cache get did not complete cleanly; discarding the cache and building TauCeti/ from scratch"
+  fi
   discard_cache
   # Empty is NOT off: Lake parses an empty LAKE_ARTIFACT_CACHE as "unspecified" and then defaults
   # artifact-cache reads to true, and an empty LAKE_CACHE_DIR falls back to the workspace's own

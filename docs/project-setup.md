@@ -877,6 +877,40 @@ store it only in the trusted publication job; ordinary PR builds never publish s
 Use the configured repository identity in cache mappings. No downstream inherits Tau Ceti's
 writer credentials or bucket permissions.
 
+A project that depends on Tau Ceti fetches Tau Ceti's outputs with native Lake, after
+`lake exe cache get` and before `lake build`:
+
+```sh
+lake cache get --package=TauCeti
+```
+
+Tau Ceti's lakefile declares its trusted channel as the package's `downloadCacheService`, so no
+`--service`, `--repo` or Lake system configuration is needed. This works only when the pinned Tau
+Ceti revision contains that declaration (TauCetiProject/TauCeti#57133, not yet merged); with an
+older pin Lake falls back to its default service and finds no Tau Ceti outputs. The trusted channel
+holds outputs only for the `main-YYYY-MM-DD` snapshot tags and toolchain tags, so pin Tau Ceti at
+one of those. Name the package: a bare `lake cache get` also asks Reservoir for Mathlib's
+dependencies and fails when it lacks their outputs. `LAKE_CACHE_ARTIFACT_ENDPOINT` and
+`LAKE_CACHE_REVISION_ENDPOINT` take precedence over the declaration, and a service of the same name
+in `LAKE_CONFIG` or `~/.lake/config.toml` can shadow it, so keep those clear.
+
+In CI, Tau Ceti's wrapper can add retries and Cloudflare challenge backoff to the same command.
+Tau Ceti's `scripts/lake-cache-get.sh` is a shim that needs `uv` and runs TauCetiTools `main`,
+unpinned:
+
+```sh
+bash .lake/packages/TauCeti/scripts/lake-cache-get.sh --package TauCeti .
+```
+
+It hides the two endpoint variables from Lake. If the fetch stays incomplete it discards Lake's
+cache directory, but only when that directory lies inside the project (for instance
+`LAKE_CACHE_DIR=$PWD/.lake/cache`); otherwise the partial cache stays in place. Either way it
+appends lines to `$GITHUB_ENV` that turn the artifact cache off for later steps, so the build
+compiles Tau Ceti from source. Those lines do not override a later step's own `env:`, so a caller
+that relies on them must not set `LAKE_CACHE_DIR` or `LAKE_ARTIFACT_CACHE` again per step, and
+should keep `LAKE_CACHE_DIR` inside the project. Without `--package` the script serves Tau Ceti's
+own CI and checkouts, reading the shared channel that also holds untagged `main` commits.
+
 Dot-notation lint has a separate, optional parsing-context cache:
 
 ```sh
