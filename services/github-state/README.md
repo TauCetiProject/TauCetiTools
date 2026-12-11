@@ -15,6 +15,15 @@ Authenticated clients retain background demand.
 
 Public queries require the `PUBLIC_QUERY_LIMIT` binding (1,200 queries per minute per client IP, including individual batch queries). Identical reads share preparation and public reads use a separate page cache bounded at sixteen entries and 12 MiB of serialized results. Shared-IP fleets have room for normal survey, dispatch and continuation bursts; public reads have no separate concurrency refusal or total-snapshot size cutoff. Set `PUBLIC_READ_REPOSITORIES = "[]"` explicitly to revoke public access; `keep_vars` preserves omitted deployment variables.
 
+A compact `survey` query for a specific roadmap may pass `consumers: "1"`
+in its query arguments. This includes PRs whose primary roadmap or standalone
+`Consumer roadmap:` declaration matches the requested area, with one row per
+PR. Opt-in rows include the projected `consumer_roadmaps` names. The service
+keeps PR descriptions in storage and serves normal status and review facts for
+the selected rows. Requests without the opt-in keep their existing selection
+and response shape. Explicit PR numbers still take precedence, and the
+inventory-wide author counts use their existing primary-roadmap rules.
+
 Authenticated reporting clients can read
 `GET /v1/runner-capacity/cached?repository=OWNER/REPO` without initiating
 discovery, token acquisition, or provider requests. This returns `read_only: true`

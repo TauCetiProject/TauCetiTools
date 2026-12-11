@@ -116,6 +116,7 @@ export function validateQuery(q: Query): void {
     if(q.operation==='refs' && key==='name' && value==='main')continue;
     if(typeof value==='number' && !Number.isSafeInteger(value))throw new Error('unsafe numeric argument; send decimal IDs as strings');
     if(q.operation==='survey') {
+      if(key==='consumers' && value==='1')continue;
       if(!['roadmap','skip','numbers','stages'].includes(key) || typeof value!=='string' || value.length>4096) throw new Error('invalid survey scope');
       if(key==='numbers' && !/^(?:[1-9][0-9]*(?:,[1-9][0-9]*)*)?$/.test(value)) throw new Error('invalid survey targets');
       continue;
