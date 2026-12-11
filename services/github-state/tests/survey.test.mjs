@@ -60,6 +60,19 @@ test('old coordination comments and cached fragments do not project claims',()=>
  assert.equal('markers' in facts.summarizeFragments([{meta:null,rebase_heads:[],marker:{head:'a'.repeat(40),expires_at:9999999999}}],[]),false);
 });
 
+test('the facts name the account that posted the selected board, and none for an index built before the field',()=>{
+ const board=(id,updated,login)=>({id,updated_at:updated,user:{login},body:'<!--tauceti-scoreboard--> <!--tauceti-meta:v1 '+JSON.stringify({head_sha:'a'.repeat(40),states:{reuse:'green'},submitted_by:'claimed'})+'-->'});
+ const older=board('1','2026-11-16T10:00:00Z','Reviewer'),newer=board('2','2026-11-16T11:00:00Z','outsider');
+ assert.equal(facts.summarize([older,newer],[]).meta_author,'outsider');
+ assert.equal(facts.summarize([newer,older],[]).meta_author,'outsider');
+ assert.equal(facts.summarize([older],[]).meta_author,'Reviewer');
+ assert.equal(facts.issueFragment({id:'3',body:'no board',user:{login:'x'}}).author,null);
+ const {author,...legacy}=facts.issueFragment(newer);
+ assert.equal(author,'outsider');
+ assert.equal(facts.summarizeFragments([legacy],[]).meta_author,null);
+ assert.equal(facts.summarizeFragments([],[]).meta_author,null);
+});
+
 test('scoreboard selection is independent of comment order (the parity fixture checks it against Python)',()=>{
  const board=(id,updated,state)=>({id,updated_at:updated,body:'<!--tauceti-scoreboard--> <!--tauceti-meta:v1 '+JSON.stringify({head_sha:'a'.repeat(40),states:{reuse:state},submitted_by:'r'+id})+'-->'});
  const tied=[board('7','2026-11-16T18:00:00Z','green'),board('12','2026-11-16T18:00:00Z','blocking_request'),board('9','2026-11-16T18:00:00Z','green')];

@@ -115,7 +115,7 @@ test('large inventory filters before statuses and serves compact facts in one pa
   const hydrated=db.prepare('INSERT INTO survey_hydrated VALUES(?,?)');
   for(let i=1;i<=5000;i++) {
    const row={number:i,state:'OPEN',headRefOid:'a'.repeat(40),labels:[{name:'roadmap/'+(i<=20?'PDE':'Topology')}],target_focuses:[]},data=JSON.stringify(row);
-   await resource.run('pr',String(i),'',data,'',Date.now(),0,0);await inventory.run(String(i),data);await member.run('open_prs:{}',String(i));await hydrated.run(String(i),'tauceti-survey-facts/v1:completed-scoreboards:queue-recovery');
+   await resource.run('pr',String(i),'',data,'',Date.now(),0,0);await inventory.run(String(i),data);await member.run('open_prs:{}',String(i));await hydrated.run(String(i),'tauceti-survey-facts/v1:completed-scoreboards:queue-recovery:board-author');
   }
   let statusReads=0;const rows=state.statusRows.bind(state);state.statusRows=async(...args)=>{statusReads++;return rows(...args);};
   const result=await state.query({repository:'org/repo',operation:'survey',args:{roadmap:'PDE'}});
@@ -583,7 +583,7 @@ test('existing init fragments are rebuilt from cached comments without GitHub re
   await state.maintenance();
   assert.equal(JSON.parse(await state.projectedSurvey('7')).meta.head_sha,'old');
   const marker=(await db.prepare('SELECT contract FROM survey_hydrated WHERE number=?').get('7')).contract;
-  assert.equal(marker,'tauceti-survey-facts/v1:completed-scoreboards:queue-recovery');
+  assert.equal(marker,'tauceti-survey-facts/v1:completed-scoreboards:queue-recovery:board-author');
   assert.equal((await state.surveyHealth()).contract,'tauceti-survey-facts/v1','public contract remains compatible');
   await state.prepareDiagnostics();
   assert.equal(state.diagnostics.survey.hydrated,1,'prepared health uses the internal index marker');
