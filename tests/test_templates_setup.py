@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from tauceti_tools.cli import main
 from tauceti_tools.credentials import app_setup
+from tauceti_tools.deployment import app_manifest
 from tauceti_tools.doctor import Finding
 from tauceti_tools.project import CANONICAL, ConfigError, load
 from tauceti_tools.templates import ASSETS, configuration_pr, materialize, run_script, write_project
@@ -107,6 +108,32 @@ class SetupTemplateTests(SetupFixture):
                 self.assertNotIn("--labels-only", workflow)
                 self.assertIn("scripts/pr_status/batch.py", workflow)
                 self.assertFalse((checkout / ".github/workflows/zulip-healthcheck.yml").exists())
+
+    def test_members_read_is_requested_and_registered_only_to_list_a_signers_team(self):
+        from tauceti_tools.project import parse
+        from tauceti_tools.scaffold import initial_configuration
+
+        cases = [("one/Project", None, False), ("one/Project", "*", False), ("one/Project", "alice, bob", False),
+                 ("one/Project", "@one/reviewers", True), ("TauCetiProject/TauCeti", None, True),
+                 ("TauCetiProject/TauCeti", "*", False)]
+        pins = self.config.read_text().partition("\n[tools.tools]")
+        for index, (repository, signers, expected) in enumerate(cases):
+            with self.subTest(repository=repository, signers=signers):
+                text = initial_configuration(repository, "human") + "".join(pins[1:])
+                if signers:
+                    text += f'[review]\nsigners = "{signers}"\n'
+                checkout = self.root / f"signers-{index}"
+                checkout.mkdir()
+                project = parse(text.encode())
+                write_project(project, checkout)
+                workflow = (checkout / ".github/workflows/pr-status.yml").read_text()
+                self.assertEqual(workflow.count("permission-members: read"), int(expected))
+                # The App a project is told to register can mint the token its workflow asks for.
+                self.assertEqual(app_manifest(project, "automation")["default_permissions"].get("members"),
+                                 "read" if expected else None)
+                self.assertEqual("Organization permissions: Members: Read-only" in app_setup(project, "automation")[1][1],
+                                 expected)
+                self.assertNotIn("members", app_manifest(project, "collector")["default_permissions"])
 
     def test_app_permission_prerequisite_precedes_registration(self):
         _, steps = app_setup(self.project, "automation", organization=True)
