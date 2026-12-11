@@ -340,7 +340,8 @@ def run_script(name: str, args: list[str], project: Project | None = None) -> in
         destination = Path(tempfile.mkdtemp(prefix="tauceti-scripts-"))
         materialize(project, destination, policy_dir=root / "scripts", qualified=name in LOCAL_SCRIPTS)
         executable = destination / name
-    command = [sys.executable, str(executable)] if executable.suffix == ".py" else ["bash", str(executable)]
+    # Resolve bash through PATH: on Windows a bare "bash" finds System32's WSL launcher first.
+    command = [sys.executable, str(executable)] if executable.suffix == ".py" else [shutil.which("bash") or "bash", str(executable)]
     try:
         env = dict(os.environ)
         if project is not None:
