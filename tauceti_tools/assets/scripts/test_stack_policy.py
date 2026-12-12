@@ -668,6 +668,75 @@ class GitFixtures(unittest.TestCase):
         with self.assertRaises(sp.Gap):
             self.detector().detect(child)
 
+    def fast_commits(self, count, branch, parent):
+        """Build a long real history without starting Git once per commit."""
+        records = []
+        for number in range(1, count + 1):
+            message = f"history {number}"
+            records.append(f"commit refs/heads/{branch}\nmark :{number}\n"
+                           f"committer Fixture <fixture@example.invalid> {1700000000 + number} +0000\n"
+                           f"data {len(message)}\n{message}\n"
+                           f"from {parent if number == 1 else ':' + str(number - 1)}\n\n")
+        subprocess.run(["git", "-C", str(self.root), "fast-import", "--quiet"],
+                       input="".join(records).encode(), check=True, capture_output=True)
+
+    def test_main_above_64000_preserves_clean_stack_and_candidate_bounds(self):
+        self.fast_commits(64000, "main", self.base)
+        self.assertEqual(git(self.root, "rev-list", "--count", "main"), "64001")
+        git(self.root, "checkout", "-b", "standalone", "main")
+        self.write("standalone", "own work\n")
+        self.commit("standalone")
+        standalone = self.pr(1)
+        git(self.root, "checkout", "-b", "parent", "main")
+        self.write("parent", "prerequisite\n")
+        self.commit("parent")
+        parent = self.pr(2)
+        git(self.root, "checkout", "-b", "child")
+        self.write("child", "dependent work\n")
+        self.commit("child")
+        child = self.pr(3)
+        self.fast_commits(sp.MAX_COMMITS + 1, "oversized", git(self.root, "rev-parse", "main"))
+        git(self.root, "checkout", "oversized")
+        oversized = self.pr(4)
+
+        detector = self.detector()
+        self.assertIsNone(detector.detect(standalone)[0])
+        self.assertEqual(detector.source.commits(standalone.head), {standalone.head})
+        evidence, _ = detector.detect(child)
+        self.assertEqual(evidence.parent, parent.number)
+        self.assertEqual(evidence.commit, parent.head)
+        with self.assertRaisesRegex(sp.Gap, "non-main history exceeds bound or reaches shallow boundary"):
+            detector.detect(oversized)
+        remaining = (detector.source.root / "shallow").read_text().splitlines()
+        self.assertTrue(remaining)
+        for revision in remaining:
+            self.assertEqual(subprocess.run(["git", "-C", str(self.root), "merge-base", "--is-ancestor",
+                                             revision, "main"], capture_output=True).returncode, 1)
+
+    def test_nested_main_shallow_boundaries_are_removed_without_losing_candidate_boundary(self):
+        self.write("next", "main advances\n")
+        middle = self.commit("middle")
+        self.write("last", "main advances again\n")
+        self.commit("last")
+        git(self.root, "checkout", "-b", "candidate")
+        self.write("candidate", "unlanded work\n")
+        candidate = self.commit("candidate")
+        self.pr(1)
+        source = self.detector().source
+        shallow = source.root / "shallow"
+        shallow.write_text("\n".join([self.base, middle, candidate]) + "\n")
+        source.restore_main_ancestry()
+        self.assertEqual(shallow.read_text().splitlines(), [candidate])
+
+    def test_failed_shallow_ancestry_check_retains_boundaries(self):
+        source = self.detector().source
+        shallow = source.root / "shallow"
+        shallow.write_text(self.base + "\n")
+        with patch.object(source, "git", return_value=SimpleNamespace(returncode=128)):
+            with self.assertRaisesRegex(sp.Gap, "cannot verify shallow boundary against main"):
+                source.restore_main_ancestry()
+        self.assertEqual(shallow.read_text(), self.base + "\n")
+
 
 class FakeAPI:
     def __init__(self, child, parent, main):
