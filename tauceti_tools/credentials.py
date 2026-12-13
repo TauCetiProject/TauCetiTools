@@ -3,7 +3,7 @@
 import shlex
 from pathlib import Path
 
-from .deployment import app_manifest
+from .deployment import ORGANIZATION_PERMISSIONS, app_manifest
 
 
 def app_setup(project, role, *, organization=False):
@@ -11,11 +11,17 @@ def app_setup(project, role, *, organization=False):
     owner = project.content.split("/")[0]
     settings = (f"https://github.com/organizations/{owner}/settings/apps" if organization
                 else "https://github.com/settings/apps")
-    permissions = ", ".join(
-        {"statuses": "Commit statuses", "actions_variables": "Variables"}.get(name, name.replace("_", " ").title())
-        + ": " + ("Read and write" if access == "write" else "Read-only")
-        for name, access in manifest["default_permissions"].items()
-    )
+    def listed(organization_level):
+        return ", ".join(
+            {"statuses": "Commit statuses", "actions_variables": "Variables"}.get(name, name.replace("_", " ").title())
+            + ": " + ("Read and write" if access == "write" else "Read-only")
+            for name, access in manifest["default_permissions"].items()
+            if (name in ORGANIZATION_PERMISSIONS) == organization_level
+        )
+
+    permissions = listed(False)
+    if listed(True):
+        permissions += f". Organization permissions: {listed(True)}"
     repos = [project.content]
     if role == "claims":
         repos = [project.repos.get("claims", project.content + "-claims")]

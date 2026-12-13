@@ -174,6 +174,32 @@ class ProjectTests(unittest.TestCase):
         project = parse((text + '\n[tools.tools]\nrepo="one/Tools"\nref="main"\n').encode())
         self.assertEqual(project.tool("tools")["ref"], "main")
 
+    def test_scoreboard_signers_reach_the_review_engine_as_written(self):
+        text = initial_configuration("one/Project", "human")
+        self.assertNotIn("TAUCETI_SCOREBOARD_SIGNERS", parse(text.encode()).environment())
+        for value in ("@one/reviewers", "*", "alice, bob_2, review-app[bot]",
+                      "@one/reviewers since 2026-12-15T00:00:00Z", "alice, bob since 2026-12-15T01:00:00+01:00",
+                      "alice since 2028-02-29T23:59:59.5-08:00"):
+            with self.subTest(value=value):
+                project = parse((text + f'\n[review]\nsigners = "{value}"\n').encode())
+                self.assertEqual(project.environment()["TAUCETI_SCOREBOARD_SIGNERS"], value)
+                self.assertEqual(project._local_environment()["TAUCETI_SCOREBOARD_SIGNERS"], value)
+        for bad in ('""', '"@reviewers"', '"@one/team/extra"', '"alice; bob"', '"alice,,bob"', '["alice"]',
+                    '"* since 2026-12-15T00:00:00Z"', '"alice since 2026-12-15T00:00:00"', '"alice since noon"',
+                    '"alice since 2026-02-30T00:00:00Z"', '"@one/reviewers since 2026-12-15T24:30:00.5+01:00"'):
+            with self.subTest(bad=bad), self.assertRaises(ConfigError):
+                parse((text + f"\n[review]\nsigners = {bad}\n").encode())
+
+    def test_a_hosts_signers_stand_unless_the_project_sets_its_own(self):
+        text = initial_configuration("one/Project", "human")
+        for setting, expected in (("", "alice,bob"), ('\n[review]\nsigners = "@one/reviewers"\n', "@one/reviewers")):
+            with self.subTest(setting=setting), tempfile.TemporaryDirectory() as tmp, patch.dict(
+                    os.environ, {"XDG_STATE_HOME": tmp, "TAUCETI_SCOREBOARD_SIGNERS": "alice,bob"}, clear=True):
+                config = Path(tmp) / "project.toml"
+                config.write_text(text + setting)
+                bootstrap(["--conf", str(config)])
+                self.assertEqual(os.environ["TAUCETI_SCOREBOARD_SIGNERS"], expected)
+
     def test_inaccessible_repository_has_no_false_absence_or_implicit_creation(self):
         class Unavailable:
             def read(self, path):

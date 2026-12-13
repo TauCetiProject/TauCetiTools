@@ -8,6 +8,9 @@ from pathlib import Path
 
 from .project import DOCS, ConfigError, Project
 
+# App permissions GitHub's form lists under the organization, not the repository.
+ORGANIZATION_PERMISSIONS = frozenset({"members"})
+
 PERMISSIONS = {
     "automation": {
         "contents": "write",
@@ -68,12 +71,15 @@ def app_manifest(project: Project, role: str) -> dict:
         raise ConfigError(
             f"Set services.{role.replace('-', '_')}.url to the actual deployment URL before registering its App"
         )
+    permissions = dict(PERMISSIONS[role])
+    if role == "automation" and project.lists_signers_team:
+        permissions["members"] = "read"
     result = {
         "name": f"{project.content.split('/')[1]}-{role}",
         "url": url,
         "public": True,
         "description": f"{role} for {project.content}; installation does not grant hosted infrastructure access",
-        "default_permissions": PERMISSIONS[role],
+        "default_permissions": permissions,
         "default_events": EVENTS[role],
         "hook_attributes": {
             "url": url + ("/webhook/github" if role == "bors" else "/webhook/github"),
