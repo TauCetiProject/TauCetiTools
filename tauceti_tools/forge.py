@@ -168,6 +168,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# Rows asked of each collection request unless the caller chooses (Forgejo.pages).
+PAGE_SIZE = 50
+
+
 class Forgejo:
     """Direct reads and single-attempt mutations; never follows credential-bearing redirects.
 
@@ -250,19 +254,23 @@ class Forgejo:
             error = ForgeError if method == "GET" else AmbiguousWrite
             raise error(f"Forgejo {method} transport failed") from None
 
-    def pages(self, path, *, empty_null=False, counted=False, expected_headers=None):
+    def pages(self, path, *, empty_null=False, counted=False, expected_headers=None, page_size=PAGE_SIZE):
         """Yield bounded pages, without claiming the caller consumed a complete collection.
 
         A consumer may stop after its requested prefix. Consumers requiring the
         entire history must exhaust the iterator; hitting the page bound raises.
+        `page_size` is the `limit` asked of each request. Pull listings cost the server git work
+        for every row, so a caller may ask for smaller pages to keep each request short; the
+        server may still return fewer rows a page than asked.
         """
+        if type(page_size) is not int or page_size < 1:
+            raise ValueError("page size must be a positive integer")
         parsed = urllib.parse.urlsplit(path)
         if parsed.scheme or parsed.netloc or parsed.fragment:
             raise ValueError("collection path must be relative to the configured Forgejo API")
         query = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
         if any(k in {"page", "limit"} for k, _ in query):
             raise ValueError("collection owns page and limit parameters")
-        page_size = 50
         expected_total = None
         if counted:
             settings = self.request("GET", "settings/api")
@@ -294,20 +302,22 @@ class Forgejo:
                 if page * page_size >= total:
                     return
                 continue
-            # Only an empty page proves completion: server-side limits may be below 50.
+            # Only an empty page proves completion: server-side limits may be below page_size.
             if not batch:
                 return
             yield batch
         raise Incomplete("Forgejo collection exceeded the configured page limit")
 
-    def collection(self, path, *, empty_null=False, counted=False, expected_headers=None):
+    def collection(self, path, *, empty_null=False, counted=False, expected_headers=None, page_size=PAGE_SIZE):
         return [
             row
-            for batch in self.pages(path, empty_null=empty_null, counted=counted, expected_headers=expected_headers)
+            for batch in self.pages(
+                path, empty_null=empty_null, counted=counted, expected_headers=expected_headers, page_size=page_size
+            )
             for row in batch
         ]
 
-    def _numbered(self, path, *, limit=None, predicate=None):
+    def _numbered(self, path, *, limit=None, predicate=None, page_size=PAGE_SIZE):
         """Newest distinct issues/PRs, filtered before applying an optional limit.
 
         Native listings must use creation-descending order. De-duplication handles
@@ -316,7 +326,7 @@ class Forgejo:
         if limit is not None and (type(limit) is not int or limit < 1):
             raise ValueError("limit must be a positive integer")
         rows, seen = [], set()
-        for batch in self.pages(path):
+        for batch in self.pages(path, page_size=page_size):
             for row in batch:
                 if not isinstance(row, dict) or type(row.get("number")) is not int or row["number"] < 1:
                     raise Incomplete("Forgejo listing did not identify an issue or PR")
@@ -375,7 +385,9 @@ class Forgejo:
             raise Incomplete("Forgejo did not identify the retained pull head")
         return sha
 
-    def pulls(self, repository, *, state="open", limit=None, author=None, base=None, head=None, labels=()):
+    def pulls(
+        self, repository, *, state="open", limit=None, author=None, base=None, head=None, labels=(), page_size=PAGE_SIZE
+    ):
         if state not in {"open", "closed", "merged", "all"}:
             raise ValueError("invalid pull request state")
         query = {"state": "closed" if state == "merged" else state}
@@ -407,6 +419,7 @@ class Forgejo:
             author=author,
             limit=limit,
             predicate=matches,
+            page_size=page_size,
         )
 
     @staticmethod
