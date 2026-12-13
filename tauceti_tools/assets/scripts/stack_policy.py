@@ -35,7 +35,7 @@ MAX_BYTES = 2 * 1024 * 1024
 # TauCeti main grows by about 1,000 commits a day.
 MAX_MAIN_HISTORY = 1_000_000
 # One rev-list line per main commit: 41 bytes for SHA-1, 65 for SHA-256.
-MAX_MAIN_HISTORY_BYTES = 65 * (MAX_MAIN_HISTORY + 1)
+MAIN_HISTORY_LINE_BYTES = 65
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 
 
@@ -344,9 +344,11 @@ class Source:
 
     def fetch(self, prs):
         self.git("fetch", "--no-tags", "--filter=blob:none", "origin", self.main)
-        main_history = set(self.git("rev-list", f"--max-count={MAX_MAIN_HISTORY + 1}", self.main,
-                                    limit=MAX_MAIN_HISTORY_BYTES).stdout.decode().splitlines())
-        if len(main_history) > MAX_MAIN_HISTORY:
+        # Size the byte cap from the count so the count check always trips first.
+        bound = MAX_MAIN_HISTORY
+        main_history = set(self.git("rev-list", f"--max-count={bound + 1}", self.main,
+                                    limit=MAIN_HISTORY_LINE_BYTES * (bound + 1)).stdout.decode().splitlines())
+        if len(main_history) > bound:
             raise Gap("main history exceeds graph bound")
         for start in range(0, len(prs), 100):
             batch = prs[start:start + 100]
