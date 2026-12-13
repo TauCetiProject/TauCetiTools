@@ -145,7 +145,7 @@ class NativeClaims(unittest.TestCase):
             self.assertEqual(claim.acquire(), 0)
             claim.command("renew")
             claim.command("release")
-        self.assertEqual(calls, ["acquire", "renew", "release"], "one Git exchange each, all in the lease repository")
+        self.assertEqual(calls, ["acquire", "renew", "release"], "one claim.sh command each, all against the lease repository")
         self.assertEqual(
             {c.args[0].name for c in self.client.repository.call_args_list}, {"team/claims"}, "nor its API row"
         )

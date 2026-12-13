@@ -68,7 +68,7 @@ class ReviewSources(unittest.TestCase):
         lease = claim.call_args.args[0]
         self.assertEqual(lease, RepositoryIdentity(RepositoryRef(self.repo.forge, "TauCetiProject/tauceti-claims"), 4))
         self.assertEqual(claim.call_args.kwargs["source"], tauceti, "keys stay qualified by the PR's repository")
-        self.assertNotIn("legacy", claim.call_args.kwargs, "TauCeti itself is never read")
+        self.assertNotIn("legacy", claim.call_args.kwargs, "no lease is read in TauCeti")
         self.assertEqual(claim.call_args.kwargs["acquire_timeout"], 90)
         lookups = [c for c in self.api.repository.call_args_list if c.args[0].name == "TauCetiProject/tauceti-claims"]
         self.assertEqual(len(lookups), 1, "the lease repository's ID is read once per process")

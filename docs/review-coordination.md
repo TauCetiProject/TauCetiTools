@@ -38,7 +38,10 @@ TauCeti's tens of thousands of refs made every lease slow and loaded the forge. 
 client must lease in the same place, so this is the default in code.
 `TAUCETI_FORGEJO_CLAIM_REPO=owner/name` overrides it for testing; naming the content
 repository keeps leases there. Other content repositories lease in themselves. Keys
-stay qualified by the source, so a key is the same in either repository.
+stay qualified by the source, so a key is the same in either repository. A lease in
+one repository does not exclude a lease on the same key in another, and nothing reads
+the old place after a move: before pointing a project's leases at a new repository,
+every client that leases on it must move together, or the old ones must be stopped.
 
 With the default lease repository, acquiring, renewing and releasing a lease on a
 TauCeti pull request never touch TauCeti's refs. The `refs/tauceti-claims/*` refs

@@ -322,7 +322,7 @@ class ForgejoGitClaim(GitClaim):
         ).hexdigest()
         self.directory = base.absolute() / (scope + ".git")
         self.last_error = None
-        self._output = self._errors = b""
+        self._errors = b""
         self.git = shutil.which("git")
         if not self.git or not shutil.which("bash") or not shutil.which("jq"):
             raise OSError("native claims require Git, Bash and jq")
@@ -443,9 +443,9 @@ class ForgejoGitClaim(GitClaim):
             start_new_session=True,
         )
         timeout = self.acquire_timeout if verb == "acquire" and self.acquire_timeout else self.command_timeout
-        self._output = self._errors = b""
+        self._errors = b""
         try:
-            self._output, self._errors = process.communicate(timeout=timeout)
+            _, self._errors = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(process.pid, signal.SIGTERM)
