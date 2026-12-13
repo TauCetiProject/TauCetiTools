@@ -126,9 +126,19 @@ def pairs(path):
     return set(lines)
 
 
+# Checks reported without failing until a project opts in; see docs/local-lint-advisories.md.
+# TAUCETI_LOCAL_LINT_ENFORCE lists (space-separated) the advisory checks that fail the lint.
+ENFORCE = "TAUCETI_LOCAL_LINT_ENFORCE"
+
+
+def enforced():
+    return set(os.environ.get(ENFORCE, "").split())
+
+
 def diagnose(result, baseline, allowlist):
     failures = []
-    for finding in result["findings"]:
+    promoted = [f for f in result.get("advisories", []) if f["linter"] in enforced()]
+    for finding in result["findings"] + promoted:
         key = finding["linter"] + " " + finding["declaration"]
         if key not in baseline:
             failures.append(f"{key}: {finding['detail']}")
@@ -179,13 +189,16 @@ def main(argv=None):
         report = reports[0]
         if report["modules"] != len(modules):
             raise ValueError("local-lint: requested module count does not match checker report")
-        failures = diagnose(
-            report, pairs(project / "scripts/lint-baseline.txt"), pairs(project / "scripts/lint-nolints-allowlist.txt")
-        )
+        baseline = pairs(project / "scripts/lint-baseline.txt")
+        failures = diagnose(report, baseline, pairs(project / "scripts/lint-nolints-allowlist.txt"))
         print(
             f"local-lint: checked {len(modules)} changed module(s), {report['declarations']} declarations; "
             f"{report['doc_scanned']} documentation checks; {report['linters']} environment linters"
         )
+        for finding in report.get("advisories", []):
+            key = finding["linter"] + " " + finding["declaration"]
+            if finding["linter"] not in enforced() and key not in baseline:
+                print(f"advisory: {key}: {finding['detail']}")
         for message in failures:
             print(message)
         return 1 if failures else 0
