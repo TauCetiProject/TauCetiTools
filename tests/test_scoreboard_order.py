@@ -4,7 +4,7 @@ import itertools
 import json
 import unittest
 
-from tauceti_tools.survey_facts import scoreboard, scoreboard_order
+from tauceti_tools.survey_facts import scoreboard, scoreboard_order, summarize
 
 HEAD = "a" * 40
 
@@ -58,6 +58,19 @@ class ScoreboardOrderTest(unittest.TestCase):
         self.assertLess(scoreboard_order({"id": True, "updated_at": "x"}),
                         scoreboard_order({"id": "0", "updated_at": "x"}))
         self.assertEqual(scoreboard_order({"id": " 5"})[1], -1)
+
+    def test_the_facts_name_the_account_that_posted_the_selected_board(self):
+        # Every fixture board claims `submitted_by: reviewer-<id>`; the author is the comment's.
+        older = board(1, "2026-11-16T10:00:00Z", {"reuse": "green"}) | {"user": {"login": "Reviewer"}}
+        newer = board(2, "2026-11-16T11:00:00Z", {"reuse": "green"}) | {"user": {"login": "outsider"}}
+        for comments in itertools.permutations([older, newer]):
+            self.assertEqual(summarize(list(comments), [])["meta_author"], "outsider")
+        self.assertEqual(summarize([older], [])["meta_author"], "Reviewer")
+        unfinished = board(3, "2026-11-16T12:00:00Z", {}, mode="init") | {"user": {"login": "later"}}
+        self.assertEqual(summarize([older, unfinished], [])["meta_author"], "Reviewer")
+        for user in (None, {}, {"login": ""}, {"login": 7}):
+            self.assertIsNone(summarize([newer | {"user": user}], [])["meta_author"])
+        self.assertIsNone(summarize([{"body": "no board", "user": {"login": "x"}}], [])["meta_author"])
 
 
 if __name__ == "__main__":

@@ -60,7 +60,12 @@ def cases():
                     + "-->"
                 )
             issues.append(
-                {"id": str(j + 1), "body": body, "updated_at": str(rng.randrange(3)), "user": {"login": "peer"}}
+                {
+                    "id": str(j + 1),
+                    "body": body,
+                    "updated_at": str(rng.randrange(3)),
+                    "user": rng.choice([{"login": "peer"}, {"login": "Reviewer"}, {"login": ""}, {}, None]),
+                }
             )
         issues.append(
             {

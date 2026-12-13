@@ -3,7 +3,8 @@ import spec from '../../../tauceti_tools/survey_contract.json';
 export const SURVEY_CONTRACT=spec.id;
 // Rebuild derived fragments from cached comments; keep the public wire contract unchanged.
 // queue-recovery: rebase_authors gained tauceti-queue[bot], so cached queue comments are reprojected.
-export const SURVEY_INDEX_VERSION=spec.id+':completed-scoreboards:queue-recovery';
+// board-author: scoreboard fragments gained the comment's author, so cached boards are reprojected.
+export const SURVEY_INDEX_VERSION=spec.id+':completed-scoreboards:queue-recovery:board-author';
 const object=(v:any)=>v!==null && typeof v==='object' && !Array.isArray(v);
 const parse=(text:string)=>{try{return JSON.parse(text);}catch{return null;}};
 const matches=(pattern:string,body:string)=>[...body.matchAll(new RegExp(pattern,'g'))];
@@ -34,7 +35,9 @@ export function issueFragment(c:any): any {
   const body=c.body || '',meta=matches(spec.meta_pattern,body);
   const parsed=meta.length?parse(meta[meta.length-1][1]):null;
   const rebase=spec.rebase_authors.includes(c.user?.login) && body.startsWith('Merge-queue recovery for head `')?body.split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/).flatMap((line:string)=>line.match(/^<!--tauceti-rebase:v1 ([a-f0-9]{40})-->$/)?.slice(1) || []):[];
-  return {id:String(c.id),updated:c.updated_at || c.created_at || '',meta:body.includes(spec.scoreboard)?compactMeta(parsed):null,rebase_heads:rebase};
+  const board=body.includes(spec.scoreboard)?compactMeta(parsed):null,login=c.user?.login;
+  // The author is the account that posted the comment; a board's own `submitted_by` is whatever it says.
+  return {id:String(c.id),updated:c.updated_at || c.created_at || '',meta:board,author:board!==null && typeof login==='string' && login?login:null,rebase_heads:rebase};
 }
 export function reviewFragment(c:any): any {
   const body=c.body || '',root=c.in_reply_to_id==null?matches(spec.rubric_pattern,body)[0]?.[1]:null;
@@ -45,14 +48,14 @@ export function summarizeFragments(issues:any[],reviews:any[]): any {
   // Newest first: the last edit, then the larger comment id, then the later input position,
   // exactly as survey_facts.scoreboard and the queue's admission rule order them.
   const sorted=issues.map((c,index)=>({c,index})).sort((a,b)=>a.c.updated<b.c.updated?1:a.c.updated>b.c.updated?-1:commentId(b.c)<commentId(a.c)?-1:commentId(b.c)>commentId(a.c)?1:b.index-a.index).map(x=>x.c);
-  const meta=sorted.find(c=>c.meta!==null)?.meta ?? null;
+  const board=sorted.find(c=>c.meta!==null),meta=board?.meta ?? null;
   const roots=new Map(reviews.filter(c=>c.root).map(c=>[c.id,c.root]));
   let contest:any=null;
   for(const c of reviews) {
     const rubric=roots.get(c.parent);
     if(rubric && c.reply && /^[0-9]+$/.test(c.id) && (!contest || BigInt(c.id)>BigInt(contest.id))) contest={id:c.id,rubric,created_at:c.created_at};
   }
-  return {meta,contest,rebase_heads:[...new Set(issues.flatMap(c=>c.rebase_heads))].sort()};
+  return {meta,meta_author:board?.author ?? null,contest,rebase_heads:[...new Set(issues.flatMap(c=>c.rebase_heads))].sort()};
 }
 export function summarize(issues:any[],reviews:any[]): any {return summarizeFragments(issues.map(issueFragment),reviews.map(reviewFragment));}
 export function compactPR(row:any): any {
