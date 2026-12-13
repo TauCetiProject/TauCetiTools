@@ -31,6 +31,11 @@ MAX_EVIDENCE_COMMITS = 16
 MAX_FILES = 128
 MAX_HISTORY = 128
 MAX_BYTES = 2 * 1024 * 1024
+# Source.fetch lists all of main to prune shallow PR cut-offs that lie on main.
+# TauCeti main grows by about 1,000 commits a day.
+MAX_MAIN_HISTORY = 1_000_000
+# One rev-list line per main commit: 41 bytes for SHA-1, 65 for SHA-256.
+MAX_MAIN_HISTORY_BYTES = 65 * (MAX_MAIN_HISTORY + 1)
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 
 
@@ -339,9 +344,9 @@ class Source:
 
     def fetch(self, prs):
         self.git("fetch", "--no-tags", "--filter=blob:none", "origin", self.main)
-        main_history = set(self.git("rev-list", "--max-count=64001", self.main,
-                                    limit=4 * MAX_BYTES).stdout.decode().splitlines())
-        if len(main_history) > 64000:
+        main_history = set(self.git("rev-list", f"--max-count={MAX_MAIN_HISTORY + 1}", self.main,
+                                    limit=MAX_MAIN_HISTORY_BYTES).stdout.decode().splitlines())
+        if len(main_history) > MAX_MAIN_HISTORY:
             raise Gap("main history exceeds graph bound")
         for start in range(0, len(prs), 100):
             batch = prs[start:start + 100]
