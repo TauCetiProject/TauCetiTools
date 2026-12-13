@@ -339,10 +339,6 @@ class Source:
 
     def fetch(self, prs):
         self.git("fetch", "--no-tags", "--filter=blob:none", "origin", self.main)
-        main_history = set(self.git("rev-list", "--max-count=64001", self.main,
-                                    limit=4 * MAX_BYTES).stdout.decode().splitlines())
-        if len(main_history) > 64000:
-            raise Gap("main history exceeds graph bound")
         for start in range(0, len(prs), 100):
             batch = prs[start:start + 100]
             try:
@@ -360,15 +356,7 @@ class Source:
                     except (Gap, subprocess.TimeoutExpired):
                         self.commits_cache[p.head] = None
                         self.failed_fetches.add(p.number)
-        shallow = self.root / "shallow"
-        if shallow.exists():
-            # The trusted checkout supplies complete main history. Depth-limited
-            # PR fetches must not hide a formerly-main ancestor from exclusion.
-            remaining = set(shallow.read_text().splitlines()) - main_history
-            if remaining:
-                shallow.write_text("\n".join(sorted(remaining)) + "\n")
-            else:
-                shallow.unlink()
+        self.restore_main_ancestry()
         # No implicit network fetches when reading source. Missing blobs are fetched
         # through the byte-budgeted API and verified by object identity below.
         self.git("config", "remote.origin.promisor", "false")
@@ -378,6 +366,30 @@ class Source:
             actual = self.git("rev-parse", f"refs/policy/{p.number}", check=False).stdout.decode().strip()
             if actual != p.head:
                 self.commits_cache[p.head] = None
+
+    def restore_main_ancestry(self):
+        """Remove only PR-fetch shallow boundaries reachable from trusted main."""
+        shallow = self.root / "shallow"
+        if not shallow.exists():
+            return
+        remaining = set(shallow.read_text().splitlines())
+        while remaining:
+            landed = set()
+            for revision in sorted(remaining):
+                result = self.git("merge-base", "--is-ancestor", oid(revision), self.main, check=False)
+                if result.returncode not in (0, 1):
+                    raise Gap("cannot verify shallow boundary against main")
+                if result.returncode == 0:
+                    landed.add(revision)
+            if not landed:
+                return
+            remaining -= landed
+            if remaining:
+                shallow.write_text("\n".join(sorted(remaining)) + "\n")
+            else:
+                shallow.unlink()
+            # A nearer main boundary can hide an older one. Recheck after each
+            # removal; non-main boundaries keep the candidate-history bound.
 
     def commits(self, head):
         if head not in self.commits_cache:

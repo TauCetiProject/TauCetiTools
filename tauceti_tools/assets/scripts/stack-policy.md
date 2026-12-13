@@ -96,9 +96,12 @@ patch base, source SHA-256, current heads and inspected main.
 
 Bounds are 256 non-main commits per head, 16 individual patches per candidate,
 128 parent files, 128 relevant first-parent main-history changes per patch,
-64 candidates per child and 256 entries per first-parent graph. Main history is
-bounded at 64,000 commits. Blobs are limited to 1 MiB; patch/command output to
-2 MiB (8 MiB for the main commit index); API responses to 16 MiB each/128 MiB
+64 candidates per child and 256 entries per first-parent graph. Trusted main
+history has no commit-count ceiling and is not materialized as a Python set.
+After depth-limited PR fetches, only shallow boundaries proven reachable from
+main are removed; candidate-only boundaries remain. These ancestry checks use
+the existing Git-operation and time budgets. Blobs are limited to 1 MiB;
+patch/command output to 2 MiB; API responses to 16 MiB each/128 MiB
 total. A sweep permits 4,000 API calls, 30,000 Git operations and 20 minutes;
 the workflow permits 30 minutes. Each detection and subsequent mutation phase
 permits 256 API calls/16 MiB, 2,500 Git operations and 120 seconds, checked before
