@@ -110,6 +110,30 @@ class DirectTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 3)
         self.assertTrue(all(auth == "token private-test-token" for _, _, auth in self.calls))
 
+    def test_page_size_option_sets_each_request_limit(self):
+        self.reply = lambda path: (200, [] if "page=3" in path else [{"number": 3 if "page=1" in path else 2}], {})
+        self.assertEqual([r["number"] for r in self.api.pulls(self.repo, page_size=20)], [3, 2])
+        self.assertEqual([call[1].rsplit("?", 1)[1] for call in self.calls], [
+            f"state=open&limit=20&page={page}" for page in (1, 2, 3)
+        ])
+        self.calls.clear()
+        self.reply = lambda path: (200, [], {})
+        self.api.pulls(self.repo)
+        self.assertIn("limit=50&page=1", self.calls[0][1])
+        for size in [0, -1, 2.0, True, None]:
+            with self.subTest(size=size), self.assertRaises(ValueError):
+                self.api.collection("repos/one/project/pulls", page_size=size)
+
+    def test_counted_pages_keep_the_smaller_of_page_size_and_server_cap(self):
+        def reply(path):
+            if path.endswith("settings/api"):
+                return 200, {"max_response_items": 30}, {}
+            return 200, ([{"id": 1}] if "page=1" in path else []), {"X-Total-Count": "1"}
+
+        self.reply = reply
+        self.assertEqual(self.api.collection("repos/one/project/things", counted=True, page_size=10), [{"id": 1}])
+        self.assertIn("limit=10&page=1", self.calls[1][1])
+
     def test_prefix_stops_without_scanning_history(self):
         self.reply = lambda path: (200, [{"number": n} for n in [10000, 9999, 9998]], {})
         self.assertEqual([r["number"] for r in self.api.pulls(self.repo, limit=2)], [10000, 9999])
