@@ -32,6 +32,13 @@ class LocalLint(unittest.TestCase):
         self.assertEqual(len(lint.diagnose(data, set(), set())), 2)
         self.assertEqual(lint.diagnose(data, {"docString A.foo"}, {"simpNF A.bar"}), [])
 
+    def test_docstring_terms_fail_without_a_baseline(self):
+        data = dict(findings=[], nolints=[], doc_term_failures=["A: {forward_lean}`f x`: unknown"])
+        self.assertEqual(
+            lint.diagnose(data, {"docString A.foo"}, set()),
+            ["{forward_lean} term does not elaborate: A: {forward_lean}`f x`: unknown"],
+        )
+
     def test_empty_scope_does_not_probe_or_compile(self):
         with tempfile.TemporaryDirectory() as t:
             modules = Path(t) / "modules.txt"

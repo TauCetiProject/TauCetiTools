@@ -136,6 +136,9 @@ def diagnose(result, baseline, allowlist):
         key = linter + " " + name
         if key not in allowlist:
             failures.append(f"unaccounted nolint: {key}")
+    # No baseline: every `{forward_lean}` docstring term must elaborate.
+    for failure in result.get("doc_term_failures", []):
+        failures.append(f"{{forward_lean}} term does not elaborate: {failure}")
     return failures
 
 
@@ -184,7 +187,8 @@ def main(argv=None):
         )
         print(
             f"local-lint: checked {len(modules)} changed module(s), {report['declarations']} declarations; "
-            f"{report['doc_scanned']} documentation checks; {report['linters']} environment linters"
+            f"{report['doc_scanned']} documentation checks; {report['doc_terms']} docstring terms; "
+            f"{report['linters']} environment linters"
         )
         for message in failures:
             print(message)

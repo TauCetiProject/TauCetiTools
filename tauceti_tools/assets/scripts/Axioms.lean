@@ -10,7 +10,8 @@ uses merged constants. Reserved auxiliaries with no explicit source declaration 
 
 Every TauCeti declaration must depend only on `propext`, `Classical.choice`, and `Quot.sound`.
 Every deferred reference in a TauCeti Verso docstring (a name declared later in its module, see
-`DocReferences`) must resolve.
+`DocReferences`) must resolve. Deferred `{forward_lean}` terms are checked by the environment lint
+instead.
 This catches `sorry`/`admit`, native-decision axioms, and custom axioms, including private
 ones and dependencies reached through imports. Enumerating sources includes the empty
 root and orphan modules. `--duplicates-only` isolates the ownership fixtures.
@@ -431,10 +432,17 @@ def siteLine? (mod : Name) : Doc.DeferredCheckSite → CoreM (Option Nat)
     let some snippets := getVersoModuleDoc? (← getEnv) mod | return none
     return snippets[i]?.map (·.declarationRange.pos.line)
 
+/-- Whether a deferred check elaborates a `{forward_lean}` term (the project's
+`scripts/DocRoles.lean`). The audit skips these: parsing a term needs the notation that imported
+modules register, which this import, loading no environment extensions, does not have. The
+environment lint, whose import is a full one, elaborates them (`lint-env.sh`, `LocalLint.lean`). -/
+def isTermCheck (c : Doc.DeferredCheck) : Bool :=
+  c.check.typeName == `TauCeti.PostponedTerm
+
 /-- Run the deferred checks that TauCeti's Verso docstrings recorded, such as references to
-declarations later in the same module. Lean elaborates a docstring before those declarations
-exist, so it records the reference instead of resolving it; `lake lint --builtin-lint` would
-resolve it later. This runs the same `Lean.Doc.DeferredCheck.run` on the environment the audit
+declarations later in the same module, except `{forward_lean}` terms (`isTermCheck`). Lean
+elaborates a docstring before those declarations exist, so it records the reference instead of
+resolving it; `lake lint --builtin-lint` would resolve it later. This runs the same `Lean.Doc.DeferredCheck.run` on the environment the audit
 has already imported: no second import, and one pass over the recorded checks. Failures are
 rendered inside the callback, like every other imported name. -/
 def check (env : Environment) : IO UInt32 := do
@@ -442,10 +450,12 @@ def check (env : Environment) : IO UInt32 := do
   let mut recorded := 0
   for i in [:modules.size] do
     if AxiomAudit.inAuditedLib modules[i]! then
-      recorded := recorded + (Doc.deferredCheckExt.getModuleEntries env i).size
+      recorded := recorded +
+        ((Doc.deferredCheckExt.getModuleEntries env i).filter (!isTermCheck ·)).size
   let ctx : Core.Context := { fileName := "<doc-references>", fileMap := default }
   let report : CoreM Nat := do
     let failures ← Doc.DeferredCheck.run AxiomAudit.inAuditedLib
+      (shouldCheck := fun c => pure !isTermCheck c)
     for (mod, c, msg) in failures do
       let file := (System.mkFilePath (mod.components.map toString)).withExtension "lean"
       let line := match ← siteLine? mod c.site with
