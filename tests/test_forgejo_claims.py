@@ -123,12 +123,12 @@ class NativeClaims(unittest.TestCase):
             self.assertEqual(lease.release(), 0)
             git.assert_not_called()
 
-    def legacy_claim(self):
+    def test_a_lease_in_the_lease_repository_never_touches_the_content_repository(self):
         from tauceti_tools import claims
 
         self.addCleanup(claims._lease_repository_ids.clear)
         claims._lease_repository_ids.clear()
-        return claims.forgejo_lease(
+        claim = claims.forgejo_lease(
             self.source,
             "review/7/" + "a" * 40,
             "worker-nonce",
@@ -138,45 +138,19 @@ class NativeClaims(unittest.TestCase):
             cache_base=self.root / "claims",
             environment={"TAUCETI_FORGEJO_CLAIM_REPO": "team/claims"},
         )
-
-    def test_acquire_treats_a_live_lease_in_the_content_repository_as_held(self):
-        claim = self.legacy_claim()
-        self.assertEqual(claim.legacy, self.source)
-        self.assertEqual(claim.legacy_env["CLAIM_GIT_URL"], "https://source.example/team/content.git")
-        now = int(time.time())
-        lease = {"schema": "tauceti-claim/v1", "owner": "old-worker", "resource": claim.key}
-        cases = [
-            ("live", (0, lease | {"expires_at": now + 600}), 1, []),
-            ("live with an integral float", (0, lease | {"expires_at": float(now + 600)}), 1, []),
-            ("expired", (0, lease | {"expires_at": now - 1}), 0, ["acquire"]),
-            ("absent", (0, None), 0, ["acquire"]),
-            ("renewed while read", (1, None), 1, []),
-            ("unreadable or malformed", (2, None), 2, []),
-            ("garbled output", (0, "not json"), 2, []),
-        ]
-        for name, (rc, body), expected, writes in cases:
-            calls = []
-
-            def run(verb, env=None, rc=rc, body=body):
-                calls.append((verb, env is claim.legacy_env))
-                if verb == "observe":
-                    claim._output = (body if isinstance(body, str) else json.dumps(body) if body else "").encode()
-                    return rc
-                return 0
-
-            with self.subTest(name), patch.object(ForgejoGitClaim, "_run", side_effect=run):
-                self.assertEqual(claim.acquire(), expected)
-                self.assertEqual(calls[0], ("observe", True), "the content repository is read first")
-                self.assertEqual([verb for verb, legacy in calls if not legacy], writes, "and never written")
-                if expected == 2:
-                    self.assertIn("legacy lease read", claim.last_error)
+        self.assertEqual(claim.repository_identity, self.identity)
+        self.assertEqual(claim.env["CLAIM_GIT_URL"], "https://source.example/team/claims.git")
         calls = []
-        with patch.object(ForgejoGitClaim, "_run", side_effect=lambda verb, env=None: calls.append(verb) or 0):
+        with patch.object(ForgejoGitClaim, "_run", side_effect=lambda verb: calls.append(verb) or 0):
+            self.assertEqual(claim.acquire(), 0)
             claim.command("renew")
             claim.command("release")
-        self.assertEqual(calls, ["renew", "release"], "only acquire reads the content repository")
+        self.assertEqual(calls, ["acquire", "renew", "release"], "one claim.sh command each, all against the lease repository")
+        self.assertEqual(
+            {c.args[0].name for c in self.client.repository.call_args_list}, {"team/claims"}, "nor its API row"
+        )
 
-    def test_observe_validates_legacy_leases_as_the_protocol_does(self):
+    def test_claim_sh_validates_peer_leases_and_keeps_forgejos_refusal(self):
         remote = self.root / "remote.git"
         subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
         env = {
@@ -184,7 +158,7 @@ class NativeClaims(unittest.TestCase):
             "CLAIM_REPO": "team/content",
             "CLAIM_GIT_URL": "file://" + str(remote),
             "CLAIM_GITDIR": str(self.root / "scratch.git"),
-            "TAUCETI_WORKER_ID": "old-worker",
+            "TAUCETI_WORKER_ID": "this-worker",
             "GIT_AUTHOR_NAME": "t",
             "GIT_AUTHOR_EMAIL": "t@t",
             "GIT_COMMITTER_NAME": "t",
@@ -211,19 +185,15 @@ class NativeClaims(unittest.TestCase):
             ).stdout.strip()
             subprocess.run(["git", "-C", str(remote), "update-ref", "refs/tauceti-claims/" + key, oid], check=True)
 
-        self.assertEqual((claim("observe", "v2/absent").returncode, claim("observe", "v2/absent").stdout), (0, ""))
         self.assertEqual(claim("acquire", "v2/live", "600").returncode, 0)
-        live = claim("observe", "v2/live")
-        self.assertEqual(live.returncode, 0)
-        self.assertEqual(json.loads(live.stdout)["owner"], "old-worker")
-        base = {"schema": "tauceti-claim/v1", "owner": "x"}
+        base = {"schema": "tauceti-claim/v1", "owner": "peer"}
         plant("v2/empty", "")
         plant("v2/negative", json.dumps(base | {"resource": "v2/negative", "expires_at": -1}))
         plant("v2/float", json.dumps(base | {"resource": "v2/float", "expires_at": 2000000000.0}))
         plant("v2/foreign", json.dumps(base | {"resource": "v2/other", "expires_at": 2000000000}))
         for key in ("v2/empty", "v2/negative", "v2/foreign"):
-            self.assertEqual(claim("observe", key).returncode, 2, key)
-        self.assertEqual(claim("observe", "v2/float").returncode, 0, "an integral float is a valid expiry")
+            self.assertEqual(claim("acquire", key, "600").returncode, 2, key)
+        self.assertEqual(claim("acquire", "v2/float", "600").returncode, 1, "an integral float is a valid expiry")
         hook = remote / "hooks" / "pre-receive"
         hook.write_text(
             "#!/bin/sh\necho \"Forgejo: User 'bot' is not allowed to push to repository 'team/content'.\" >&2\nexit 1\n"
@@ -249,7 +219,7 @@ class NativeClaims(unittest.TestCase):
                 self.assertIn(needle, errors.getvalue())
         self.client.repository.side_effect = lambda *_: self.row | {"permissions": {"push": True}}
 
-        def refused(verb, env=None):
+        def refused(verb):
             claim._errors = b"remote: Forgejo: User 'bot' is not allowed to push to repository 'team/claims'."
             return 2
 
@@ -258,7 +228,7 @@ class NativeClaims(unittest.TestCase):
                 self.assertEqual(claim.acquire(), 2)
         self.assertIn("cannot push to team/claims", errors.getvalue())
 
-        def slow(verb, env=None):
+        def slow(verb):
             claim._errors = b"fatal: unable to access: Operation timed out"
             return 2
 

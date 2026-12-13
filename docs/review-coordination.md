@@ -38,13 +38,14 @@ TauCeti's tens of thousands of refs made every lease slow and loaded the forge. 
 client must lease in the same place, so this is the default in code.
 `TAUCETI_FORGEJO_CLAIM_REPO=owner/name` overrides it for testing; naming the content
 repository keeps leases there. Other content repositories lease in themselves. Keys
-stay qualified by the source, so a key is the same in either repository.
+stay qualified by the source, so a key is the same in either repository. A lease in
+one repository does not exclude a lease on the same key in another, and nothing reads
+the old place after a move: before pointing a project's leases at a new repository,
+every client that leases on it must move together, or the old ones must be stopped.
 
-While clients from before the move may still lease in TauCeti, `acquire` first reads
-the same key there and treats a live lease as held; it writes only the lease
-repository, and renewals and releases never touch TauCeti. A lease there that cannot
-be read makes the acquire unavailable. Remove this read once no client leases in
-TauCeti (the TODO in `forgejo_lease`).
+With the default lease repository, acquiring, renewing and releasing a lease on a
+TauCeti pull request never touch TauCeti's refs. The `refs/tauceti-claims/*` refs
+left in TauCeti from before the move are expired, and `forgejo_lease` no longer reads them.
 
 A lease that cannot be placed is unavailable (exit 2), never moved back to TauCeti,
 since a lease elsewhere excludes nobody. A lease repository that is unreadable, or a

@@ -247,19 +247,11 @@ def forgejo_lease(
     acquire_timeout=None,
     environment=None,
 ):
-    """The native lease on `resource` of `source`, in its lease repository (`forgejo_lease_repository`).
-
-    While the lease repository differs from the source, `acquire` also reads the same key in the
-    source repository, where clients from before the move still lease, and treats a live lease
-    there as held; it writes only the lease repository.
-    """
+    """The native lease on `resource` of `source`, in its lease repository (`forgejo_lease_repository`)."""
     try:
         repository = forgejo_lease_repository(source, client, environment)
     except (ForgeError, Incomplete, ValueError, OSError) as error:
         return UnavailableLease(f"Forgejo lease repository unavailable: {error}")
-    # TODO(2026-12-04, decision 308): drop `legacy` once no client leases in the content repository
-    # (TauCetiProject/TauCeti) any more; until then a lease there still excludes this one.
-    legacy = source if repository.repository.key != source.repository.key else None
     return ForgejoGitClaim(
         repository,
         resource,
@@ -271,7 +263,6 @@ def forgejo_lease(
         credential_origin=credential_origin,
         cache_base=cache_base,
         acquire_timeout=acquire_timeout,
-        legacy=legacy,
     )
 
 
@@ -296,7 +287,6 @@ class ForgejoGitClaim(GitClaim):
         credential_origin,
         cache_base=None,
         acquire_timeout=None,
-        legacy=None,
     ):
         if (
             not isinstance(repository, RepositoryIdentity)
@@ -311,12 +301,6 @@ class ForgejoGitClaim(GitClaim):
             raise ValueError("claim acquire timeout must be a bounded integer")
         if not isinstance(owner, str) or not owner or len(owner) > 512 or any(c in owner for c in "\0\r\n"):
             raise ValueError("claim owner must be a bounded process identity")
-        if legacy is not None and (
-            not isinstance(legacy, RepositoryIdentity)
-            or legacy.repository.forge != repository.repository.forge
-            or legacy.repository.key == repository.repository.key
-        ):
-            raise ValueError("a legacy lease repository must be another repository on the same forge")
         super().__init__(repository.repository.name, qualified_claim_key(source, resource), owner, ttl)
         self.repository_identity, self.client = repository, client
         self._command_lock = threading.Lock()
@@ -338,16 +322,7 @@ class ForgejoGitClaim(GitClaim):
         ).hexdigest()
         self.directory = base.absolute() / (scope + ".git")
         self.last_error = None
-        self._output = self._errors = b""
-        # The repository where clients from before the move to a lease repository still lease
-        # (`forgejo_lease`): `acquire` reads it first and never writes it.
-        self.legacy = legacy
-        self.legacy_env = None
-        if legacy is not None:
-            legacy_scope = hashlib.sha256(
-                canonical({"repository": legacy.repository.key, "id": legacy.native_id})
-            ).hexdigest()
-            self.legacy_directory = base.absolute() / (legacy_scope + ".git")
+        self._errors = b""
         self.git = shutil.which("git")
         if not self.git or not shutil.which("bash") or not shutil.which("jq"):
             raise OSError("native claims require Git, Bash and jq")
@@ -359,14 +334,6 @@ class ForgejoGitClaim(GitClaim):
             CLAIM_FIXED_REMOTE="1",
             TAUCETI_WORKER_ID=owner,
         )
-        if legacy is not None:
-            self.legacy_env = dict(
-                self.env,
-                CLAIM_REPO=legacy.repository.name,
-                CLAIM_GIT_URL=legacy.repository.clone_url,
-                CLAIM_GITDIR=str(self.legacy_directory),
-                GIT_DIR=str(self.legacy_directory),
-            )
 
     def _bound(self):
         row = self.client.repository(self.repository_identity.repository)
@@ -387,9 +354,8 @@ class ForgejoGitClaim(GitClaim):
         if isinstance(permissions, dict) and permissions.get("push") is not True:
             raise LeaseConfigurationError(f"this Forgejo account cannot push to {name}; it needs code write there")
 
-    def _prepare(self, directory=None, env=None):
-        directory = self.directory if directory is None else directory
-        env = self.env if env is None else env
+    def _prepare(self):
+        directory, env = self.directory, self.env
         directory.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(str(directory) + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
@@ -465,21 +431,21 @@ class ForgejoGitClaim(GitClaim):
         finally:
             os.close(fd)
 
-    def _run(self, verb, env=None):
+    def _run(self, verb):
         args = ["bash", self.script, verb, self.key]
-        if verb not in {"release", "observe"}:
+        if verb != "release":
             args.append(str(self.ttl))
         process = subprocess.Popen(
             args,
-            env=self.env if env is None else env,
+            env=self.env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,
         )
         timeout = self.acquire_timeout if verb == "acquire" and self.acquire_timeout else self.command_timeout
-        self._output = self._errors = b""
+        self._errors = b""
         try:
-            self._output, self._errors = process.communicate(timeout=timeout)
+            _, self._errors = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -505,46 +471,20 @@ class ForgejoGitClaim(GitClaim):
                 return 1  # This run is releasing; no delayed heartbeat may renew it.
             return self._command(verb)
 
-    def _legacy_lease(self):
-        """0 if the legacy repository holds no live lease on this key, 1 if it does, 2 if unknown."""
-        self._prepare(self.legacy_directory, self.legacy_env)
-        # `observe` validates the lease as the protocol does: unreadable or malformed is 2, and a
-        # lease that changed while being read (a holder renewing) is 1.
-        result = self._run("observe", self.legacy_env)
-        if result != 0:
-            return 1 if result == 1 else 2
-        text = (self._output or b"").decode("utf-8", "replace").strip()
-        if not text:
-            return 0
-        try:
-            expires = json.loads(text)["expires_at"]
-        except (ValueError, KeyError, TypeError):
-            return 2
-        return 1 if expires > time.time() else 0
-
     def _command(self, verb):
         self.last_error = None
         phase = "repository binding"
-        result = None
         try:
             self._bound()
             phase = "cache setup"
             self._prepare()
-            if verb == "acquire" and self.legacy is not None:
-                phase = "legacy lease read"
-                legacy = self._legacy_lease()
-                if legacy == 1:
-                    result = 1  # a client from before the move holds it there
-                elif legacy != 0:
-                    raise Incomplete("legacy lease unreadable")
-            if result is None:
-                phase = "Git transport"
-                result = self._run(verb)
-                if result == 2 and verb in {"acquire", "renew", "release"} and self._push_refused():
-                    raise LeaseConfigurationError(
-                        f"this Forgejo account cannot push to {self.repository_identity.repository.name}; "
-                        "it needs code write there"
-                    )
+            phase = "Git transport"
+            result = self._run(verb)
+            if result == 2 and verb in {"acquire", "renew", "release"} and self._push_refused():
+                raise LeaseConfigurationError(
+                    f"this Forgejo account cannot push to {self.repository_identity.repository.name}; "
+                    "it needs code write there"
+                )
             phase = "repository binding"
             self._bound()
         except LeaseConfigurationError as error:
