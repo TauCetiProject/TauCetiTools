@@ -660,11 +660,17 @@ class PickerJobKindTests(unittest.TestCase):
 
     def test_a_recovery_or_manual_dispatch_of_a_pr_is_a_pr_job(self):
         dispatch = {"github.event_name": "workflow_dispatch", "inputs.pr": "7"}
-        # Its picker keeps the Fleet PR runner, which PICKER_GITHUB_FALLBACK can send to hosted.
-        self.assertEqual(self.classify(**dispatch, **{"vars.FLEET_CI_ENABLED": "true"}), ("pr", "fleet"))
+        # Its picker runs on the control runner, never waiting in the Fleet PR queue it routes to.
+        self.assertEqual(self.classify(**dispatch, **{"vars.FLEET_CI_ENABLED": "true"}), ("pr", "control"))
         self.assertEqual(self.classify(**dispatch, **{"vars.FLEET_CI_ENABLED": "true",
                                                       "vars.PICKER_GITHUB_FALLBACK": "true"}),
-                         ("pr", "ubuntu-24.04"))
+                         ("pr", "control"))
+
+    def test_a_dispatch_naming_no_pr_keeps_the_ordinary_picker_runner(self):
+        dispatch = {"github.event_name": "workflow_dispatch"}
+        self.assertEqual(self.classify(**dispatch, **{"vars.FLEET_CI_ENABLED": "true"}), ("other", "fleet"))
+        self.assertEqual(self.classify(**{"github.event_name": "merge_group",
+                                          "vars.FLEET_CI_ENABLED": "true"}), ("other", "fleet"))
 
     def test_a_label_dispatch_and_a_pull_request_event_stay_pr_jobs(self):
         self.assertEqual(self.classify(**{"github.event_name": "workflow_dispatch", "inputs.pr": "7",
