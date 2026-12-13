@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -55,6 +56,49 @@ class GitFixtures(unittest.TestCase):
         src.fetch(self.prs)
         api = api or SimpleNamespace(historical_head=lambda *_: 12345)
         return sp.Detector(api, src, self.prs)
+
+    def extend_main(self, count):
+        """Append `count` empty commits to main with one git fast-import process."""
+        stream = "".join(
+            f"commit refs/heads/main\ncommitter Fixture <fixture@example.invalid> {1700000000 + i} +0000\n"
+            f"data 0\n" + ("from refs/heads/main^0\n" if i == 0 else "") + "\n"
+            for i in range(count))
+        subprocess.run(["git", "-C", str(self.root), "fast-import", "--quiet"],
+                       input=stream.encode(), check=True)
+        git(self.root, "reset", "--hard", "main")
+
+    def test_main_history_beyond_old_64000_bound_is_audited(self):
+        self.extend_main(64100)
+        self.assertGreater(int(git(self.root, "rev-list", "--count", "main")), 64000)
+        parent, child = self.parent_child()
+        evidence, _ = self.detector().detect(child)
+        self.assertEqual(evidence.kind, "ancestor-head")
+        self.assertEqual(evidence.commit, parent.head)
+
+    def test_main_history_byte_cap_admits_full_bound(self):
+        limits = []
+        real = sp.Source.git
+
+        def spy(source, *args, **kwargs):
+            if args[:1] == ("rev-list",) and any(a.startswith("--max-count=") for a in args):
+                limits.append((args, kwargs.get("limit")))
+            return real(source, *args, **kwargs)
+
+        with patch.object(sp.Source, "git", spy):
+            self.detector()
+        (args, limit), = [row for row in limits if f"--max-count={sp.MAX_MAIN_HISTORY + 1}" in row[0]]
+        # bound + 1 lines of SHA-256 object names plus newlines fit under the cap.
+        self.assertGreaterEqual(limit, (sp.MAX_MAIN_HISTORY + 1) * 65)
+
+    def test_main_history_bound_is_inclusive_and_still_applies(self):
+        self.extend_main(3)
+        length = int(git(self.root, "rev-list", "--count", "main"))
+        with patch.object(sp, "MAX_MAIN_HISTORY", length):
+            self.detector()
+        shutil.rmtree(Path(self.tmp.name) / "source")
+        with patch.object(sp, "MAX_MAIN_HISTORY", length - 1), \
+                self.assertRaisesRegex(sp.Gap, "main history exceeds graph bound"):
+            self.detector()
 
     def test_independent_identical_content_does_not_establish_direction(self):
         git(self.root, "checkout", "-b", "parent")
