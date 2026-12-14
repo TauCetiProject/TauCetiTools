@@ -1,4 +1,5 @@
 import Batteries.Tactic.Lint
+import Lean.Elab.DocString.Builtin.Postponed
 
 /-! Worker-local diagnostics. Import only the selected modules and check only declarations
 originating in those modules, including docstrings and nolint entries. Full-library coverage
@@ -62,6 +63,16 @@ unsafe def main (args : List String) : IO UInt32 := do
     for idx in idxs do
       for (name, linters) in Batteries.Tactic.Lint.nolintAttr.ext.getModuleEntries env idx do
         for linter in linters do nolints := nolints.push (linter.toString, name.toString)
+    -- `{forward_lean}` docstring terms (the project's `scripts/DocRoles.lean`), as in
+    -- lint-env.sh's docstring scan: the trusted audit skips them, so the lint elaborates them.
+    let isTerm := fun (c : Lean.Doc.DeferredCheck) => c.check.typeName == `TauCeti.PostponedTerm
+    let selected := fun m => modules.contains m
+    let mut docTerms := 0
+    for idx in idxs do
+      docTerms := docTerms + ((Lean.Doc.deferredCheckExt.getModuleEntries env idx).filter isTerm).size
+    let mut termFailures : Array String := #[]
+    for (m, c, msg) in ← Lean.Doc.DeferredCheck.run selected (shouldCheck := fun c => pure (isTerm c)) do
+      termFailures := termFailures.push s!"{m}: {c.sourceString}: {← msg.toString}"
     let linters ← getChecks (slow := true) (runOnly := none) (runAlways := none)
     let linters := linters.filter (·.name != `docBlame)
     if linters.isEmpty then throwError "local-lint: no default environment linters registered"
@@ -74,6 +85,7 @@ unsafe def main (args : List String) : IO UInt32 := do
       ("modules", toJson modules.size), ("declarations", toJson decls.size),
       ("doc_scanned", toJson scanned), ("documented", toJson documented),
       ("linters", toJson linters.size), ("nolints", toJson nolints),
+      ("doc_terms", toJson docTerms), ("doc_term_failures", toJson termFailures),
       ("findings", toJson findings)]
   IO.println s!"{(← IO.FS.readFile markerFile).trimAscii} {result.compress}"
   return 0

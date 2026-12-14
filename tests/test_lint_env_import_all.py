@@ -27,6 +27,7 @@ LAKE = textwrap.dedent('''\
     linter = re.search(r'LINTERSET-COMPLETE-[a-f0-9]+', source)[0]
     print('LINTERSET base ' + linter)
     print('DOCSCAN-SUMMARY scanned=0 documented=0 undocumented=0 nolints=0 ' + marker)
+    print('DOCTERM-SUMMARY checked=0 failed=0 ' + marker)
     ''')
 
 # The compiled `#lint` driver: records its flags, the modules it lints and the modules the

@@ -41,6 +41,10 @@ LAKE = textwrap.dedent('''\
         print(f'DOCSCAN {name} /- definition missing documentation string -/')
     print(f'DOCSCAN-SUMMARY scanned={len(documented) + len(undocumented)} documented={len(documented)} '
           f'undocumented={len(undocumented)} nolints=0 {marker}')
+    bad_terms = [t for t in os.environ.get('BAD_TERMS', '').split(',') if t]
+    for term in bad_terms:
+        print(f'DOCTERM TauCeti/A.lean:3: {{forward_lean}}`{term}`: Unknown identifier `{term}`')
+    print(f'DOCTERM-SUMMARY checked={len(bad_terms) + 2} failed={len(bad_terms)} {marker}')
     if os.environ.get('REWRITE_SAVED') and os.fork() == 0:
         # Candidate code that outlives the scan: once the output is saved, rewrite it keeping every
         # tally, as a downgrade of the selected linter set would.
@@ -148,6 +152,27 @@ class DocscanSplit(unittest.TestCase):
         self.assertIn('LINT-ENV: FAIL — 1 new violation(s)', result.stdout)
         self.assertFalse(self.saved.exists())
         self.assertEqual(self.digests(result.stdout), [])
+
+    def test_docstring_terms_that_do_not_elaborate_fail_both_runs(self):
+        result = self.save(BAD_TERMS='Foo.nope n')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('  TauCeti/A.lean:3: {forward_lean}`Foo.nope n`: Unknown identifier', result.stdout)
+        self.assertIn('LINT-ENV: FAIL — 1 of 3 {forward_lean} docstring term(s) do not elaborate', result.stdout)
+        self.assertFalse(self.saved.exists())
+        result = self.lint(LINT_ENV_INPUTS=str(self.inputs), BAD_TERMS='Foo.nope n')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('{forward_lean} docstring term(s) do not elaborate', result.stdout)
+        self.assertNotIn('saved docstring scan was rejected', result.stdout)
+
+    def test_docstring_term_lines_must_match_their_summary(self):
+        # An initializer can add DOCTERM lines but cannot forge the nonce-marked summary's count.
+        lake = self.root / 'bin/lake'
+        lake.write_text(lake.read_text().replace("print(f'DOCTERM-SUMMARY checked={len(bad_terms) + 2} failed={len(bad_terms)} {marker}')",
+                                                 "print(f'DOCTERM-SUMMARY checked=2 failed=0 {marker}')"))
+        result = self.save(BAD_TERMS='Foo.nope n')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('driver failure: docstring-term summary claims 0 failure(s) but 1 DOCTERM line(s) parsed',
+                      result.stdout)
 
     def test_docscan_only_accepts_baselined_docstring_violations(self):
         (self.trusted / 'lint-baseline.txt').write_text('docString TauCeti.c\nsimpNF TauCeti.z\n')

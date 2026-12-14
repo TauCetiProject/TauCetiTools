@@ -154,13 +154,15 @@
 #     nonzero exit. Forged `#check` lines make the block count disagree with N -> fail.
 #   * The docstring scan prints one `DOCSCAN <decl> ...` line per violation, one
 #     `DOCSCAN-ALL <decl> <status>` line per scanned declaration, one
-#     `NOLINT <linter> <decl>` line per TauCeti `@[nolint]` application, and exactly
-#     one selected-linter-set line and one summary line, each ending in a per-run
-#     random nonce marker, with the summary carrying its own counts for ALL of these.
+#     `NOLINT <linter> <decl>` line per TauCeti `@[nolint]` application, one
+#     `DOCTERM <file>:<line>: ...` line per `{forward_lean}` docstring term that does not
+#     elaborate, and exactly one selected-linter-set line, one summary line and one
+#     `DOCTERM-SUMMARY` line, each ending in a per-run random nonce marker, with the
+#     summaries carrying their own counts for ALL of these.
 #     We require exit 0, EXACTLY ONE of each nonce-bearing line, every
 #     count to match its line tally, the calibration guards above (sentinels,
 #     baseline coverage, scanned floor, at least one visible docstring), and the
-#     nolint pairs to be allowlisted. Forged DOCSCAN/DOCSCAN-ALL/NOLINT lines break
+#     nolint pairs to be allowlisted. Forged DOCSCAN/DOCSCAN-ALL/NOLINT/DOCTERM lines break
 #     the tallies (they can only ADD lines — the real ones still print); a forged
 #     summary must predict the nonce.
 #   * The remaining forgery needs a process to die before the real work runs while
@@ -459,6 +461,7 @@ if [ "$GENERATE" = 1 ]; then
   echo 'import Mathlib.Init'
   echo 'import Mathlib.Tactic.SetNotationForOrder'
   echo 'import Mathlib.Algebra.Group.Defs'
+  echo 'import Lean.Elab.DocString.Builtin.Postponed'
   sed 's/^/import /' "$DOC_IMPORT_LIST"
   cat <<EOF
 
@@ -566,6 +569,29 @@ run_meta do
       the attribute-extension API moved; fix the enumeration in scripts/lint-env.sh, \
       do not allowlist around this"
   IO.println s!"DOCSCAN-SUMMARY scanned={scanned} documented={documented} undocumented={undoc} nolints={nolints} $DOCMARKER"
+  -- \`{forward_lean}\` docstring terms (the project's scripts/DocRoles.lean): deferred checks that
+  -- elaborate a term once its module is built. The trusted audit runs the project's other deferred
+  -- docstring checks but skips these: its import loads no notation, so it cannot parse a term.
+  -- This scan's import is a full one, so it elaborates them here.
+  let isTerm := fun (c : Lean.Doc.DeferredCheck) => c.check.typeName == \`TauCeti.PostponedTerm
+  let mut termChecks := 0
+  for idx in [0:modNames.size] do
+    let midx : ModuleIdx := idx
+    if let some m := modNames[idx]? then
+      if inScope m then
+        termChecks := termChecks +
+          ((Lean.Doc.deferredCheckExt.getModuleEntries env midx).filter isTerm).size
+  let termFailures ← Lean.Doc.DeferredCheck.run inScope (shouldCheck := fun c => pure (isTerm c))
+  for (m, c, msg) in termFailures do
+    let file := (System.mkFilePath (m.components.map toString)).withExtension "lean"
+    let line : Option Nat ← match c.site with
+      | .decl n => (·.map (·.range.pos.line)) <$> findDeclarationRanges? n
+      | .moduleDoc i => pure <| (getVersoModuleDoc? env m).bind fun snippets =>
+          snippets[i]?.map (·.declarationRange.pos.line)
+    let line := (line.map (s!":{·}")).getD ""
+    let text := (← msg.toString).replace "\n" " "
+    IO.println s!"DOCTERM {file}{line}: {c.sourceString}: {text}"
+  IO.println s!"DOCTERM-SUMMARY checked={termChecks} failed={termFailures.size} $DOCMARKER"
 EOF
 } > "$DOCDRIVER"
 printf '%s\n' "$MARKER" > "$INPUTS/marker.txt"
@@ -689,9 +715,29 @@ if [ "$CHANGED_ONLY" != 1 ] && [ -s "$TMP/nolints-fixed.txt" ]; then
   echo "@[nolint] application; please delete these lines (a follow-up PR is fine):"
   sed 's/^/  /' "$TMP/nolints-fixed.txt"
 fi
-FAIL_CONTEXT=
 
-# --- 1c. --docscan-only: the scan's verdict against the baseline, and its output ---------
+# --- 1c. `{forward_lean}` docstring terms, elaborated by the docstring scan ---------------
+# No baseline: every term must elaborate.
+ntermsums=$(grep -c "^DOCTERM-SUMMARY checked=[0-9]* failed=[0-9]* $DOCMARKER\$" "$TMP/docscan.txt" || true)
+if [ "${ntermsums:-0}" -ne 1 ]; then
+  cat "$TMP/docscan.txt"
+  fail "driver failure: expected exactly 1 docstring-term summary line, found ${ntermsums:-0}"
+fi
+termsummary=$(grep "^DOCTERM-SUMMARY .* $DOCMARKER\$" "$TMP/docscan.txt")
+terms_checked=$(echo "$termsummary" | sed -n 's/.* checked=\([0-9]*\).*/\1/p')
+terms_failed=$(echo "$termsummary" | sed -n 's/.* failed=\([0-9]*\).*/\1/p')
+nterms=$(grep -c '^DOCTERM ' "$TMP/docscan.txt" || true)
+[ "${nterms:-0}" -eq "$terms_failed" ] \
+  || { cat "$TMP/docscan.txt"; fail "driver failure: docstring-term summary claims $terms_failed failure(s) but ${nterms:-0} DOCTERM line(s) parsed"; }
+FAIL_CONTEXT=
+if [ "$terms_failed" -gt 0 ]; then
+  echo "lint-env: {forward_lean} docstring term(s) that do not elaborate:"
+  sed -n 's/^DOCTERM /  /p' "$TMP/docscan.txt"
+  fail "$terms_failed of $terms_checked {forward_lean} docstring term(s) do not elaborate; see the list above"
+fi
+echo "lint-env: docstring terms: $terms_checked {forward_lean} term(s) elaborated."
+
+# --- 1d. --docscan-only: the scan's verdict against the baseline, and its output ---------
 # The docString half of step 5: the same baseline comparison and report, for the scan alone. The
 # `#lint` linters' entries are left to the full run, which judges them (and ratchets them).
 if [ "$DOCSCAN_ONLY" = 1 ]; then
