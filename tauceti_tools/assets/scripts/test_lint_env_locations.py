@@ -125,6 +125,7 @@ class AuditVerdictTest(unittest.TestCase):
                 for name in names:
                     print('DOCSCAN-ALL ' + name + ' documented')
                 print('DOCSCAN-SUMMARY scanned=500 documented=500 undocumented=0 nolints=0 ' + marker)
+                print('DOCTERM-SUMMARY checked=0 failed=0 ' + marker)
                 '''))
             lake.chmod(0o755)
             driver = binary / "driver"
