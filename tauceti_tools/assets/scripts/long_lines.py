@@ -5,8 +5,9 @@ This replaces Mathlib's `linter.style.longLine`, which TauCeti turns off in its 
 linter, it counts characters, and it allows lines that contain a URL (`http`) and import lines. It
 also allows three kinds of docstring line that cannot be wrapped:
 
-* a line holding a single role or code span, with optional surrounding punctuation, such as
-  ``{name}`Some.very.long.declaration_name`,``: a role's code may not span lines;
+* a line holding a single role or code span, with optional surrounding punctuation and an optional
+  list marker (``* ``, ``- ``, ``1. ``), such as ``{name}`Some.very.long.declaration_name`,`` or
+  ``* {forward}`Some.very.long.declaration_name`:``: a role's code may not span lines;
 * a line holding a single formula, ``$`...` `` or ``$$`...` ``, with optional surrounding
   punctuation: Verso maths may not span lines either;
 * a row of a ```` ```table ```` code block, since each table row is one line.
@@ -23,11 +24,11 @@ from pathlib import Path
 
 MAX_LENGTH = 100
 IMPORT = re.compile(r"^(?:public\s+)?(?:meta\s+)?import\s")
-# Optional opening punctuation, an optional role such as `{name (full := X)}` or maths marker `$` or
+# An optional list marker, optional opening punctuation, an optional role such as `{name (full := X)}` or maths marker `$` or
 # `$$`, one code span, then optional closing punctuation and an optional comment terminator. A
 # formula cannot be wrapped any more than a role's code can.
 SOLE_ROLE = re.compile(
-    r"^[(\[]*(?:\{[^{}`]*\}|\$\$?)?(?P<tick>`+)(?:(?!(?P=tick)).)+(?P=tick)[\])}.,;:!?]*(?:\s*-/)?$"
+    r"^(?:(?:[*+-]|\d+[.)])\s+)?[(\[]*(?:\{[^{}`]*\}|\$\$?)?(?P<tick>`+)(?:(?!(?P=tick)).)+(?P=tick)[\])}.,;:!?]*(?:\s*-/)?$"
 )
 DOC_START = re.compile(r"/--|/-!")
 

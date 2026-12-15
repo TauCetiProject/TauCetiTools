@@ -35,6 +35,9 @@ class LongLines(unittest.TestCase):
             f"  ({{forward}}`{LONG_NAME}`).",
             f"{{name (full := {LONG_NAME})}}`short`",
             f"`{LONG_NAME}` -/",
+            f"* {{forward}}`{LONG_NAME}`:",
+            f"  - {{name}}`{LONG_NAME}`,",
+            f"1. {{name}}`{LONG_NAME}`",
         ]:
             with self.subTest(line=line):
                 self.assertGreater(len(line), 100)
@@ -53,6 +56,10 @@ class LongLines(unittest.TestCase):
 
     def test_role_with_prose_fails(self) -> None:
         line = f"See {{name}}`{LONG_NAME}`."
+        self.assertEqual(long_lines(f"/--\n{line}\n-/\n"), [(2, len(line))])
+
+    def test_list_item_with_prose_fails(self) -> None:
+        line = f"* {{forward}}`{LONG_NAME}`: the main theorem."
         self.assertEqual(long_lines(f"/--\n{line}\n-/\n"), [(2, len(line))])
 
     def test_sole_role_outside_docstring_fails(self) -> None:
