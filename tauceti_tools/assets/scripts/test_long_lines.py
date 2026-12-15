@@ -40,6 +40,17 @@ class LongLines(unittest.TestCase):
                 self.assertGreater(len(line), 100)
                 self.assertEqual(long_lines(f"/--\nText\n{line}\n-/\ndef x := 1\n"), [])
 
+    def test_sole_formula_in_docstring_passes(self) -> None:
+        formula = r"\log \|\Gamma(\sigma + i t)\| = " + r"-\frac{\pi}{4} |t| + " * 6 + "O(1)"
+        for line in [f"$$`{formula}`", f"  $`{formula}`,", f"$$`{formula}` -/"]:
+            with self.subTest(line=line):
+                self.assertGreater(len(line), 100)
+                self.assertEqual(long_lines(f"/--\nText\n{line}\n-/\ndef x := 1\n"), [])
+
+    def test_formula_with_prose_fails(self) -> None:
+        line = "so that $`" + "x + " * 25 + "y` holds"
+        self.assertEqual(long_lines(f"/--\n{line}\n-/\n"), [(2, len(line))])
+
     def test_role_with_prose_fails(self) -> None:
         line = f"See {{name}}`{LONG_NAME}`."
         self.assertEqual(long_lines(f"/--\n{line}\n-/\n"), [(2, len(line))])
