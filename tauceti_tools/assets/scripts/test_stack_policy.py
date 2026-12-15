@@ -737,6 +737,48 @@ class GitFixtures(unittest.TestCase):
                 source.restore_main_ancestry()
         self.assertEqual(shallow.read_text(), self.base + "\n")
 
+    def test_many_distinct_main_bases_need_one_restoration_walk(self):
+        self.fast_commits(65000, "main", self.base)
+        main = git(self.root, "rev-parse", "main")
+        tree = git(self.root, "rev-parse", "main^{tree}")
+        for number in range(1, 250):
+            # Separate bases by more than the fetch depth so their shallow
+            # boundaries survive the actual multi-head fetch independently.
+            base = git(self.root, "rev-parse", f"main~{260 * number}")
+            head = subprocess.check_output(
+                ["git", "-C", str(self.root), "commit-tree", tree, "-p", base],
+                input=f"candidate {number}\n".encode()).decode().strip()
+            git(self.root, "update-ref", f"refs/pull/{number}/head", head)
+            self.prs.append(sp.PR(number, "open", head, "main", f"branch-{number}",
+                                  "fork/TauCeti", False, author_id=1))
+        source = sp.Source(Path(self.tmp.name) / "source", None, main,
+                           self.root / ".git/objects", str(self.root))
+        restore = source.restore_main_ancestry
+        measurements = []
+
+        def counted_restore():
+            boundaries = (source.root / "shallow").read_text().splitlines()
+            before = source.calls
+            restore()
+            measurements.append((len(boundaries), source.calls - before))
+
+        with patch.object(source, "restore_main_ancestry", side_effect=counted_restore):
+            source.fetch(self.prs)
+        self.assertEqual(measurements, [(249, 1)])
+        self.assertFalse((source.root / "shallow").exists())
+        self.assertEqual(source.commits(self.prs[0].head), {self.prs[0].head})
+        self.assertLess(source.calls, 300)
+
+    def test_timed_out_main_walk_retains_all_boundaries(self):
+        source = self.detector().source
+        shallow = source.root / "shallow"
+        original = self.base + "\n"
+        shallow.write_text(original)
+        with patch.object(source, "git", side_effect=subprocess.TimeoutExpired("git", 90)):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                source.restore_main_ancestry()
+        self.assertEqual(shallow.read_text(), original)
+
 
 class FakeAPI:
     def __init__(self, child, parent, main):

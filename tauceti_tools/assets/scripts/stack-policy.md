@@ -98,9 +98,12 @@ Bounds are 256 non-main commits per head, 16 individual patches per candidate,
 128 parent files, 128 relevant first-parent main-history changes per patch,
 64 candidates per child and 256 entries per first-parent graph. Trusted main
 history has no commit-count ceiling and is not materialized as a Python set.
-After depth-limited PR fetches, only shallow boundaries proven reachable from
-main are removed; candidate-only boundaries remain. These ancestry checks use
-the existing Git-operation and time budgets. Blobs are limited to 1 MiB;
+After depth-limited PR fetches, one complete walk of trusted main ignores the
+temporary PR shallow file and removes only boundaries found on main;
+candidate-only boundaries remain. The walk spools commit IDs to a temporary
+file, retains only the boundary set in memory, and uses the existing Git-operation
+and time budgets. Traversal failure leaves every boundary intact. The temporary
+trusted-main index is exempt from the command-output size bound. Blobs are limited to 1 MiB;
 patch/command output to 2 MiB; API responses to 16 MiB each/128 MiB
 total. A sweep permits 4,000 API calls, 30,000 Git operations and 20 minutes;
 the workflow permits 30 minutes. Each detection and subsequent mutation phase

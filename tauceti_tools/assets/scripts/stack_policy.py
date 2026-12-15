@@ -77,9 +77,10 @@ def emit(**record):
     print(json.dumps(record, sort_keys=True), flush=True)
 
 
-def run(args, *, data=None, env=None, limit=MAX_BYTES, timeout=90, check=True):
-    p = subprocess.run(args, input=data, capture_output=True, env=env, timeout=timeout)
-    if len(p.stdout) > limit:
+def run(args, *, data=None, env=None, limit=MAX_BYTES, timeout=90, check=True, stdout=None):
+    p = subprocess.run(args, input=data, stdout=stdout or subprocess.PIPE,
+                       stderr=subprocess.PIPE, env=env, timeout=timeout)
+    if stdout is None and len(p.stdout) > limit:
         raise Gap(f"command output exceeds {limit} bytes: {args[0]}")
     if check and p.returncode:
         raise Gap(f"{args[0]} failed ({p.returncode}): {p.stderr[:600].decode(errors='replace')}")
@@ -326,7 +327,7 @@ class Source:
         self.child_calls = self.calls + 2500
         self.child_deadline = time.monotonic() + 120
 
-    def git(self, *args, data=None, check=True, limit=MAX_BYTES):
+    def git(self, *args, data=None, check=True, limit=MAX_BYTES, stdout=None):
         if hasattr(self, "deadline"):
             self.calls += 1
             if self.calls > 30000 or time.monotonic() > self.deadline:
@@ -335,7 +336,7 @@ class Source:
                 raise ChildGap("child source operation/time budget exhausted")
         return run(["git", "--git-dir", str(self.root), *args], data=data,
                    env={**self.env, "GIT_INDEX_FILE": self.index} if hasattr(self, "index") else self.env,
-                   check=check, limit=limit)
+                   check=check, limit=limit, stdout=stdout)
 
     def fetch(self, prs):
         self.git("fetch", "--no-tags", "--filter=blob:none", "origin", self.main)
@@ -372,24 +373,26 @@ class Source:
         shallow = self.root / "shallow"
         if not shallow.exists():
             return
-        remaining = set(shallow.read_text().splitlines())
-        while remaining:
-            landed = set()
-            for revision in sorted(remaining):
-                result = self.git("merge-base", "--is-ancestor", oid(revision), self.main, check=False)
-                if result.returncode not in (0, 1):
-                    raise Gap("cannot verify shallow boundary against main")
-                if result.returncode == 0:
-                    landed.add(revision)
-            if not landed:
-                return
-            remaining -= landed
-            if remaining:
-                shallow.write_text("\n".join(sorted(remaining)) + "\n")
-            else:
-                shallow.unlink()
-            # A nearer main boundary can hide an older one. Recheck after each
-            # removal; non-main boundaries keep the candidate-history bound.
+        remaining = {oid(revision) for revision in shallow.read_text().splitlines()}
+        # Main was fetched completely before PR refs. Ignore their temporary
+        # shallow file for this walk only; never expose complete candidate history.
+        # Spool trusted main to disk rather than reintroducing a Python-set or
+        # command-output ceiling on main's length. Git's timeout/budgets still apply.
+        with tempfile.TemporaryFile(dir=self.root) as history:
+            result = self.git("--shallow-file", "", "rev-list", oid(self.main),
+                              check=False, stdout=history)
+            if result.returncode:
+                raise Gap("cannot verify shallow boundary against main")
+            history.seek(0)
+            for revision in history:
+                remaining.discard(oid(revision.decode().strip()))
+        # Do not change boundaries after a failed or timed-out complete traversal.
+        if time.monotonic() > self.deadline:
+            raise BudgetGap("source operation/time budget exhausted")
+        if remaining:
+            shallow.write_text("\n".join(sorted(remaining)) + "\n")
+        else:
+            shallow.unlink()
 
     def commits(self, head):
         if head not in self.commits_cache:
