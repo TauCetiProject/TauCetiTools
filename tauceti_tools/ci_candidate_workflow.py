@@ -259,7 +259,8 @@ TRANSFER_ERRORS = (subprocess.CalledProcessError, subprocess.TimeoutExpired)
 class SourceTransfers:
     """Fetch exact commits from the source forge, or by SHA from the GitHub execution repository.
 
-    The GitHub repository mirrors the source and receives the queue's retained candidate refs, so a
+    The GitHub repository mirrors the source, and the mixed queue retains each batch tip and accepted
+    head there (not the request's member manifest commit, which only the source forge holds), so a
     source forge outage (HTTP 504s from Forgejo) need not fail the build as infrastructure. Only
     commits the request already names are taken from GitHub, by SHA; the caller verifies every ref
     and object afterwards exactly as it does for the source forge. After one fallback the
@@ -304,8 +305,9 @@ def fetch(request, policy, context, workspace, *, token=None, client=None):
     """Use the complete-history source helper; credentials never enter the checkout.
 
     Each transfer falls back to the GitHub execution repository by commit SHA (`SourceTransfers`).
-    The fetched head, base, tree, manifest and members are checked against the request whichever
-    repository supplied them, so the fallback cannot change what is built."""
+    The fetched head, base, tree and members (through the manifest commit from the source forge,
+    or by their own SHAs from GitHub) are checked against the request whichever repository supplied
+    them, so the fallback cannot change what is built."""
     check_workflow_context(request, policy, context)
     client = client or Forgejo(policy.credential_origin, token=token)
     check_source_repository(policy, client)
@@ -329,24 +331,39 @@ def fetch(request, policy, context, workspace, *, token=None, client=None):
         if commit_tree(git, request.head) != request.tree:
             raise ValueError("fetched candidate tree differs from the request")
         if request.member_manifest is not None:
-            transfers.run(
-                "the member manifest",
-                lambda: git.fetch_sources(
-                    policy.source.repository.clone_url, [(request.manifest_ref, "refs/ci/members")]
-                ),
-                lambda: git.fetch_sources(
-                    policy.execution.repository.clone_url, [(request.member_manifest.commit, "refs/ci/members")]
-                ),
-            )
-            if (
-                git.commit(git.run("rev-parse", "refs/ci/members").stdout.decode().strip())
-                != request.member_manifest.commit
-            ):
-                raise ValueError("fetched member manifest differs from the request")
-            check_member_parents(
-                request, git.run("cat-file", "commit", request.member_manifest.commit).stdout.split(b"\n\n", 1)[0]
-            )
-            for head in request.accepted_heads:
+            # Only the source forge retains the request's manifest commit. GitHub holds the
+            # accepted heads (the queue retains them there) but not that request-specific
+            # metadata commit, so the GitHub transfer fetches the heads themselves by SHA. Those
+            # heads come from the membership `resolve` verified against the manifest commit and
+            # its parents, and that membership is bound to the request by its digest.
+            heads = request.accepted_heads
+
+            def from_source():
+                git.fetch_sources(policy.source.repository.clone_url, [(request.manifest_ref, "refs/ci/members")])
+                return True
+
+            def from_github():
+                git.fetch_sources(
+                    policy.execution.repository.clone_url,
+                    [(head, f"refs/ci/accepted-{index}") for index, head in enumerate(heads)],
+                )
+                return False
+
+            if transfers.run("the member manifest", from_source, from_github):
+                if (
+                    git.commit(git.run("rev-parse", "refs/ci/members").stdout.decode().strip())
+                    != request.member_manifest.commit
+                ):
+                    raise ValueError("fetched member manifest differs from the request")
+                check_member_parents(
+                    request,
+                    git.run("cat-file", "commit", request.member_manifest.commit).stdout.split(b"\n\n", 1)[0],
+                )
+            else:
+                for index, head in enumerate(heads):
+                    if git.run("rev-parse", f"refs/ci/accepted-{index}").stdout.decode().strip() != head:
+                        raise ValueError("fetched member differs from the accepted head")
+            for head in heads:
                 git.commit(head)
             git.run("commit-graph", "write", "--reachable")
         else:
