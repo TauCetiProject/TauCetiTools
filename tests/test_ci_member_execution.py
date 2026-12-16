@@ -199,7 +199,7 @@ class ManifestExecution(unittest.TestCase):
         self.assertEqual([url for url, _ in calls], [self.config.source.repository.clone_url] * 3 + [github, github])
         self.assertEqual(
             {source for _, refs in calls[3:] for source, _ in refs},
-            {self.req.head, self.req.base, self.req.member_manifest.commit},
+            {self.req.head, self.req.base, *self.req.accepted_heads},
         )
         self.assertIn("fetching the same commits from the GitHub", self.warnings)
         self.assertTrue((Path(fetched["store"]) / "objects/info/commit-graph").is_file())
@@ -211,11 +211,45 @@ class ManifestExecution(unittest.TestCase):
         other = self.git("mktree", data=f"100644 blob {self.git('hash-object', '-w', '--stdin', data=b'x')}\tx\n".encode())
         with self.assertRaisesRegex(ValueError, "tree differs"):
             self.fetch_with_source_down(replace(self.req, tree=other))
+
+    def test_github_fallback_does_not_need_the_member_manifest_commit(self):
+        # The queue retains accepted heads on GitHub but the manifest commit only on the source forge.
+        mirror = Path(tempfile.mkdtemp(dir=self.root)) / "mirror.git"
+        subprocess.run(
+            [self.executable, "clone", "--mirror", "--quiet", "--no-local", self.remote.as_uri(), str(mirror)],
+            env=self.env,
+            check=True,
+        )
+        for args in (
+            *(("update-ref", f"refs/tauceti-queue/inputs/{m.pr}", m.head) for m in self.req.accepted_members),
+            ("update-ref", "refs/tauceti-queue/batches/1/v1", self.req.head),
+            *(("update-ref", "-d", ref) for ref in (self.req.retained_ref, self.req.manifest_ref)),
+            ("config", "uploadpack.allowAnySHA1InWant", "true"),
+            ("reflog", "expire", "--expire=now", "--all"),
+            ("gc", "--prune=now", "--quiet"),
+        ):
+            subprocess.run([self.executable, f"--git-dir={mirror}", *args], env=self.env, check=True)
+        self.assertNotEqual(
+            subprocess.run(
+                [self.executable, f"--git-dir={mirror}", "cat-file", "-e", self.req.member_manifest.commit],
+                env=self.env,
+            ).returncode,
+            0,
+        )
+        fetched, _calls, job = self.fetch_with_source_down(mirror=mirror)
+        self.assertEqual(fetched["source_fallback"], "github")
+        self.assertEqual(
+            cw.member_size_policy(self.req, self.config, self.ctx, job), {"SOURCE_SIZE_POLICY_COMPLETE": "1"}
+        )
+
+    def test_a_bad_manifest_commit_is_still_refused_from_the_source_forge(self):
         bad = self.git("commit-tree", self.manifest_tree, data=b"Missing accepted parents\n")
         req = replace(self.req, member_manifest=replace(self.req.member_manifest, commit=bad))
         self.git("update-ref", req.manifest_ref, bad)
+        job = self.root / "bad-manifest"
+        job.mkdir()
         with self.assertRaisesRegex(ValueError, "parents"):
-            self.fetch_with_source_down(req)
+            cw.fetch(req, self.config, self.ctx, job, client=self.client)
 
     def test_github_without_the_commits_reraises_the_source_forge_failure(self):
         empty = self.root / "empty.git"
