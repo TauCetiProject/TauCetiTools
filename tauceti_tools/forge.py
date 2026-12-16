@@ -231,6 +231,11 @@ class Forgejo:
                 if len(raw) > self.max_bytes:
                     error = Incomplete if method == "GET" else AmbiguousWrite
                     raise error("Forgejo response exceeded the configured byte limit")
+                declared = response.headers.get("Content-Length", "")
+                if declared.isdigit() and len(raw) < int(declared):
+                    # A body cut short by a dropped connection is a transport failure, not a
+                    # malformed response.
+                    raise (ForgeError if method == "GET" else AmbiguousWrite)(f"Forgejo {method} transport failed")
                 if response_format == "text":
                     try:
                         return raw.decode("utf-8")

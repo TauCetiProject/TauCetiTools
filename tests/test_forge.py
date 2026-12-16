@@ -86,6 +86,16 @@ class DirectTests(unittest.TestCase):
         self.assertEqual(headers["etag"], '"version"')
         self.assertEqual(meta, {"status": 200, "reason": "OK", "version": 10})
 
+    def test_a_body_cut_short_is_a_transport_failure_not_a_malformed_response(self):
+        self.reply = lambda path: (200, b'{"id": 2', {"Content-Length": "100"})
+        with self.assertRaisesRegex(ForgeError, "transport failed") as raised:
+            self.api.request("GET", "user")
+        self.assertNotIsInstance(raised.exception, Incomplete)
+        self.assertEqual(raised.exception.status, 0)
+        self.reply = lambda path: (200, b'{"id": 2', {"Content-Length": "8"})
+        with self.assertRaisesRegex(Incomplete, "invalid JSON"):
+            self.api.request("GET", "user")
+
     def test_historical_file_pages_bind_both_commits_even_on_the_empty_last_page(self):
         expected = {"X-Forgejo-Diff-Base": "b" * 40, "X-Forgejo-Diff-Head": "a" * 40, "X-Forgejo-Diff-Format": "1"}
         self.reply = lambda path: (200, None if "page=2" in path else [{"filename": "Proof.lean"}], expected)

@@ -184,6 +184,32 @@ class SourceReadRetry(unittest.TestCase):
                 self.assertEqual(len(calls), 2)
                 self.assertNotIn("secret", self.log)
 
+    def test_definitive_git_failures_are_not_retried(self):
+        for stderr in (
+            b"fatal: couldn't find remote ref refs/tauceti/ci/members\n",
+            b"fatal: unable to access 'https://git.example/': The requested URL returned error: 404\n",
+            b"fatal: unable to access 'https://git.example/': The requested URL returned error: 403\n",
+            b"fatal: Authentication failed for 'https://git.example/'\n",
+            b"fatal: could not read Username for 'https://git.example': terminal prompts disabled\n",
+            b"error: object 0123: fsck error: bad date\nfatal: fsck error in packed object\n",
+        ):
+            with self.subTest(stderr=stderr):
+                read, calls = failing(subprocess.CalledProcessError(128, ["git", "fetch"], b"", stderr))
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.retry(read)
+                self.assertEqual(len(calls), 1)
+        for stderr in (
+            b"fatal: unable to access 'https://git.example/': The requested URL returned error: 502\n",
+            b"fatal: unable to access 'https://git.example/': The requested URL returned error: 504\n",
+            b"fatal: unable to access 'https://git.example/': The requested URL returned error: 429\n",
+            b"error: RPC failed; curl 56 Recv failure: Connection reset by peer\nfatal: early EOF\n",
+            None,
+        ):
+            with self.subTest(stderr=stderr):
+                read, calls = failing(subprocess.CalledProcessError(128, ["git", "fetch"], b"", stderr))
+                self.assertEqual(self.retry(read)[0], "read")
+                self.assertEqual(len(calls), 2)
+
     def test_the_retries_are_bounded(self):
         errors = [ForgeError("Forgejo GET returned HTTP 502", status=502) for _ in range(5)]
         read, calls = failing(*errors)
@@ -259,13 +285,19 @@ class RetainedReaderRetries(unittest.TestCase):
         def transfer(command, env, timeout):
             self.transfers += 1
             if self.transfer_failures:
-                raise self.transfer_failures.pop(0)
+                failure = self.transfer_failures.pop(0)
+                if failure == "lock":
+                    # An attempt stopped while it held the shallow lock.
+                    git_dir = next(arg for arg in command if arg.startswith("--git-dir="))[len("--git-dir=") :]
+                    (Path(git_dir) / "shallow.lock").touch()
+                    raise subprocess.TimeoutExpired(command, timeout)
+                raise failure
             return original_transfer([remote.as_uri() if arg == clone_url else arg for arg in command], env, timeout)
 
         self.sleeps = []
         for patcher in (
             patch.object(cw.ci_git, "run_process_group", transfer),
-            patch.object(cw.time, "sleep", self.sleeps.append),
+            patch.object(cw, "source_read_sleep", self.sleeps.append),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -308,6 +340,18 @@ class RetainedReaderRetries(unittest.TestCase):
         self.assertEqual(self.transfers, 3)
         self.assertEqual(len(reads), 2 + 3 + 1)
         self.assertEqual(len(self.sleeps), 5)
+
+    def test_a_lock_left_by_an_interrupted_fetch_cannot_block_the_retry(self):
+        self.transfer_failures = ["lock"]
+        bound, raw = self.read(self.client()[0])
+        self.assertEqual((bound.accepted_members, raw), (self.members, self.raw))
+        self.assertEqual((self.transfers, len(self.sleeps)), (2, 1))
+
+    def test_a_missing_manifest_ref_fails_at_once(self):
+        self.req = replace(self.req, request_id="4" * 32)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.read(self.client()[0])
+        self.assertEqual((self.transfers, self.sleeps), (1, []))
 
     def test_a_missing_blob_fails_at_once(self):
         client, reads = self.client(blob=[ForgeError("Forgejo GET returned HTTP 404", status=404)])

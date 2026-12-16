@@ -72,14 +72,27 @@ def load_request(
 # git.taucetiproject.org answers 502/504 under load. One such blip in a read at the start of a run
 # would fail the whole run as infrastructure, so transient read failures are retried with backoff.
 SOURCE_READ_DELAYS = (5, 15, 30)
+# Git failures that another attempt cannot fix: a missing ref, an HTTP 4xx other than 408 or 429
+# (as `git-remote-https` reports it), refused credentials, or objects that fail `fsck`.
+DEFINITIVE_GIT_FAILURE = re.compile(
+    rb"couldn't find remote ref|returned error: 4(?!08|29)\d\d|Authentication failed|could not read "
+    rb"(?:Username|Password)|fsck error|fatal: bad object"
+)
+
+
+def source_read_sleep(seconds):
+    time.sleep(seconds)
 
 
 def transient_source_failure(error):
     """A failure worth retrying: a failed or stalled Git transfer, or a Forgejo read that hit HTTP
     408, 429 or 5xx or a transport error. 404s, authorization refusals, oversized or malformed
-    responses and every integrity mismatch (`ValueError`) are definitive."""
-    if isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+    responses and every integrity mismatch (`ValueError`) are definitive. Git stderr is matched
+    here only; it never reaches a log."""
+    if isinstance(error, subprocess.TimeoutExpired):
         return True
+    if isinstance(error, subprocess.CalledProcessError):
+        return not DEFINITIVE_GIT_FAILURE.search(error.stderr or b"")
     if not isinstance(error, ForgeError) or isinstance(error, (Incomplete, AmbiguousWrite, Unsupported)):
         return False
     # Status 0 is the client's transport failure (connection reset, timeout, TLS or protocol error).
@@ -92,7 +105,7 @@ def retry_source_read(what, read, *, delays=None, sleep=None):
     The read is repeated whole and its result is verified by the caller only after one attempt
     succeeds, so a retry never changes which identities are checked."""
     delays = SOURCE_READ_DELAYS if delays is None else delays
-    sleep = time.sleep if sleep is None else sleep
+    sleep = source_read_sleep if sleep is None else sleep
     for attempt, delay in enumerate((*delays, None), start=1):
         try:
             return read()
@@ -136,24 +149,34 @@ def retained_members(request, policy, context, *, token=None, client=None):
     check_source_repository(policy, client)
     with tempfile.TemporaryDirectory(prefix="source-members-") as directory:
         root = Path(directory)
-        git = ci_git.Git(
-            root / "members.git", root, token=token, token_origin=policy.credential_origin, follow_redirects=False
-        )
-        command = git.command + [
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-recurse-submodules",
-            "--depth=1",
-            "--filter=tree:1",
-            policy.source.repository.clone_url,
-            f"+{request.manifest_ref}:refs/ci/members",
-        ]
-        # A process group, so a stalled transfer stops git-remote-https too and leaves no shallow
-        # lock behind for the next attempt.
-        retry_source_read(
-            "the member manifest fetch", lambda: ci_git.run_process_group(command, git.env, ci_git.GIT_TIMEOUT)
-        )
+        attempts = []
+
+        def transfer():
+            # Each attempt fetches into a new repository, so a lock or partial shallow state left by
+            # an interrupted attempt cannot affect the next, and only the successful one is read.
+            attempts.append(None)
+            git = ci_git.Git(
+                root / f"members-{len(attempts)}.git",
+                root,
+                token=token,
+                token_origin=policy.credential_origin,
+                follow_redirects=False,
+            )
+            command = git.command + [
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--depth=1",
+                "--filter=tree:1",
+                policy.source.repository.clone_url,
+                f"+{request.manifest_ref}:refs/ci/members",
+            ]
+            # A process group, so a stalled transfer stops git-remote-https too.
+            ci_git.run_process_group(command, git.env, ci_git.GIT_TIMEOUT)
+            return git
+
+        git = retry_source_read("the member manifest fetch", transfer)
         actual = git.run("rev-parse", "refs/ci/members").stdout.decode().strip()
         if git.commit(actual) != request.member_manifest.commit:
             raise ValueError("retained membership commit differs from the request")
