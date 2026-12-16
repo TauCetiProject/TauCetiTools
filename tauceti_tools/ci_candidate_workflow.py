@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -34,7 +35,7 @@ from .ci_candidate import (
     requires_publication,
 )
 from .ci_candidate_evidence import EvidenceUnavailable, GitHubEvidence
-from .forge import GITHUB, ForgeError, Forgejo
+from .forge import GITHUB, AmbiguousWrite, ForgeError, Forgejo, Incomplete, Unsupported
 from .project import ConfigError, load
 from .templates import materialize
 
@@ -68,11 +69,66 @@ def load_request(
     return request, policy
 
 
+# git.taucetiproject.org answers 502/504 under load. One such blip in a read at the start of a run
+# would fail the whole run as infrastructure, so transient read failures are retried with backoff.
+SOURCE_READ_DELAYS = (5, 15, 30)
+# Git failures that another attempt cannot fix: a missing ref, an HTTP 4xx other than 408 or 429
+# (as `git-remote-https` reports it), refused credentials, or objects that fail `fsck`.
+DEFINITIVE_GIT_FAILURE = re.compile(
+    rb"couldn't find remote ref|returned error: 4(?!08|29)\d\d|Authentication failed|could not read "
+    rb"(?:Username|Password)|fsck error|fatal: bad object"
+)
+
+
+def source_read_sleep(seconds):
+    time.sleep(seconds)
+
+
+def transient_source_failure(error):
+    """A failure worth retrying: a failed or stalled Git transfer, or a Forgejo read that hit HTTP
+    408, 429 or 5xx or a transport error. 404s, authorization refusals, oversized or malformed
+    responses and every integrity mismatch (`ValueError`) are definitive. Git stderr is matched
+    here only; it never reaches a log."""
+    if isinstance(error, subprocess.TimeoutExpired):
+        return True
+    if isinstance(error, subprocess.CalledProcessError):
+        return not DEFINITIVE_GIT_FAILURE.search(error.stderr or b"")
+    if not isinstance(error, ForgeError) or isinstance(error, (Incomplete, AmbiguousWrite, Unsupported)):
+        return False
+    # Status 0 is the client's transport failure (connection reset, timeout, TLS or protocol error).
+    return error.status == 0 or error.status in {408, 429} or error.status >= 500
+
+
+def retry_source_read(what, read, *, delays=None, sleep=None):
+    """`read()`, retried after each transient failure with a jittered backoff from `delays`.
+
+    The read is repeated whole and its result is verified by the caller only after one attempt
+    succeeds, so a retry never changes which identities are checked."""
+    delays = SOURCE_READ_DELAYS if delays is None else delays
+    sleep = source_read_sleep if sleep is None else sleep
+    for attempt, delay in enumerate((*delays, None), start=1):
+        try:
+            return read()
+        except Exception as error:
+            if delay is None or not transient_source_failure(error):
+                raise
+            # Name only the error type: Git stderr and API bodies never reach the log.
+            print(
+                f"::warning::{what}: attempt {attempt}/{len(delays) + 1} failed ({type(error).__name__}"
+                f"{f' HTTP {error.status}' if getattr(error, 'status', 0) else ''}); retrying in about {delay} s",
+                file=sys.stderr,
+                flush=True,
+            )
+            sleep(delay + random.uniform(0, delay / 2))
+
+
 def check_source_repository(policy, client):
     """Fresh native identity: repository-name reuse cannot select another repository."""
     if client.forge != policy.credential_origin:
         raise ValueError("source API client belongs to a different credential origin")
-    value = client.request("GET", f"repos/{policy.source.repository.name}")
+    value = retry_source_read(
+        "the source repository identity", lambda: client.request("GET", f"repos/{policy.source.repository.name}")
+    )
     if not isinstance(value, dict) or type(value.get("id")) is not int or value["id"] != policy.source.native_id:
         raise ValueError("source repository identity changed")
     if value.get("full_name") != policy.source.repository.name:
@@ -93,19 +149,34 @@ def retained_members(request, policy, context, *, token=None, client=None):
     check_source_repository(policy, client)
     with tempfile.TemporaryDirectory(prefix="source-members-") as directory:
         root = Path(directory)
-        git = ci_git.Git(
-            root / "members.git", root, token=token, token_origin=policy.credential_origin, follow_redirects=False
-        )
-        git.run(
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-recurse-submodules",
-            "--depth=1",
-            "--filter=tree:1",
-            policy.source.repository.clone_url,
-            f"+{request.manifest_ref}:refs/ci/members",
-        )
+        attempts = []
+
+        def transfer():
+            # Each attempt fetches into a new repository, so a lock or partial shallow state left by
+            # an interrupted attempt cannot affect the next, and only the successful one is read.
+            attempts.append(None)
+            git = ci_git.Git(
+                root / f"members-{len(attempts)}.git",
+                root,
+                token=token,
+                token_origin=policy.credential_origin,
+                follow_redirects=False,
+            )
+            command = git.command + [
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--depth=1",
+                "--filter=tree:1",
+                policy.source.repository.clone_url,
+                f"+{request.manifest_ref}:refs/ci/members",
+            ]
+            # A process group, so a stalled transfer stops git-remote-https too.
+            ci_git.run_process_group(command, git.env, ci_git.GIT_TIMEOUT)
+            return git
+
+        git = retry_source_read("the member manifest fetch", transfer)
         actual = git.run("rev-parse", "refs/ci/members").stdout.decode().strip()
         if git.commit(actual) != request.member_manifest.commit:
             raise ValueError("retained membership commit differs from the request")
@@ -118,7 +189,10 @@ def retained_members(request, policy, context, *, token=None, client=None):
         if mode != b"100644" or kind != b"blob" or name != MEMBER_MANIFEST_FILE.encode():
             raise ValueError("retained membership must be an ordinary data file")
         blob_id = ci_git.sha(blob_id.decode("ascii"))
-    blob = client.request("GET", f"repos/{policy.source.repository.name}/git/blobs/{blob_id}")
+    blob = retry_source_read(
+        "the member manifest blob",
+        lambda: client.request("GET", f"repos/{policy.source.repository.name}/git/blobs/{blob_id}"),
+    )
     manifest = request.member_manifest
     if (
         not isinstance(blob, dict)
