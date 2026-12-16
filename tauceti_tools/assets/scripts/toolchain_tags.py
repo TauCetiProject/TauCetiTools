@@ -7,11 +7,12 @@ Mathlib tags every Lean release, so a project on Lean v4.34.0 can check out math
 ## What the tool does
 
 `vX` is the first commit on `main` whose `lean-toolchain` is `leanprover/lean4:X` and
-that passes the co-import check: a file containing `import TauCeti` and `import Mathlib`
-elaborates against that commit's cached oleans. `--create` tags that commit only when it
-is at or behind the protected security-audit cursor, its post-merge CI has passed, and its
-oleans are in the Lake cache. Creation requires repository-admin permission. The tool
-reads recorded results without rebuilding.
+that passes the co-import check: one file importing `Mathlib` and every `TauCeti.*` module
+elaborates against that commit's cached oleans. The root `TauCeti.lean` imports almost
+nothing, so `import TauCeti` alone would not test the library. `--create` tags that commit
+only when it is at or behind the protected security-audit cursor, its post-merge CI has
+passed, and its oleans are in the Lake cache. Creation requires repository-admin
+permission. The tool reads recorded results without rebuilding.
 
 The co-import check needs a Lean toolchain and gigabytes of Mathlib and Tau Ceti oleans,
 so the tool does not run it. It proposes the first commit on X. When an admin's co-import
@@ -344,8 +345,8 @@ Tau Ceti toolchain tags
 =======================
 
 `vX` is the first commit on `main` whose lean-toolchain is `leanprover/lean4:X` and
-that passes the co-import check: `import TauCeti` and `import Mathlib` in one file
-elaborate against the commit's cached oleans.
+that passes the co-import check: one file importing Mathlib and every TauCeti module
+elaborates against the commit's cached oleans.
 
 Mathlib puts its `vX` tag on the commit that bumps its own toolchain to X, and
 check-bump.sh requires this repository's toolchain to match mathlib's at whatever it pins,
