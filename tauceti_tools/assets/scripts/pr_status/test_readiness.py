@@ -211,6 +211,11 @@ class GateContract(unittest.TestCase):
     def test_explicit_merge_conflict_is_not_ready(self):
         self.check("awaiting-author", pr=dict(PR, mergeable=False))
 
+    def test_a_merge_queue_members_conflict_is_the_queues_not_the_authors(self):
+        member = dict(PR, mergeable=False, labels=[{"name": "bors-staging"}])
+        self.assertIsNone(readiness.preliminary(member))
+        self.check("ready-to-merge", pr=member)
+
 
 class ReadEvidence(unittest.TestCase):
     def test_shared_unchanged_decision_reuses_a_self_tested_gate(self):
@@ -344,6 +349,21 @@ class ReadEvidence(unittest.TestCase):
         self.assertTrue(result["gate"]["merge"])
         self.assertFalse(result["eligible"])
         self.assertEqual(result["head"], "moved")
+
+    @patch.object(readiness.core, "gh_api", return_value=MERGE_BASE + "\n")
+    @patch.object(readiness, "diff_engine", return_value=SimpleNamespace(
+        git_diff=lambda remote, merge_base, head: PATHS))
+    @patch.object(readiness, "evidence")
+    def test_a_conflict_after_the_gate_needs_the_author_unless_the_queue_holds_the_pr(
+            self, evidence, diff, api):
+        conflicted = dict(PR, mergeable=None)
+        evidence.side_effect = [(conflicted, [board()], STATUSES), (dict(PR, mergeable=False), [], STATUSES)]
+        self.assertEqual(readiness.assess(1, repo="owner/repo", now=NOW)["category"], "awaiting-author")
+        member = dict(PR, mergeable=None, labels=[{"name": "bors-staging"}])
+        evidence.side_effect = [(member, [board()], STATUSES), (dict(member, mergeable=False), [], STATUSES)]
+        result = readiness.assess(1, repo="owner/repo", now=NOW)
+        self.assertEqual(result["category"], "ready-to-merge")
+        self.assertTrue(result["eligible"])
 
     def test_local_testing_is_decided_inside_existing_assessment(self):
         current = copy.deepcopy(PR)

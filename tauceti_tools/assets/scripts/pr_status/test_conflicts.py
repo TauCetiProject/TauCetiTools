@@ -82,6 +82,25 @@ class Reconcile(unittest.TestCase):
         self.assertEqual(conflicts.reconcile(pr(7, True)), "labelled")
         self.assertEqual(self.kinds(), ["comment", "label"])
 
+    def test_a_merge_queue_member_is_not_told_to_rebase(self):
+        # The queue lands the head it accepted and resolves conflicts with the base itself;
+        # a push to a member does not land. When the queue hands the PR back it removes its
+        # label, and the conflict is announced then.
+        self.assertEqual(conflicts.reconcile(pr(7, True, ["bors-staging"])), "queued")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(conflicts.reconcile(pr(7, True)), "labelled")
+        self.assertEqual(self.kinds(), ["comment", "label"])
+
+    def test_a_merge_queue_member_already_told_is_left_alone(self):
+        self.assertEqual(conflicts.reconcile(pr(7, True, ["bors-staging", conflicts.LABEL])),
+                         "unchanged")
+        self.assertEqual(self.calls, [])
+
+    def test_a_merge_queue_member_that_merges_again_loses_the_label(self):
+        self.assertEqual(conflicts.reconcile(pr(7, False, ["bors-staging", conflicts.LABEL])),
+                         "cleared")
+        self.assertEqual(self.kinds(), ["unlabel"])
+
     def test_dry_run_decides_but_writes_nothing(self):
         self.assertEqual(conflicts.reconcile(pr(7, True), dry_run=True), "labelled")
         self.assertEqual(self.calls, [])

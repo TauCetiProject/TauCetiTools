@@ -22,7 +22,8 @@ from lean_source import IDENTIFIER, _skip_balanced, qualified_declarations, stri
 from tauceti_tools.survey_facts import rebase_heads
 
 SHA = re.compile(r"[a-f0-9]{40}\Z")
-PAUSE = {"keep", "hold", "wip", "human", "on-hold", "do-not-close", "blocked"}
+# `bors-staging`: a merge queue member lands its accepted head, and the queue repairs it there.
+PAUSE = {"keep", "hold", "wip", "human", "on-hold", "do-not-close", "blocked", "bors-staging"}
 LABEL = "needs-rebase"
 NAME = r"(?:_root_\.)?[\w']+(?:\.[\w']+)*"
 DECLARATION = re.compile(
