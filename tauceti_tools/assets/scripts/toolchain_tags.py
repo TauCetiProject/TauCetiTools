@@ -6,10 +6,20 @@ Mathlib tags every Lean release, so a project on Lean v4.34.0 can check out math
 
 ## What the tool does
 
-`vX` is the first commit on `main` whose `lean-toolchain` is `leanprover/lean4:X`.
-`--create` tags that commit only when it is at or behind the protected security-audit
-cursor, its post-merge CI has passed, and its oleans are in the Lake cache. Creation
-requires repository-admin permission. The tool reads recorded results without rebuilding.
+`vX` is the first commit on `main` whose `lean-toolchain` is `leanprover/lean4:X` and
+that passes the co-import check: one file importing `Mathlib` and every `TauCeti.*` module
+elaborates against that commit's cached oleans. The root `TauCeti.lean` imports almost
+nothing, so `import TauCeti` alone would not test the library. `--create` tags that commit
+only when it is at or behind the protected security-audit cursor, its post-merge CI has
+passed, and its oleans are in the Lake cache. Creation requires repository-admin
+permission. The tool reads recorded results without rebuilding.
+
+The co-import check needs a Lean toolchain and gigabytes of Mathlib and Tau Ceti oleans,
+so the tool does not run it. It proposes the first commit on X. When an admin's co-import
+check fails there, `--at SHA --reason TEXT` names the commit that passes instead. That
+commit must be later on main's first-parent line with no toolchain change in between, and
+it must pass every other check. The tag message records the skipped commit and the reason,
+and the report accepts a tag recorded that way.
 
 Mathlib puts its `vX` tag on the commit that bumps its own `lean-toolchain` to X, and
 `scripts/check-bump.sh` requires Tau Ceti's toolchain to match mathlib's at whatever it
@@ -43,6 +53,8 @@ If a tag does not match the rule, the tool reports it and changes nothing.
     toolchain_tags.py --create v4.33.0-rc2   # create one tag
     toolchain_tags.py --create --all         # create every tag that is ready
     toolchain_tags.py --create --all --dry-run
+    toolchain_tags.py --at SHA --reason TEXT # the report, with SHA's release audited at SHA
+    toolchain_tags.py --create v4.37.0-rc2 --at SHA --reason TEXT
 
 ## Environment
 
@@ -62,6 +74,7 @@ import json
 import math
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -178,6 +191,49 @@ def mathlib_pin(sha):
     return None
 
 
+SKIPPED_RE = re.compile(r"^Skipped:\s+([0-9a-f]{40})\b(.*)$", re.MULTILINE)
+
+
+def later_commit_on_era(era, sha, ref=None):
+    """Raise RuntimeError unless `sha` comes after `era`'s first commit on main's
+    first-parent line, with `lean-toolchain` unchanged from that commit up to `sha`."""
+    ref = ref or main_ref()
+    order = git("rev-list", "--first-parent", "--reverse", ref).split()
+    if sha not in order:
+        raise RuntimeError(f"{sha} is not on {ref}'s first-parent history")
+    start, end = era["index"], order.index(sha)
+    if end <= start:
+        raise RuntimeError(f"{sha[:8]} is not after {era['commit'][:8]}, the first commit "
+                           f"on {era['release']}")
+    changed = set(git("rev-list", "--first-parent", ref, "--", "lean-toolchain").split())
+    if changed & set(order[start + 1:end + 1]):
+        raise RuntimeError(f"lean-toolchain changes between {era['commit'][:8]} and {sha[:8]}")
+
+
+def on_era(era, sha, ref=None):
+    try:
+        later_commit_on_era(era, sha, ref)
+    except RuntimeError:
+        return False
+    return True
+
+
+def skip_target(sha, reason, by_release, ref=None):
+    """Validate an admin's `--at SHA --reason TEXT` and return {release, commit, reason}."""
+    sha = git("rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}", check=False)
+    if not re.fullmatch(r"[0-9a-f]{40}", sha or ""):
+        raise RuntimeError("--at does not name a commit in this checkout")
+    reason = " ".join((reason or "").split())
+    if not reason:
+        raise RuntimeError("--at needs a --reason saying why the first commit was skipped")
+    release = release_of_toolchain(git("show", f"{sha}:lean-toolchain", check=False))
+    era = by_release.get(release)
+    if era is None:
+        raise RuntimeError(f"{sha[:8]} is not on a Lean release toolchain main has run on")
+    later_commit_on_era(era, sha, ref)
+    return {"release": release, "commit": sha, "reason": reason}
+
+
 # --- the two facts a tag promises --------------------------------------------
 
 def gh(path, jq=None):
@@ -269,13 +325,28 @@ def existing_tags():
     return out
 
 
+def recorded_skip(release):
+    """The (skipped commit, reason) recorded in an annotated tag's message, else None."""
+    ref = gh_optional(f"repos/{REPO}/git/ref/tags/{release}",
+                      jq='.object | [.type, .sha] | @tsv')
+    if not ref:
+        return None
+    kind, sha = ref.split("\t")
+    if kind != "tag":
+        return None
+    match = SKIPPED_RE.search(gh(f"repos/{REPO}/git/tags/{sha}", jq=".message"))
+    return (match.group(1), match.group(2).strip()) if match else None
+
+
 # --- the report --------------------------------------------------------------
 
 POLICY = """\
 Tau Ceti toolchain tags
 =======================
 
-`vX` is the first commit on `main` whose lean-toolchain is `leanprover/lean4:X`.
+`vX` is the first commit on `main` whose lean-toolchain is `leanprover/lean4:X` and
+that passes the co-import check: one file importing Mathlib and every TauCeti module
+elaborates against the commit's cached oleans.
 
 Mathlib puts its `vX` tag on the commit that bumps its own toolchain to X, and
 check-bump.sh requires this repository's toolchain to match mathlib's at whatever it pins,
@@ -286,6 +357,11 @@ the tag message say whether it is.
 A tag is created once that commit's post-merge CI has passed and its oleans are in the Lake
 artifact cache, so a checkout builds without recompiling the library. The tool reads both
 from what is already recorded, without rebuilding.
+
+The tool does not run the co-import check; an admin runs it before --create. If the first
+commit on X fails it, `--at SHA --reason TEXT` names the first commit that passes. That
+commit must come later on main's first-parent line, with no toolchain change in between,
+and pass every other check. The tag message records the skipped commit and the reason.
 
 The tool tags only commits on main at or behind the protected security-audit cursor,
 and reports a release main never ran on as
@@ -339,15 +415,17 @@ def require_security_coverage(sha):
     return cursor
 
 
-def audit(ref=None):
+def audit(ref=None, at=None, reason=None):
     """One row per Lean release in scope, oldest first.
 
     Per RELEASE, not per era: a release main never ran on still needs an answer, and
-    "not mentioned" is not an answer."""
+    "not mentioned" is not an answer. With `at`, the release that commit's toolchain names
+    is audited at `at` instead of at its first commit, which `reason` says was skipped."""
     tags = existing_tags()
     by_release = {era["release"]: era for era in eras(ref)}
     if not by_release:
         raise RuntimeError("main has never run on a Lean release toolchain")
+    skip = skip_target(at, reason, by_release, ref) if at else None
     oldest = min(by_release, key=release_key)
     newest_era = max(by_release, key=release_key)   # the toolchain main is on now
     rows = []
@@ -370,15 +448,28 @@ def audit(ref=None):
             rows.append(row)
             continue
         sha = era["commit"]
-        row = dict(era, status=None, reason=None, mathlib_rev=mathlib_pin(sha),
-                   tagged_at=tags.get(release), security_audit_cursor=cursor,
+        row = dict(era, status=None, reason=None, tagged_at=tags.get(release),
+                   security_audit_cursor=cursor,
                    mathlib_release_commit=mathlib_commits.get(release))
+        if skip and skip["release"] == release and row["tagged_at"] != sha:
+            row.update(commit=skip["commit"], skipped=sha, skip_reason=skip["reason"])
+            sha = skip["commit"]
+        row["mathlib_rev"] = mathlib_pin(sha)
         row["mathlib_pin"] = pin_relation(row)
         if release_key(release) < release_key(EARLIEST_RELEASE):
             row["status"] = "out-of-scope"
             row["reason"] = f"predates {EARLIEST_RELEASE}, before the Lake cache existed"
             rows.append(row)
             continue
+        if row["tagged_at"] and row["tagged_at"] != sha and not row.get("skipped"):
+            # A tag past the first commit is the rule only when its message records why the
+            # first commit was skipped, and it still lies on the same toolchain run.
+            recorded = recorded_skip(release)
+            if recorded and recorded[0] == sha and on_era(era, row["tagged_at"], ref):
+                row.update(commit=row["tagged_at"], skipped=sha, skip_reason=recorded[1])
+                sha = row["commit"]
+                row["mathlib_rev"] = mathlib_pin(sha)
+                row["mathlib_pin"] = pin_relation(row)
         if row["tagged_at"]:
             if row["tagged_at"] == sha:
                 row["status"] = "tagged"
@@ -423,6 +514,9 @@ def audit(ref=None):
         rows.append(row)
     for row in rows:
         note = pin_note(row)
+        if row.get("skipped"):
+            skipped = f"first commit {row['skipped'][:8]} skipped: {row['skip_reason']}"
+            note = f"{skipped}; {note}" if note else skipped
         if note and row["status"] in ("tagged", "ready"):
             row["reason"] = f"{row['reason']}; {note}" if row["reason"] else note
     return rows
@@ -529,7 +623,13 @@ def render(rows, include_policy=True, collapse_old=False):
                      f"{(row['mathlib_rev'] or '-')[:8]:9s} {row['reason'] or ''}")
     ready = [r for r in rows if r["status"] == "ready"]
     lines.append("")
-    if ready:
+    if ready and any(r.get("skipped") for r in ready):
+        # --all audits every release at its first commit, so it would not tag this one.
+        lines += ["To create the tags that are ready:", ""]
+        lines += [f"    python3 scripts/toolchain_tags.py --create {r['release']}"
+                  + (f" --at {r['commit']} --reason {shlex.quote(r['skip_reason'])}"
+                     if r.get("skipped") else "") for r in ready]
+    elif ready:
         lines += ["To create the tags that are ready:", "",
                   "    python3 scripts/toolchain_tags.py --create --all", "",
                   "or one at a time:", ""]
@@ -568,11 +668,17 @@ def render(rows, include_policy=True, collapse_old=False):
 
 def tag_message(row):
     pin = row["mathlib_rev"] or "unknown"
+    if row.get("skipped"):
+        commit = (f"Commit:         {row['commit']} (first commit on main with this toolchain\n"
+                  f"                that passes the co-import check)\n"
+                  f"Skipped:        {row['skipped']} {row['skip_reason']}\n")
+    else:
+        commit = f"Commit:         {row['commit']} (first commit on main with this toolchain)\n"
     return (f"TauCeti {row['release']}\n\n"
             f"Lean toolchain: {row['toolchain']}\n"
             f"Mathlib:        {pin}\n"
             f"Security audit: {row.get('security_audit_cursor') or 'unverified'}\n"
-            f"Commit:         {row['commit']} (first commit on main with this toolchain)\n\n"
+            f"{commit}\n"
             f"Its post-merge CI passed and its oleans are published to the Lake artifact\n"
             f"cache, so a checkout of this tag builds without recompiling the library.\n"
             + pin_sentence(row))
@@ -736,7 +842,16 @@ def main(argv=None):
                         help="with --wait-for-ci, how long to wait (default 180)")
     parser.add_argument("--dry-run", action="store_true",
                         help="with --create or --post, print instead of acting")
+    parser.add_argument("--at", metavar="SHA",
+                        help="audit the release SHA's toolchain names at SHA, a later commit "
+                             "than its first, because the first fails the co-import check")
+    parser.add_argument("--reason", metavar="TEXT",
+                        help="with --at, why the first commit was skipped (goes in the tag)")
     args = parser.parse_args(argv)
+    if bool(args.at) != bool(args.reason):
+        parser.error("--at and --reason go together")
+    if args.at and (args.post or args.all):
+        parser.error("--at names one release; it does not combine with --post or --all")
 
     if args.wait_for_ci:
         if not re.fullmatch(r"[0-9a-f]{40}", args.wait_for_ci):
@@ -755,7 +870,7 @@ def main(argv=None):
 
     try:
         fetch_main()
-        rows = audit()
+        rows = audit(at=args.at, reason=args.reason)
     except RuntimeError as exc:
         print(f"toolchain_tags: {exc}", file=sys.stderr)
         return 2
@@ -788,6 +903,10 @@ def main(argv=None):
         wanted = [r for r in rows if r["release"] == args.create]
         if not wanted:
             print(f"toolchain_tags: main never ran on {args.create}", file=sys.stderr)
+            return 1
+        if args.at and not wanted[0].get("skipped"):
+            print(f"toolchain_tags: --at {args.at} does not apply to {args.create}",
+                  file=sys.stderr)
             return 1
     for row in wanted:
         try:
