@@ -665,5 +665,106 @@ class SecurityCursor(unittest.TestCase):
         self.assertEqual(rows[0]["security_audit"], "historical-unverified")
 
 
+class SkipToCoImportingCommit(unittest.TestCase):
+    """`--at SHA --reason TEXT`: the first commit on X fails the co-import check."""
+    TOOLCHAIN = "leanprover/lean4:v4.37.0-rc2"
+    ORDER = ["0" * 40, "a" * 40, "b" * 40, "c" * 40, "d" * 40]
+    ERA = {"release": "v4.37.0-rc2", "toolchain": TOOLCHAIN, "commit": "a" * 40, "index": 1}
+
+    def git(self, changed=("a" * 40,), toolchains=None):
+        toolchains = toolchains or {}
+
+        def fake(*args, **kwargs):
+            if args[:2] == ("rev-parse", "--verify"):
+                sha = args[-1].split("^")[0]
+                return sha if sha in self.ORDER else ""
+            if args[0] == "rev-list" and args[-1] == "lean-toolchain":
+                return "\n".join(changed)
+            if args[0] == "rev-list":
+                return "\n".join(self.ORDER)
+            if args[0] == "show":
+                return toolchains.get(args[1].split(":")[0], self.TOOLCHAIN)
+            return ""
+        return fake
+
+    def audit(self, tags=None, recorded=None, at=None, reason=None, ci="success"):
+        b = "b" * 40
+        with patch.object(tt, "git", side_effect=self.git()), \
+                patch.object(tt, "main_ref", return_value="origin/main"), \
+                patch.object(tt, "mathlib_release_commits", return_value={"v4.37.0-rc2": "e" * 40}), \
+                patch.object(tt, "eras", return_value=[self.ERA]), \
+                patch.object(tt, "existing_tags", return_value=tags or {}), \
+                patch.object(tt, "recorded_skip", return_value=recorded), \
+                patch.object(tt, "mathlib_pin", return_value="e" * 40), \
+                patch.object(tt, "security_snapshot", return_value=("d" * 40, set(self.ORDER))), \
+                patch.object(tt, "ci_passed", side_effect=lambda sha: ci if sha == b else "success"), \
+                patch.object(tt, "cache_published", return_value=True):
+            return tt.audit(at=at, reason=reason)[0]
+
+    def test_without_at_the_first_commit_is_proposed(self):
+        row = self.audit()
+        self.assertEqual((row["status"], row["commit"]), ("ready", "a" * 40))
+        self.assertNotIn("skipped", row)
+
+    def test_at_a_later_commit_on_the_toolchain_is_ready_and_records_why(self):
+        row = self.audit(at="b" * 40, reason="duplicate  declaration\nX")
+        self.assertEqual((row["status"], row["commit"], row["skipped"]),
+                         ("ready", "b" * 40, "a" * 40))
+        self.assertIn("first commit aaaaaaaa skipped: duplicate declaration X", row["reason"])
+        message = tt.tag_message(row)
+        self.assertIn(f"Commit:         {'b' * 40}", message)
+        self.assertIn("passes the co-import check", message)
+        self.assertEqual(tt.SKIPPED_RE.search(message).groups(),
+                         ("a" * 40, " duplicate declaration X"))
+
+    def test_the_report_gives_the_command_with_the_skip(self):
+        row = self.audit(at="b" * 40, reason="it's a duplicate")
+        out = tt.render([row])
+        self.assertIn(f"--create v4.37.0-rc2 --at {'b' * 40} --reason 'it'\"'\"'s a duplicate'", out)
+        self.assertNotIn("--create --all", out)
+
+    def test_at_still_requires_every_other_check(self):
+        row = self.audit(at="b" * 40, reason="why", ci="failure")
+        self.assertEqual(row["status"], "blocked")
+        self.assertIn("bbbbbbbb concluded failure", row["reason"])
+
+    def test_at_must_be_after_the_first_commit_on_the_same_toolchain(self):
+        for at in ("0" * 40, "a" * 40, "f" * 40):
+            with self.subTest(at=at), self.assertRaises(RuntimeError):
+                self.audit(at=at, reason="why")
+        with self.assertRaisesRegex(RuntimeError, "changes between"):
+            with patch.object(tt, "git", side_effect=self.git(changed=("a" * 40, "c" * 40))):
+                tt.later_commit_on_era(self.ERA, "c" * 40, "origin/main")
+        with self.assertRaisesRegex(RuntimeError, "release toolchain"):
+            with patch.object(tt, "git", side_effect=self.git(toolchains={"c" * 40: "x"})):
+                tt.skip_target("c" * 40, "why", {"v4.37.0-rc2": self.ERA}, "origin/main")
+
+    def test_at_needs_a_reason(self):
+        with patch.object(tt, "git", side_effect=self.git()), self.assertRaisesRegex(RuntimeError, "reason"):
+            tt.skip_target("b" * 40, "  ", {"v4.37.0-rc2": self.ERA}, "origin/main")
+        for argv in (["--at", "b" * 40], ["--reason", "why"], ["--at", "b" * 40, "--reason", "w", "--post"]):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit), redirect_stdout(io.StringIO()), \
+                    patch.object(sys, "stderr", io.StringIO()):
+                tt.main(argv)
+
+    def test_a_tag_recording_the_skip_is_tagged(self):
+        row = self.audit(tags={"v4.37.0-rc2": "b" * 40}, recorded=("a" * 40, "why"))
+        self.assertEqual((row["status"], row["commit"]), ("tagged", "b" * 40))
+        self.assertIn("first commit aaaaaaaa skipped: why", row["reason"])
+
+    def test_a_later_tag_without_a_recorded_skip_is_still_blocked(self):
+        for recorded in (None, ("0" * 40, "why")):
+            with self.subTest(recorded=recorded):
+                row = self.audit(tags={"v4.37.0-rc2": "b" * 40}, recorded=recorded)
+                self.assertEqual(row["status"], "blocked")
+
+    def test_create_refuses_at_for_another_release(self):
+        row = dict(self.ERA, status="ready", reason=None, mathlib_rev="e" * 40)
+        with patch.object(tt, "fetch_main"), patch.object(tt, "audit", return_value=[row]), \
+                patch.object(tt, "create_tag") as create, patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(tt.main(["--create", "v4.37.0-rc2", "--at", "b" * 40, "--reason", "w"]), 1)
+        create.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
