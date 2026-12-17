@@ -254,6 +254,9 @@ def load_progress(path, since):
     # not discard the retained work queue or authorize an unverified decision.
     def number_key(key):
         return isinstance(key, str) and key.isdigit() and int(key) > 0
+    queued = state.get('queued_reason')
+    state['queued_reason'] = {key: reason for key, reason in queued.items()
+                              if number_key(key) and isinstance(reason, str)} if isinstance(queued, dict) else {}
     decisions = state.get('decisions', {})
     state['decisions'] = {key: record for key, record in decisions.items()
         if number_key(key) and isinstance(record, dict)
@@ -327,6 +330,25 @@ def load_progress(path, since):
     return state
 
 
+def epoch(stamp):
+    return dt.datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp()
+
+
+def wait_summary(assessed, left):
+    """Seconds from a PR's first queueing by a batch to its label check, and what still waits.
+
+    The clock starts at the discovery that queued the PR, so the time an event spends
+    before the next batch discovers it is not included.
+    """
+    ranked = sorted(assessed)
+    summary = dict(assessed=len(ranked), unassessed=len(left), oldest_unassessed_seconds=max(left, default=0))
+    if ranked:
+        summary.update(median_seconds=ranked[(len(ranked) - 1) // 2],
+                       p95_seconds=ranked[max(0, math.ceil(0.95 * len(ranked)) - 1)],
+                       max_seconds=ranked[-1])
+    return summary
+
+
 def save_progress(path, state):
     """Atomically checkpoint pending work, retries and this process's quota hold.
 
@@ -384,6 +406,12 @@ def main(argv=None):
     # PRs with their own activity in this batch; None when the batch does not tell them apart
     # (no shared evidence, or a full sweep), and then background work is not capped.
     fresh = None
+    # This batch's assessments, for the closing pr-status-latency and pr-status-queue lines.
+    waits, queue = dict(fresh=[], background=[]), {}
+
+    def tally(reason, field):
+        queue.setdefault(reason, dict(queued=0, assessed=0, relabelled=0))[field] += 1
+
     try:
         if state['blocked_until'] > time.time():
             return deferred(f"quota hold until epoch {state['blocked_until']}")
@@ -438,10 +466,18 @@ def main(argv=None):
             discovered = iso(dt.datetime.now(dt.timezone.utc))
             retained = set((state['active'] or {}).get('pending', [])) | set(map(int, state['retry']))
             observed = (state.get('shared_discovery') or {}).get('revision')
+            reasons = {}
             direct, broad = discovery.discover(core.transport.shared_evidence.state, state,
                                                core.transport.policy,
-                                               full=args.all_open and state['active'] is None)
+                                               full=args.all_open and state['active'] is None,
+                                               reasons=reasons)
             log(f"discovered: {len(direct)} PRs with their own activity; {len(broad)} by broad invalidation")
+            for number, reason in reasons.items():
+                tally(reason, 'queued')
+                # A PR retained from an earlier batch keeps why it was first queued, unless
+                # it has since had activity of its own.
+                if reason == 'own' or str(number) not in state['queued_reason']:
+                    state['queued_reason'][str(number)] = reason
             active = state['active'] or dict(started_at=discovered, pending=[], completed={})
             # PRs with their own new activity (a review, a build result, a push, a comment)
             # move ahead of retained work: after a main move the retained queue holds every
@@ -460,7 +496,7 @@ def main(argv=None):
                 log(f"dropped {len(dropped)} retained numbers that are not open PRs: {dropped}")
                 active['pending'] = [n for n in active['pending'] if n not in set(dropped)]
                 for key in map(str, dropped):
-                    for field in ('retry', 'first_pending', 'decisions', 'comparisons'):
+                    for field in ('retry', 'first_pending', 'queued_reason', 'decisions', 'comparisons'):
                         state[field].pop(key, None)
             if fresh is not None:
                 active['fresh'] = [n for n in active['pending'] if n in fresh]
@@ -548,7 +584,7 @@ def main(argv=None):
                 failed = False
                 checked_from = iso(dt.datetime.now(dt.timezone.utc))
                 try:
-                    labels.reconcile(str(number))
+                    relabelled = labels.reconcile(str(number)) is True
                 except (core.RateLimited, Deferred) as exc:
                     stop.append(('quota', str(exc)))
                     return
@@ -580,7 +616,14 @@ def main(argv=None):
                     state['retry'][key] = attempt
                 else:
                     state['retry'].pop(key, None)
-                    state['first_pending'].pop(key, None)
+                    since = state['first_pending'].pop(key, None)
+                    reason = state['queued_reason'].pop(key, 'other')
+                    if since is not None:
+                        waits['fresh' if fresh is not None and number in fresh else 'background'].append(
+                            max(0, int(time.time() - epoch(since))))
+                    tally(reason, 'assessed')
+                    if relabelled:
+                        tally(reason, 'relabelled')
                     if core.transport.shared_evidence is not None:
                         header = core.transport.shared_evidence.headers.get(number)
                         if header is not None:
@@ -634,8 +677,15 @@ def main(argv=None):
                 core.transport = previous_transport
         log('pr-status-outcome: ' + json.dumps(outcome, sort_keys=True))
         oldest = min(state['first_pending'].values(), default=None)
-        age = max(0, int(time.time()-dt.datetime.fromisoformat(oldest.replace('Z', '+00:00')).timestamp())) if oldest else 0
+        age = max(0, int(time.time() - epoch(oldest))) if oldest else 0
         log('pr-status-pending: ' + json.dumps(dict(count=len(state['first_pending']), oldest_seconds=age)))
+        still_fresh = set(map(str, (state.get('active') or {}).get('fresh', [])))
+        left = dict(fresh=[], background=[])
+        for key, since in state['first_pending'].items():
+            left['fresh' if key in still_fresh else 'background'].append(max(0, int(time.time() - epoch(since))))
+        log('pr-status-latency: ' + json.dumps({kind: wait_summary(waits[kind], left[kind]) for kind in waits},
+                                               sort_keys=True))
+        log('pr-status-queue: ' + json.dumps(queue, sort_keys=True))
         if os.environ.get('GITHUB_STEP_SUMMARY'):
             pending = len((state.get('active') or {}).get('pending', []))
             with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as stream:

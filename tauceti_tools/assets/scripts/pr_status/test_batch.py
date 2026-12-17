@@ -161,6 +161,48 @@ class ResumeTests(unittest.TestCase):
             self.assertEqual(batch.main(self.args), 0)
         self.assertEqual([c.args[0] for c in self.labels.call_args_list], ['4', '2', '3', '1'])
 
+    def test_shared_batches_report_waits_and_why_prs_were_queued(self):
+        service = SimpleNamespace(repository=batch.REPO, stats={}, _get=Mock(return_value={'revision': 100}),
+                                  query=Mock(return_value={'data': [dict(number=n, headRefOid=str(n)*40)
+                                                                   for n in (1, 2, 3)]}),
+                                  changes=Mock(return_value=(101, [dict(kind='refs', id='refs/heads/main'),
+                                                                  dict(kind='reviews', id='5', parent='3')])))
+        inventory = service.query.return_value
+        service.query.side_effect = lambda operation, **args: (inventory if operation == 'open_prs' else
+            dict(revision=100, data=[dict(ref='refs/heads/main', object={'sha': 'b'*40})]))
+
+        def report(prefix):
+            line = next(c.args[0] for c in reversed(log.call_args_list) if c.args[0].startswith(prefix))
+            return json.loads(line[len(prefix):])
+
+        with patch.dict(os.environ, TAUCETI_PR_STATUS_SHARED_EVIDENCE='true'), \
+             patch('shared.State', return_value=service), patch.object(batch, 'log') as log:
+            # The seeding batch stops at PR 2, retaining 2 and 3.
+            self.labels.side_effect = lambda n: (_ for _ in ()).throw(core.RateLimited('quota')) if n == '2' else False
+            self.assertEqual(batch.main(self.args), 75)
+            self.assertEqual(report('pr-status-queue: '), {'reseed': dict(queued=3, assessed=1, relabelled=0)})
+            self.assertEqual(self.read()['queued_reason'], {'2': 'reseed', '3': 'reseed'})
+            latency = report('pr-status-latency: ')
+            self.assertEqual((latency['background']['assessed'], latency['background']['unassessed']), (1, 2))
+            # Main moves and PR 3 is reviewed: 3 becomes fresh, 2 keeps its first reason.
+            self.labels.side_effect = lambda n: n == '3'
+            self.assertEqual(batch.main(self.args), 0)
+            self.assertEqual(report('pr-status-queue: '),
+                             {'own': dict(queued=1, assessed=1, relabelled=1),
+                              'main': dict(queued=2, assessed=1, relabelled=0),
+                              'reseed': dict(queued=0, assessed=1, relabelled=0)})
+            latency = report('pr-status-latency: ')
+            self.assertEqual((latency['fresh']['assessed'], latency['fresh']['unassessed']), (1, 0))
+            self.assertEqual(latency['background']['assessed'], 2)
+            self.assertIn('p95_seconds', latency['fresh'])
+            self.assertEqual(self.read()['queued_reason'], {})
+
+    def test_wait_summary_ranks_waits_and_reports_what_is_left(self):
+        self.assertEqual(batch.wait_summary(list(range(1, 101)), [7, 900]),
+                         dict(assessed=100, unassessed=2, oldest_unassessed_seconds=900,
+                              median_seconds=50, p95_seconds=95, max_seconds=100))
+        self.assertEqual(batch.wait_summary([], []), dict(assessed=0, unassessed=0, oldest_unassessed_seconds=0))
+
     def clocked(self, step):
         """A monotonic clock that each assessment advances by ``step`` seconds."""
         clock = [1000.0]
