@@ -72,8 +72,11 @@ def discover(service, checkpoint, policy, *, full=False, repair_limit=50):
     behind the whole open inventory.
     """
     previous = checkpoint.get('shared_discovery')
-    all_dirty = not previous or previous.get('policy') != policy or full
-    if all_dirty:
+    reseed = not previous or full
+    # A policy change invalidates every decision but not the journal position, so the
+    # PRs that changed since the last boundary are still known and stay direct.
+    all_dirty = reseed or previous.get('policy') != policy
+    if reseed:
         boundary, heads = seed(service)
         previous = dict(revision=boundary, heads=heads, policy=policy, repair_after=0)
         changed = []
