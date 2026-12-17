@@ -154,6 +154,14 @@ def _git(d, args, env, timeout, sink=None, limit=MAX_BYTES, stdin=b"", disk_cap=
                     "maintenance.autoDetach=false",
                     "-c",
                     "gc.autoDetach=false",
+                    # Never auto-gc. A fetch into a reused snapshot cache that crosses
+                    # gc.autoPackLimit (50 packs) would otherwise repack the whole cache in the
+                    # foreground, briefly doubling it past `disk_cap`; the kill then strands a
+                    # partial pack that fails every later fetch into that cache.
+                    "-c",
+                    "gc.auto=0",
+                    "-c",
+                    "maintenance.auto=false",
                     *[a for value in config for a in ("-c", value)],
                     "-C",
                     d,
@@ -304,6 +312,13 @@ def snapshot(
                 # killed that owner's git too. The lock is therefore stale.
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(os.path.join(directory, "shallow.lock"))
+                # The same holds for the partial packs such a killed fetch leaves behind: they are
+                # unreferenced, and counted against every later fetch's disk cap.
+                pack = os.path.join(directory, "objects", "pack")
+                for name in os.listdir(pack) if os.path.isdir(pack) else ():
+                    if name.startswith(("tmp_", ".tmp-")):
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(os.path.join(pack, name))
             run_git(
                 directory,
                 [

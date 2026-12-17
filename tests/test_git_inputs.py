@@ -130,6 +130,43 @@ class GitInputs(unittest.TestCase):
                 )
             self.assertFalse((cache / "shallow.lock").exists())
 
+    def test_cached_fetches_never_auto_repack_and_drop_partial_packs(self):
+        # A foreground auto-gc repack briefly holds the cache twice, so in a cache near `disk_cap`
+        # the kill strands a partial pack that fails every later fetch (TauCeti pr-status, 2026-12-17).
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, cache = root / "source", root / "cache"
+            source.mkdir()
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-C", str(source), *args], stderr=subprocess.DEVNULL, text=True
+                ).strip()
+
+            def commit(name):
+                (source / name).write_text(name)
+                git("add", ".")
+                git("commit", "-qm", name)
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "fixture")
+            git("config", "user.email", "fixture@example.org")
+            git("config", "uploadpack.allowFilter", "true")
+            base = commit("base")
+            self.assertEqual(merge_base(source, base, commit("head-0"), cache_dir=cache), base)
+            # The cache's own config would auto-repack after every fetch; the fetch must not.
+            subprocess.check_call(["git", "-C", str(cache), "config", "gc.autoPackLimit", "1"])
+            subprocess.check_call(["git", "-C", str(cache), "config", "gc.auto", "1"])
+            stale = cache / "objects" / "pack" / "tmp_pack_killed"
+            stale.write_bytes(b"partial")
+            for i in range(1, 4):
+                git("checkout", "-q", base)
+                self.assertEqual(merge_base(source, base, commit(f"head-{i}"), cache_dir=cache), base)
+            self.assertFalse(stale.exists())
+            packs = list((cache / "objects" / "pack").glob("pack-*.pack"))
+            self.assertGreater(len(packs), 1, "a fetch into the snapshot cache ran an auto-gc repack")
+
     def test_cache_lock_outlives_a_killed_owner_until_its_git_exits(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
