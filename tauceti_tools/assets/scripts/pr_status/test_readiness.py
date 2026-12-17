@@ -365,6 +365,22 @@ class ReadEvidence(unittest.TestCase):
         self.assertEqual(result["category"], "ready-to-merge")
         self.assertTrue(result["eligible"])
 
+    @patch.object(readiness.core, "gh_api", return_value=MERGE_BASE + "\n")
+    @patch.object(readiness, "diff_engine", return_value=SimpleNamespace(
+        git_diff=lambda remote, merge_base, head: PATHS))
+    @patch.object(readiness, "evidence")
+    def test_a_members_stale_awaiting_author_label_is_replaced(self, evidence, diff, api):
+        import labels
+        member = dict(PR, mergeable=False, labels=[{"name": "bors-staging"}, {"name": "awaiting-author"}])
+        evidence.side_effect = [(member, [board()], STATUSES), (member, [], STATUSES)]
+        status = readiness.assess(1, repo="owner/repo", now=NOW)
+        added, removed = [], []
+        with patch.object(labels.readiness, "assess", return_value=status), \
+                patch.object(labels, "add_label", lambda pr, name: added.append(name)), \
+                patch.object(labels, "remove_label", lambda pr, name: removed.append(name)):
+            labels.reconcile("1")
+        self.assertEqual((added, removed), (["ready-to-merge"], ["awaiting-author"]))
+
     def test_local_testing_is_decided_inside_existing_assessment(self):
         current = copy.deepcopy(PR)
         current['labels'] = [{'name': 'self-tested'}]
