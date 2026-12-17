@@ -211,6 +211,15 @@ class GateContract(unittest.TestCase):
     def test_explicit_merge_conflict_is_not_ready(self):
         self.check("awaiting-author", pr=dict(PR, mergeable=False))
 
+    def test_unknown_mergeability_keeps_the_last_known_conflict(self):
+        import conflicts
+        self.assertEqual(readiness.CONFLICT_LABEL, conflicts.LABEL)
+        labelled = dict(PR, labels=[{"name": conflicts.LABEL}])
+        self.check("awaiting-author", pr=dict(labelled, mergeable=None))
+        self.check("ready-to-merge", pr=dict(PR, mergeable=None))
+        # GitHub's own answer outranks the label, which the conflicts job clears later.
+        self.check("ready-to-merge", pr=dict(labelled, mergeable=True))
+
 
 class ReadEvidence(unittest.TestCase):
     def test_shared_unchanged_decision_reuses_a_self_tested_gate(self):
