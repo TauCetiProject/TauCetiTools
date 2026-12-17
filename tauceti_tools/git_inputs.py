@@ -3,6 +3,7 @@
 import contextlib
 import contextvars
 import fcntl
+import glob
 import os
 import re
 import signal
@@ -129,12 +130,13 @@ def _du(path):
     return total
 
 
-def _git(d, args, env, timeout, sink=None, limit=MAX_BYTES, stdin=b"", disk_cap=None, config=()):
+def _git(d, args, env, timeout, sink=None, limit=MAX_BYTES, stdin=b"", disk_cap=None, disk_held=0, config=()):
     """Run `git -C d args` with `stdin`, streaming stdout into `sink` (a binary file) up to `limit`
     bytes, killing git's whole process group at `timeout` or, when `disk_cap` is given, as soon as
     the repository directory `d` grows past it (checked every 0.1 s while git runs, so a fast
-    download can overshoot slightly before the kill, and once more after it exits). Returns stdout bytes when `sink` is None. Raises
-    RuntimeError on failure, timeout, or overflow."""
+    download can overshoot slightly before the kill, and once more after it exits). `disk_held` is
+    the size of what `d` already held when that should not count, as in a cache of earlier fetches.
+    Returns stdout bytes when `sink` is None. Raises RuntimeError on failure, timeout, or overflow."""
     name = args[0]
     with tempfile.TemporaryFile() as err, tempfile.TemporaryFile() as inp:
         inp.write(stdin)
@@ -185,7 +187,7 @@ def _git(d, args, env, timeout, sink=None, limit=MAX_BYTES, stdin=b"", disk_cap=
 
         def watch_disk():
             while not done.wait(0.1):
-                if _du(d) > disk_cap:
+                if _du(d) - disk_held > disk_cap:
                     kill(too_big)
                     return
 
@@ -234,7 +236,7 @@ def _git(d, args, env, timeout, sink=None, limit=MAX_BYTES, stdin=b"", disk_cap=
             p.wait()
             p.stdout.close()
             os.close(owner)
-        if disk_cap is not None and _du(d) > disk_cap:
+        if disk_cap is not None and _du(d) - disk_held > disk_cap:
             too_big.set()  # grew past the cap between two checks
         if too_big.is_set():
             raise RuntimeError(f"git {name}: the objects downloaded exceed the {disk_cap}-byte limit")
@@ -304,12 +306,19 @@ def snapshot(
                 # killed that owner's git too. The lock is therefore stale.
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(os.path.join(directory, "shallow.lock"))
+                # So is its partial pack, which no longer counts towards the next fetch's disk cap.
+                for partial in glob.glob("objects/pack/tmp_pack_*", root_dir=directory):
+                    os.unlink(os.path.join(directory, partial))
             run_git(
                 directory,
                 [
                     "fetch",
                     "-q",
                     "--no-tags",
+                    # `merge_base` fetches many times into one cache that lives for one run. Past
+                    # gc.autoPackLimit packs, automatic gc would write a second copy of that cache inside
+                    # this fetch, and `disk_cap` would kill it, leaving the packs for the next fetch.
+                    *(['--no-auto-maintenance'] if ancestry else []),
                     *(['--unshallow'] if ancestry and shallow else [] if ancestry else ['--depth', '1']),
                     *([] if complete else ['--filter=tree:0' if ancestry else '--filter=blob:none']),
                     "origin",
@@ -318,6 +327,7 @@ def snapshot(
                 env,
                 None if complete else FETCH_TIMEOUT,
                 disk_cap=fetch_limit,
+                disk_held=_du(directory) if cache_dir is not None and fetch_limit is not None else 0,
                 config=("http.lowSpeedLimit=1", f"http.lowSpeedTime={FETCH_TIMEOUT}") if complete else (),
             )
         yield directory, env
