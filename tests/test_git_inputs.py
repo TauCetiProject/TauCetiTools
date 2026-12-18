@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from tauceti_tools.git_inputs import _git, _git_env, changed_paths, snapshot, merge_base
+from tauceti_tools.git_inputs import _du, _git, _git_env, changed_paths, snapshot, merge_base
 
 
 @contextlib.contextmanager
@@ -59,6 +59,43 @@ class GitInputs(unittest.TestCase):
             git('checkout', '-q', 'main')
             moved = commit('moved')
             self.assertEqual(merge_base(source, moved, head, cache_dir=cache), base)
+
+    def test_shared_ancestry_cache_outgrows_the_fetch_cap_without_repacking(self):
+        # One pr-status run fetches hundreds of pull requests into one cache. Automatic gc would
+        # write a second copy of it inside a fetch, and the cap bounds a download, not the cache.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, cache, cap = root/'source', root/'cache', 1 << 18
+            source.mkdir()
+            def git(*args, cwd=source, stdin=None):
+                return subprocess.check_output(['git', '-C', str(cwd), *args], input=stdin,
+                                               stderr=subprocess.DEVNULL, text=True).strip()
+            def head(size):
+                # An ancestry fetch carries commits only, so the message sets the size of the download.
+                return git('commit-tree', base + '^{tree}', '-p', base, stdin=os.urandom(size).hex())
+            def fetch(sha):
+                with snapshot(source, base, sha, cache_dir=cache, ancestry=True, fetch_limit=cap):
+                    return {p.name for p in (cache/'objects/pack').glob('*.pack')}
+            git('init', '-q', '-b', 'main')
+            git('config', 'user.name', 'fixture')
+            git('config', 'user.email', 'fixture@example.org')
+            git('config', 'uploadpack.allowFilter', 'true')
+            git('config', 'uploadpack.allowAnySHA1InWant', 'true')
+            git('commit', '-q', '--allow-empty', '-m', 'base')
+            base = git('rev-parse', 'HEAD')
+            before = fetch(head(cap // 4))
+            git('config', 'gc.autoPackLimit', '2', cwd=cache)
+            for _ in range(6):
+                after = fetch(head(cap // 4))
+                self.assertLess(before, after, 'an ancestry fetch repacked the cache')
+                before = after
+            self.assertGreater(_du(cache), cap)
+            with self.assertRaisesRegex(RuntimeError, 'objects downloaded exceed'):
+                fetch(head(cap * 2))
+            # What a killed fetch leaves does not count next time, so it must not pile up either.
+            (cache/'objects/pack/tmp_pack_partial').write_bytes(b'partial')
+            fetch(head(cap // 4))
+            self.assertEqual(list((cache/'objects/pack').glob('tmp_pack_*')), [])
 
     def test_snapshots_are_shallow_reusable_and_keep_named_comparison_refs(self):
         with tempfile.TemporaryDirectory() as directory:
