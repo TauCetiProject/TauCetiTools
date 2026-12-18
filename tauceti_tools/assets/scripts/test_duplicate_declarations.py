@@ -159,6 +159,31 @@ class DuplicateDeclarationsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("phase audit-import", result.stdout)
 
+    def test_packed_functional_induction_auxiliaries_are_allowed(self):
+        # A well-founded definition with several arguments is packed into `f._unary`. Since
+        # v4.38 Lean realizes `f._unary.induct` alongside the reserved `f.induct` in every
+        # module that uses `f.induct`.
+        base = ("module\n@[expose] public def f (a b : Nat) : Nat :=\n"
+                "  if h : a = 0 then b else f (a - 1) (b + 1)\n"
+                "termination_by a\ndecreasing_by omega\n")
+        uses = ("public theorem {} (a b : Nat) : 0 ≤ f a b := by\n"
+                "  induction a, b using f.induct <;> omega\n")
+        result = self.fixture({
+            "TauCeti.Base": base,
+            "TauCeti.A": "module\npublic import TauCeti.Base\n" + uses.format("usesA"),
+            "TauCeti.B": "module\npublic import TauCeti.Base\n" + uses.format("usesB"),
+        }, full=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_user_theorem_named_like_a_packed_induction_auxiliary_is_not_exempt(self):
+        self.assert_collision(self.fixture({
+            "TauCeti.Base": "module\n@[expose] public def f (a b : Nat) : Nat :=\n"
+                            "  if h : a = 0 then b else f (a - 1) (b + 1)\n"
+                            "termination_by a\ndecreasing_by omega\n",
+            "TauCeti.A": "module\npublic theorem f._unary.induct : True := True.intro\n",
+            "TauCeti.B": "module\npublic theorem f._unary.induct : True := True.intro\n",
+        }), "f._unary.induct")
+
     def test_user_theorem_named_like_a_match_congruence_equation_is_not_exempt(self):
         self.assert_collision(self.fixture({
             "TauCeti.A": "module\npublic theorem g.match_1.congr_eq_1 : True := True.intro\n",
