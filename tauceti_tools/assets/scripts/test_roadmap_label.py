@@ -202,7 +202,9 @@ def run_unit() -> int:
     # Slug rules: form, length, reserved names, uniqueness ignoring case.
     assert rl.label_problems({"A": "A", "B": "a"}).keys() == {"A", "B"}
     assert rl.label_problems({"A": "none"}).keys() == {"A"}
-    assert rl.label_problems({"A": "Bad-Slug"}).keys() == {"A"}
+    assert rl.label_problems({"A": "Good-II", "B": "Good-II-GL2Type", "C": "Good-2"}) == {}
+    for bad in ("Bad_Slug", "Bad--II", "Bad-", "-Bad", "2Bad"):
+        assert rl.label_problems({"A": bad}).keys() == {"A"}, bad
     assert rl.label_problems({"A": "x" * rl.MAX_SLUG}) == {}
     assert rl.label_problems({"A": "x" * (rl.MAX_SLUG + 1)}).keys() == {"A"}
     assert len(rl.area_label("x" * rl.MAX_SLUG)) == rl.MAX_LABEL == 50

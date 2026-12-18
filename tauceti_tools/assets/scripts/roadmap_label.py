@@ -83,8 +83,9 @@ UNKNOWN_LABEL = "roadmap/Unknown"
 # GitHub's limit on a label name, and the slug length that `roadmap/` leaves.
 MAX_LABEL = 50
 MAX_SLUG = MAX_LABEL - len("roadmap/")
-# The form of a roadmap directory name, which a slug shares.
-SLUG = re.compile(r"[A-Za-z][A-Za-z0-9]*")
+# A roadmap directory name's form (a letter, then letters and digits), plus single inner
+# hyphens, as in `CompletedCohomologyLocalGlobal-II`.
+SLUG = re.compile(r"[A-Za-z](?:[A-Za-z0-9]|-(?=[A-Za-z0-9]))*")
 
 
 def area_label(area: str, areas=None) -> str:
@@ -282,7 +283,7 @@ def read_slug(roadmap: pathlib.Path) -> str:
 def label_problems(areas: dict[str, str]) -> dict[str, str]:
     """Areas whose slug cannot make a label, each with the reason.
 
-    A slug must have a directory name's form, fit `roadmap/<slug>` in GitHub's
+    A slug must have a directory name's form (inner hyphens allowed), fit `roadmap/<slug>` in GitHub's
     50 characters, avoid `none`/`Unknown`, and be unique ignoring case (GitHub
     label names are case-insensitive).
     """
@@ -292,7 +293,8 @@ def label_problems(areas: dict[str, str]) -> dict[str, str]:
         owners.setdefault(slug.casefold(), []).append(area)
     for area, slug in sorted(areas.items()):
         if not SLUG.fullmatch(slug):
-            problems[area] = f"label slug {slug!r} is not letters and digits starting with a letter"
+            problems[area] = (f"label slug {slug!r} is not letters, digits and single inner hyphens "
+                              "starting with a letter")
         elif len(slug) > MAX_SLUG:
             problems[area] = (f"label slug {slug!r} has {len(slug)} characters; at most {MAX_SLUG} "
                               "fit a GitHub label; set `label` in its metadata.toml")
