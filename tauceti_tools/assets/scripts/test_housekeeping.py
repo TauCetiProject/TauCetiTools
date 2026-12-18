@@ -40,29 +40,37 @@ def unlabeled(day, name="ci-failed", hour=0):
     return {"event": "unlabeled", "created_at": at(day, hour), "label": {"name": name}}
 
 
-def labelled(prs, label):
-    """What the server-side label filter of `open_prs_with_label` returns from `prs`."""
-    return [p for p in prs if hk.has_label(p, label)]
+def setUpModule():
+    # A listing the test forgot to stub must fail here, not reach GitHub.
+    network = patch.object(hk.subprocess, "run", side_effect=AssertionError("unexpected network"))
+    network.start()
+    unittest.addModuleCleanup(network.stop)
+
+
+def labelled(prs, label=None):
+    """What `open_prs` returns from `prs`: all of them, or those the server-side label filter keeps."""
+    return [p for p in prs if label is None or hk.has_label(p, label)]
 
 
 def node(number, labels=("awaiting-author",), updated="2020-01-01T00:00:00Z", typename="User"):
     return {"number": number, "isDraft": False, "updatedAt": updated, "headRefName": f"pr-{number}",
+            "headRefOid": "a" * 40, "body": "",
             "author": {"__typename": typename, "login": "someone"},
             "headRepositoryOwner": {"login": "someone"}, "headRepository": {"name": "project"},
             "labels": {"nodes": [{"name": n} for n in labels]}}
 
 
 class FullOpenList(unittest.TestCase):
-    """The stale and red jobs see every open PR, not only the newest thousand.
+    """Every job sees every open PR, not only the newest thousand.
 
     `gh pr list --limit 1000` lists newest first, so once a repository had more open PRs than that,
-    every older PR waiting on an idle author was invisible to both jobs and never retired.
+    every older PR was invisible to the jobs and never retired.
     """
 
     def test_the_listing_pages_through_graphql_filtered_by_label(self):
         with patch.object(hk, "REPO", "owner/name"), \
                 patch.object(hk, "gh_jsonl", return_value=[node(7)]) as read:
-            prs = hk.open_prs_with_label("awaiting-author")
+            prs = hk.open_prs("awaiting-author")
         args = read.call_args.args[0]
         self.assertEqual(args[:3], ["api", "graphql", "--paginate"])
         for value in ("owner=owner", "name=name", "labels[]=awaiting-author"):
@@ -77,11 +85,23 @@ class FullOpenList(unittest.TestCase):
         self.assertNotIn("--limit", args)
         self.assertEqual([p["number"] for p in prs], [7])
 
+    def test_without_a_label_the_listing_is_unfiltered(self):
+        with patch.object(hk, "gh_jsonl", return_value=[node(7, labels=())]) as read:
+            prs = hk.open_prs()
+        args = read.call_args.args[0]
+        self.assertFalse([a for a in args if a.startswith("labels")])
+        self.assertNotIn("--limit", args)
+        self.assertEqual([p["number"] for p in prs], [7])
+
+    def test_nodes_carry_the_head_and_body_the_budget_and_marker_jobs_read(self):
+        pr = hk.pr_from_graphql({**node(7), "headRefOid": "b" * 40, "body": None})
+        self.assertEqual((pr["headRefOid"], pr["body"]), ("b" * 40, ""))
+
     def test_a_failed_page_aborts_rather_than_returning_a_partial_list(self):
         failed = unittest.mock.Mock(returncode=1, stdout='{"number": 1}\n', stderr="HTTP 502")
         with patch.object(hk.subprocess, "run", return_value=failed):
             with self.assertRaises(RuntimeError):
-                hk.open_prs_with_label("ci-failed")
+                hk.open_prs("ci-failed")
 
     def test_nodes_take_the_shape_the_jobs_read(self):
         pr = hk.pr_from_graphql(node(7, labels=("awaiting-author", "keep")))
@@ -111,9 +131,43 @@ class FullOpenList(unittest.TestCase):
             return []
         with patch.object(hk, "gh_json", side_effect=view), \
                 patch.object(hk, "gh_jsonl", side_effect=lambda args: nodes if args[:2] == ["api", "graphql"] else []), \
+                patch.object(hk, "latest_scoreboard_meta", return_value=None), \
                 patch.object(hk, "close", return_value=True) as close:
             self.assertEqual(hk.main(), 0)
         self.assertEqual([c.args[0] for c in close.call_args_list], [5])
+
+    def old_pr_below_two_thousand_newer_ones(self, **oldest):
+        prs = [hk.pr_from_graphql(node(n, labels=())) for n in range(3000, 1000, -1)]
+        prs.append(hk.pr_from_graphql(node(5, labels=())) | oldest)
+        return prs
+
+    def run_jobs(self, prs, *, view=None, meta=None):
+        with patch.object(hk, "open_prs", side_effect=lambda label=None: labelled(prs, label)), \
+                patch.object(hk, "gh_json", return_value=view or {}), \
+                patch.object(hk, "latest_scoreboard_meta",
+                             side_effect=lambda n: meta if n == 5 else None), \
+                patch.object(hk, "close", return_value=True) as close:
+            self.assertEqual(hk.main(), 0)
+        return [c.args[0] for c in close.call_args_list]
+
+    def test_an_empty_roadmap_pr_beyond_the_newest_thousand_is_closed(self):
+        prs = self.old_pr_below_two_thousand_newer_ones(body='<!--tauceti-target:v1 {"id": "t"}-->')
+        view = {"isDraft": False, "changedFiles": 0, "additions": 0, "deletions": 0, "labels": [],
+                "updatedAt": "2020-01-01T00:00:00Z"}
+        self.assertEqual(self.run_jobs(prs, view=view), [5])
+
+    def test_a_spent_pr_beyond_the_newest_thousand_is_closed(self):
+        prs = self.old_pr_below_two_thousand_newer_ones()
+        meta = {"head_sha": "a" * 40, "full_rounds": hk.REVIEW_BUDGET, "states": {"correctness": "red"}}
+        self.assertEqual(self.run_jobs(prs, meta=meta), [5])
+
+    def test_a_duplicate_beyond_two_thousand_open_prs_is_closed(self):
+        marker = '<!--tauceti-target:v1 {"id": "t"}-->'
+        prs = self.old_pr_below_two_thousand_newer_ones(body=marker)
+        prs[0] = prs[0] | {"body": marker}  # #3000, the newest
+        view = {"isDraft": False, "changedFiles": 1, "additions": 1, "deletions": 0, "labels": [],
+                "updatedAt": "2020-01-01T00:00:00Z"}
+        self.assertEqual(self.run_jobs(prs, view=view), [3000])
 
 
 class LabelSpell(unittest.TestCase):
@@ -195,7 +249,7 @@ class StaleSelection(unittest.TestCase):
         def read(args):
             return live if args[:2] == ["pr", "view"] else [pr]
         with patch.object(hk, "gh_json", side_effect=read), \
-             patch.object(hk, "open_prs_with_label", side_effect=lambda label: labelled([pr], label)), \
+             patch.object(hk, "open_prs", side_effect=lambda label=None: labelled([pr], label)), \
              patch.object(hk, "latest_scoreboard_meta", return_value=None) as scoreboard, \
              patch.object(hk, "close", return_value=True) as close:
             self.assertEqual(hk.main(), 0)
@@ -238,7 +292,7 @@ class AutomaticBump(unittest.TestCase):
               "labels": [{"name": "ci-failed"}, {"name": hk.BUDGET_LABEL}]}
         with patch.object(hk.core, "REPO", "TauCetiProject/TauCeti"), \
                 patch.object(hk, "gh_json", return_value=[pr]), \
-                patch.object(hk, "open_prs_with_label", side_effect=lambda label: labelled([pr], label)), \
+                patch.object(hk, "open_prs", side_effect=lambda label=None: labelled([pr], label)), \
                 patch.object(hk, "latest_scoreboard_meta", side_effect=AssertionError("bump must not be retired")), \
                 patch.object(hk, "close", side_effect=AssertionError("bump must stay open")):
             self.assertEqual(hk.main(), 0)
