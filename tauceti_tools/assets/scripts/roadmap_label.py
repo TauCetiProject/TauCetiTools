@@ -24,6 +24,16 @@ declares its own area and names the roadmap it unblocks on a standalone
 citations of that consumer do not conflict with it. Area names are read at
 runtime from active and completed roadmaps, and labels are created only when
 missing (`ensure_label`).
+
+## Label slugs
+
+GitHub label names are at most 50 characters, and some roadmap names are longer.
+A roadmap's label is `roadmap/<slug>`, where the slug is the optional `label` key
+of its `metadata.toml` and otherwise the roadmap's directory name. The
+``Roadmap:`` line keeps naming the directory; only the label is shortened, and
+the label description names the full roadmap. A slug that cannot make a valid
+label is reported (`label_problems`) and its PRs are left unlabelled rather than
+failing every run.
 File paths and conventional-commit titles are deliberately not used as roadmap
 evidence.
 
@@ -59,6 +69,7 @@ import pathlib
 import re
 import sys
 import time
+import tomllib
 from urllib.parse import quote
 
 from github_api import APIError, Deferred, GitHub, history_snapshots, pr_snapshot
@@ -69,8 +80,17 @@ NONE_LABEL = "roadmap/none"
 UNKNOWN_LABEL = "roadmap/Unknown"
 
 
-def area_label(area: str) -> str:
-    return f"roadmap/{area}"
+# GitHub's limit on a label name, and the slug length that `roadmap/` leaves.
+MAX_LABEL = 50
+MAX_SLUG = MAX_LABEL - len("roadmap/")
+# The form of a roadmap directory name, which a slug shares.
+SLUG = re.compile(r"[A-Za-z][A-Za-z0-9]*")
+
+
+def area_label(area: str, areas=None) -> str:
+    """The label for ``area``: its slug when ``areas`` maps areas to slugs."""
+    slug = areas.get(area, area) if isinstance(areas, dict) else area
+    return f"roadmap/{slug}"
 
 
 # Colours are cosmetic; kept uniform so the namespace reads as one group.
@@ -214,37 +234,74 @@ def classify(title: str, body: str, files: list[str], areas: set[str]) -> str:
         if declared == "none":
             return NONE_LABEL if not indirect else UNKNOWN_LABEL
         indirect -= parse_consumer_areas(body, areas)
-        return area_label(declared) if indirect <= {declared} else UNKNOWN_LABEL
+        return area_label(declared, areas) if indirect <= {declared} else UNKNOWN_LABEL
 
-    return area_label(next(iter(indirect))) if len(indirect) == 1 else UNKNOWN_LABEL
+    return area_label(next(iter(indirect)), areas) if len(indirect) == 1 else UNKNOWN_LABEL
 
 
 # --- roadmap area discovery ------------------------------------------------
 
 
-def canonical_areas(roadmap_dir: pathlib.Path) -> set[str]:
-    """Active and completed roadmap directory names under a checkout.
+def canonical_areas(roadmap_dir: pathlib.Path) -> dict[str, str]:
+    """Active and completed roadmap directory names under a checkout, each
+    mapped to its label slug (`read_slug`).
 
     At the repository root, active areas live under the inner
     `TauCetiRoadmap/` package and archived areas live under the sibling
     `Completed/` directory. Accepting the package directory itself remains
-    useful for local one-area tests and older callers.
+    useful for local one-area tests and older callers. Where an active and an
+    archived roadmap share a name, the active one's slug wins.
     """
     inner = roadmap_dir / "TauCetiRoadmap"
-    if not inner.is_dir():
-        return {
-            p.name for p in roadmap_dir.iterdir()
-            if p.is_dir() and (p / "README.md").is_file()
-        }
-
-    bases = [inner]
+    bases = [inner] if inner.is_dir() else [roadmap_dir]
     completed = roadmap_dir / "Completed"
-    if completed.is_dir():
+    if inner.is_dir() and completed.is_dir():
         bases.append(completed)
-    return {
-        p.name for base in bases for p in base.iterdir()
-        if p.is_dir() and (p / "README.md").is_file()
-    }
+    areas: dict[str, str] = {}
+    for base in bases:
+        for p in sorted(base.iterdir()):
+            if p.is_dir() and (p / "README.md").is_file() and p.name not in areas:
+                areas[p.name] = read_slug(p)
+    return areas
+
+
+def read_slug(roadmap: pathlib.Path) -> str:
+    """The `label` key of the roadmap's `metadata.toml`, else its directory name.
+
+    An unreadable file or a non-string value falls back to the name, which
+    `label_problems` then reports if it is too long.
+    """
+    try:
+        data = tomllib.loads((roadmap / "metadata.toml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return roadmap.name
+    slug = data.get("label")
+    return slug if isinstance(slug, str) else roadmap.name
+
+
+def label_problems(areas: dict[str, str]) -> dict[str, str]:
+    """Areas whose slug cannot make a label, each with the reason.
+
+    A slug must have a directory name's form, fit `roadmap/<slug>` in GitHub's
+    50 characters, avoid `none`/`Unknown`, and be unique ignoring case (GitHub
+    label names are case-insensitive).
+    """
+    problems = {}
+    owners: dict[str, list[str]] = {}
+    for area, slug in areas.items():
+        owners.setdefault(slug.casefold(), []).append(area)
+    for area, slug in sorted(areas.items()):
+        if not SLUG.fullmatch(slug):
+            problems[area] = f"label slug {slug!r} is not letters and digits starting with a letter"
+        elif len(slug) > MAX_SLUG:
+            problems[area] = (f"label slug {slug!r} has {len(slug)} characters; at most {MAX_SLUG} "
+                              "fit a GitHub label; set `label` in its metadata.toml")
+        elif slug.casefold() in {"none", "unknown"}:
+            problems[area] = f"label slug {slug!r} is reserved"
+        elif len(owners[slug.casefold()]) > 1:
+            others = ", ".join(a for a in owners[slug.casefold()] if a != area)
+            problems[area] = f"label slug {slug!r} is also the label of {others}"
+    return problems
 
 
 # --- gh plumbing (only reached in --apply/--nudge/--pr/--backfill IO paths) --
@@ -273,10 +330,11 @@ def ensure_label(api: GitHub, repo: str, name: str, color: str, desc: str) -> No
     api.known_labels.add(key)
 
 
-def sync_labels(api: GitHub, repo: str, areas: set[str]) -> None:
+def sync_labels(api: GitHub, repo: str, areas: set[str] | dict[str, str]) -> None:
     """Maintain presentation separately from the per-PR event path (manual opt-in)."""
     existing = {row["name"]: row for row in api.items(f"repos/{repo}/labels")}
-    for name in sorted({NONE_LABEL, UNKNOWN_LABEL} | {area_label(a) for a in areas}):
+    bad = label_problems(areas) if isinstance(areas, dict) else {}
+    for name in sorted({NONE_LABEL, UNKNOWN_LABEL} | {area_label(a, areas) for a in areas if a not in bad}):
         color, desc = _label_meta(name, areas)
         row = existing.get(name)
         if row is None:
@@ -286,13 +344,17 @@ def sync_labels(api: GitHub, repo: str, areas: set[str]) -> None:
                         {"color": color, "description": desc})
 
 
-def _label_meta(name: str, areas: set[str]) -> tuple[str, str]:
+def _label_meta(name: str, areas: set[str] | dict[str, str]) -> tuple[str, str]:
     if name == NONE_LABEL:
         return NONE_COLOR, "No roadmap association (declared, infrastructure, or pin-only bump)"
     if name == UNKNOWN_LABEL:
         return UNKNOWN_COLOR, "Missing, invalid, conflicting, or unverifiable roadmap association"
-    return AREA_COLOR, "PR declares the {} roadmap as its primary association".format(
-        name[len("roadmap/"):])
+    slug = name[len("roadmap/"):]
+    # The full roadmap name: the area whose label this is, if a slug shortened it.
+    area = next((a for a in areas if area_label(a, areas) == name), slug)
+    desc = f"PR declares the {area} roadmap as its primary association"
+    # GitHub caps label descriptions at 100 characters; long names get the short form.
+    return AREA_COLOR, desc if len(desc) <= 100 else f"Roadmap: {area}"
 
 
 NUDGE_MARKER = "<!--roadmap-label:nudge-->"
@@ -310,8 +372,15 @@ NUDGE_BODY = (
 )
 
 
-def apply_label(api: GitHub, repo: str, pr: int, target: str, areas: set[str], current) -> None:
+def apply_label(api: GitHub, repo: str, pr: int, target: str, areas: set[str] | dict[str, str], current) -> None:
     """Change only roadmap labels; preserve every unrelated label."""
+    bad = label_problems(areas) if isinstance(areas, dict) else {}
+    if target not in {NONE_LABEL, UNKNOWN_LABEL} and (
+            len(target) > MAX_LABEL or target in {area_label(a, areas) for a in bad}):
+        # label_problems has reported this roadmap's slug; leave the PR for the fix.
+        print(f"::warning::PR #{pr}: {target} is not a usable label; not labelled")
+        api.skip_write("roadmap-label")
+        return
     have = {item["name"] for item in current}
     stale = sorted(n for n in have if n.startswith("roadmap/") and n != target)
     if target in have and not stale:
@@ -362,7 +431,9 @@ def input_key(info, areas):
     """
     # Comments/status labels and a moving main tip do not change a PR's attribution inputs.
     values = {"head": info["head"]["sha"], "base": info["base"]["ref"],
-              "body": info.get("body") or "", "state": info["state"], "areas": sorted(areas), "policy": policy_key()}
+              "body": info.get("body") or "", "state": info["state"], "policy": policy_key(),
+              # A changed slug changes the label, so it changes the inputs too.
+              "areas": sorted(areas.items()) if isinstance(areas, dict) else sorted(areas)}
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
 
@@ -549,7 +620,7 @@ def candidates(api, args, areas):
     recovery = getattr(args, "_state", None)
     order = "created" if recovery else "updated" if args.reconcile_open else "created"
     count = 0
-    valid = {NONE_LABEL, UNKNOWN_LABEL} | {area_label(a) for a in areas}
+    valid = {NONE_LABEL, UNKNOWN_LABEL} | {area_label(a, areas) for a in areas}
     for page in api.pages(f"repos/{args.repo}/pulls?state={state}&sort={order}&direction=desc"):
         for info in page:
             if count >= args.limit:
@@ -614,6 +685,8 @@ def main(argv: list[str] | None = None) -> int:
     if not areas:
         print("No roadmap areas yet; nothing to label.")
         return 0
+    for area, reason in sorted(label_problems(areas).items()):
+        print(f"::warning::Roadmap {area}: {reason}", file=sys.stderr)
     api = GitHub(max_wait=args.max_wait)
     failed = False
     args._state = None
