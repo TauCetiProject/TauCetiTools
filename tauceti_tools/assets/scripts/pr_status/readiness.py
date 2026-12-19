@@ -21,6 +21,9 @@ import urllib.request
 import core
 from tauceti_tools.survey_facts import deprecation_repair_finished
 
+# The conflicts job's label (conflicts.LABEL).
+CONFLICT_LABEL = "merge-conflict"
+
 @functools.lru_cache(maxsize=1)
 def engine():
     runner = Path(os.environ.get("TAUCETI_REVIEW_RUNNER", ".tauceti-review/runner")).resolve()
@@ -197,6 +200,18 @@ def scoreboard_signers(gate, repo):
         raise RuntimeError(f"scoreboard signers unavailable: {exc}") from exc
 
 
+def conflicted(pr):
+    """Whether the PR conflicts with its base, by GitHub's answer or the last one known.
+
+    After a base or head move GitHub answers UNKNOWN until it recomputes. The conflicts
+    job leaves its `merge-conflict` label untouched meanwhile, so the label is the last
+    known answer; reading UNKNOWN as clean flips a conflicted PR's status and back.
+    """
+    if pr.get('mergeable') is None:
+        return any(label['name'] == CONFLICT_LABEL for label in pr.get('labels', []))
+    return pr['mergeable'] is False
+
+
 def preliminary(pr):
     """Reporting states that require no review history, merge base or diff."""
     result = dict(head=pr['head']['sha'], number=pr['number'], eligible=False,
@@ -208,7 +223,7 @@ def preliminary(pr):
         result.update(category='on-hold', reason='PR is a draft or intentionally held')
     elif pr['base']['ref'] != 'main':
         result.update(category='awaiting-dependency', reason='PR targets another branch, not main')
-    elif pr.get('mergeable') is False:
+    elif conflicted(pr):
         result.update(category='awaiting-author', reason='GitHub reports a merge conflict with the base')
     else:
         return None
@@ -479,7 +494,7 @@ def assess(pr, repo=None, now=None):
         result.update(eligible=False, category="awaiting-CI" if after["state"] == "open" else None,
                       reason="PR changed while collecting merge evidence; awaiting reconciliation",
                       head=after["head"]["sha"])
-    elif after.get("mergeable") is False and result["eligible"]:
+    elif conflicted(after) and result["eligible"]:
         result.update(eligible=False, category="awaiting-author",
                       reason="GitHub reports a merge conflict with the base")
     elif (after["state"] == "open" and not after.get("draft")

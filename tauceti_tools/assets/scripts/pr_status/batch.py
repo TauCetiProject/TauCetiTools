@@ -214,6 +214,26 @@ def touched_by_runs(since: str, heads: dict[str, list[int]], completed=None) -> 
     return prs
 
 
+MAIN_REF_RETRY_DELAYS = (5, 15, 30)
+
+
+def read_main_ref(shared, deadline):
+    """Read main's ref, waiting out a coverage miss instead of ending the batch.
+
+    Every assessment needs this one read, and a miss has just asked the service to
+    repair the resource, so a later attempt can succeed.
+    """
+    for delay in (*MAIN_REF_RETRY_DELAYS, None):
+        try:
+            return shared.main_ref()
+        except Unavailable as exc:
+            if (delay is None or exc.reason not in {'coverage_refs', 'main_ref_coverage'}
+                    or time.monotonic() + delay >= deadline):
+                raise
+            log(f"main ref: {exc}; retrying in {delay}s")
+            time.sleep(delay)
+
+
 def load_progress(path, since):
     """Load a validated checkpoint, or start at the fallback window boundary.
 
@@ -500,7 +520,7 @@ def main(argv=None):
             # Main is shared by every ordinary readiness assessment. Establish
             # it once before dispatch, rather than probing the same cold
             # resource separately for every pending PR.
-            core.transport.shared_evidence.main_ref()
+            read_main_ref(core.transport.shared_evidence, deadline)
         stop, failures, deferred_evidence = [], [], []
         # Background work runs until the batch deadline, or, when capped, until
         # --background-seconds after the last fresh PR's assessment ends.

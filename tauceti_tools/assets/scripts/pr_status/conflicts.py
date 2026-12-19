@@ -137,23 +137,45 @@ def open_prs():
         if page.get("errors"):
             raise RuntimeError(f"GitHub GraphQL errors: {page['errors']}")
         block = page["data"]["repository"]["pullRequests"]
-        for node in block["nodes"]:
-            rows.append({
-                "number": node["number"],
-                "conflicting": {"CONFLICTING": True, "MERGEABLE": False}.get(
-                    node.get("mergeable")),
-                "base": node.get("baseRefName") or "the base branch",
-                "labels": [l["name"] for l in (node.get("labels") or {}).get("nodes", [])],
-            })
-            # The nested connection is not paginated. 100 is far past anything this
-            # repo uses, but a PR that hit the cap could hide our own label from us
-            # and be commented on twice, so say so rather than fail silently.
-            if len(rows[-1]["labels"]) >= 100:
-                log(f"PR #{rows[-1]['number']} reports 100 labels; the list may be "
-                    f"truncated and its {LABEL} state unreliable")
+        rows += map(_row, block["nodes"])
         if not block["pageInfo"]["hasNextPage"]:
             return rows
         cursor = block["pageInfo"]["endCursor"]
+
+
+def _row(node):
+    row = {
+        "number": node["number"],
+        "conflicting": {"CONFLICTING": True, "MERGEABLE": False}.get(node.get("mergeable")),
+        "base": node.get("baseRefName") or "the base branch",
+        "labels": [l["name"] for l in (node.get("labels") or {}).get("nodes", [])],
+    }
+    # The nested connection is not paginated. 100 is far past anything this
+    # repo uses, but a PR that hit the cap could hide our own label from us
+    # and be commented on twice, so say so rather than fail silently.
+    if len(row["labels"]) >= 100:
+        log(f"PR #{row['number']} reports 100 labels; the list may be "
+            f"truncated and its {LABEL} state unreliable")
+    return row
+
+
+def prs_by_number(numbers):
+    """The still-open PRs among `numbers`, as `open_prs` rows, in one query per 100."""
+    owner, _, name = REPO.partition("/")
+    numbers, rows = sorted(numbers), []
+    for start in range(0, len(numbers), 100):
+        fields = " ".join(
+            f"pr{n}: pullRequest(number:{int(n)}) "
+            "{ number state mergeable baseRefName labels(first:100) { nodes { name } } }"
+            for n in numbers[start:start + 100])
+        query = f"query($owner:String!, $name:String!) {{ repository(owner:$owner, name:$name) {{ {fields} }} }}"
+        page = json.loads(_gh(["api", "graphql", "-f", f"query={query}",
+                               "-f", f"owner={owner}", "-f", f"name={name}"]))
+        if page.get("errors"):
+            raise RuntimeError(f"GitHub GraphQL errors: {page['errors']}")
+        rows += [_row(node) for node in page["data"]["repository"].values()
+                 if node and node.get("state") == "OPEN"]
+    return rows
 
 
 def resolve_unknowns(prs, sleep=time.sleep):
@@ -170,7 +192,7 @@ def resolve_unknowns(prs, sleep=time.sleep):
         log(f"{len(pending)} PR(s) with mergeability not yet computed; re-reading")
         sleep(UNKNOWN_WAIT_SECONDS)
         try:
-            fresh = {row["number"]: row for row in open_prs()}
+            fresh = {row["number"]: row for row in prs_by_number(pending)}
         except Exception as exc:
             # Giving up here would abandon every PR we DO know about, which is the
             # same run-wide failure this module exists to avoid.
