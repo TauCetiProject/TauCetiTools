@@ -148,7 +148,8 @@ f.add_apply
 
     def test_dry_run_moved_head_pause_draft_and_closed_do_not_mutate(self):
         for field, value in [("head", dict(sha=MAIN)), ("state", "closed"), ("draft", True),
-                             ("labels", [dict(name="keep")]), ("labels", [dict(name="needs-rebase")])]:
+                             ("labels", [dict(name="keep")]), ("labels", [dict(name="needs-rebase")]),
+                             ("labels", [dict(name="bors-staging")])]:
             api = FakeAPI()
             api.live[field] = value
             self.assertEqual(sweep.handoff(api, REPO, pr(), "main", [], dry_run=False), "stale_or_parked")
@@ -219,7 +220,8 @@ f.add_apply
         self.assertTrue(sweep.eligible(pr(), "main"))
         for changes in [dict(isDraft=True), dict(baseRefName="other"),
                         dict(labels=dict(nodes=[], pageInfo=dict(hasNextPage=True))),
-                        dict(labels=dict(nodes=[dict(name="human")], pageInfo=dict(hasNextPage=False)))]:
+                        dict(labels=dict(nodes=[dict(name="human")], pageInfo=dict(hasNextPage=False))),
+                        dict(labels=dict(nodes=[dict(name="bors-staging")], pageInfo=dict(hasNextPage=False)))]:
             candidate = pr() | changes
             self.assertFalse(sweep.eligible(candidate, "main"))
 

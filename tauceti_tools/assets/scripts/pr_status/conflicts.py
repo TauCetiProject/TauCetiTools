@@ -43,6 +43,11 @@ label means "the author has been told", and labelling without commenting would
 break that: once the hold came off, the label would already claim the conflict was
 handled and it would stay silent for good.
 
+A merge queue member (`bors-staging`) is left alone the same way. The queue lands
+the head it accepted and resolves conflicts with the base itself, so telling the
+author to push would ask for commits that never land. If the queue hands the PR
+back, it removes its label, and the next run announces the conflict.
+
 Only OPEN PRs are read, so a PR closed while labelled keeps the label. That is
 accurate -- it was conflicting when it closed -- but it means a timeline has no
 closing event for that episode, which anyone measuring should allow for.
@@ -220,8 +225,8 @@ def ensure_label():
 def reconcile(pr, dry_run=False):
     """Bring one PR's label into line with its mergeability.
 
-    Returns "labelled", "cleared", "unchanged", "parked", or "skipped"
-    (mergeability unknown).
+    Returns "labelled", "cleared", "unchanged", "parked", "queued" (a merge queue
+    member), or "skipped" (mergeability unknown).
     """
     number, labelled = pr["number"], LABEL in pr["labels"]
     if pr["conflicting"] is None:
@@ -235,6 +240,13 @@ def reconcile(pr, dry_run=False):
                  f"/repos/{REPO}/issues/{number}/labels/{LABEL}"])
         return "cleared"
 
+    if core.QUEUE_LABEL in {name.lower() for name in pr["labels"]}:
+        # The queue lands the head it accepted and resolves conflicts with the base itself, so
+        # asking for a push here would ask for commits that never land. Left alone like a
+        # parked PR: if the queue hands the PR back it removes its label, and the next run
+        # announces a conflict that is then the author's to fix.
+        log(f"PR #{number}: conflicts with {pr['base']}, but the merge queue holds it; leaving it")
+        return "queued"
     if HOLD_LABELS.intersection(name.lower() for name in pr["labels"]):
         # Left entirely alone, not labelled-but-silent. The label means "we have
         # told the author"; labelling without commenting would break that, and the
