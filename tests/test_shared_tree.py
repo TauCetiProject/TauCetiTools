@@ -19,6 +19,8 @@ WORKFLOW = ROOT / ".github/workflows/pr-build.yml"
 spec = importlib.util.spec_from_file_location("shared_tree", SCRIPT)
 shared_tree = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(shared_tree)
+# Never ask a real host: tests that exercise the refresh pass their own guest command.
+shared_tree.INSIDE = Path("/nonexistent/tauceti_native_inside.py")
 
 DIGEST = "d" * 64
 KEY = dict(schema=1, toolchain="leanprover/lean4:v4.37.0", lean_sha256="a" * 64)
@@ -427,12 +429,130 @@ class Toolchain(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertFalse(self.env.exists())
 
+    def test_the_host_is_asked_before_the_record_is_read(self):
+        # The guest's entry offers no toolchain; the newer one the host binds does.
+        self.offer(None)
+        body = f"""\
+            import json, pathlib
+            ready = pathlib.Path({str(self.tree / "ready.json")!r})
+            value = json.loads(ready.read_text())
+            value["toolchain"] = dict(pin={PIN!r}, name={NAME!r}, digest="f" * 64)
+            ready.write_text(json.dumps(value))
+            print("Shared CI tree: now entry newer (was older)")
+            """
+        inside, calls = fake_inside(self.root, body)
+        status, env, _ = self.bind(FakeBinds(self), inside=inside)
+        self.assertEqual((status, env), (0, "SHARED_TREE_TOOLCHAIN=hit\n"))
+        self.assertEqual(calls.read_text(), "shared-tree-refresh\n")
+
     def test_the_mount_record_names_the_toolchain_verdict(self):
         record = self.root / "telemetry/shared-tree.json"
         with patch.dict(os.environ, {"SHARED_TREE_TOOLCHAIN": "hit"}):
             shared_tree.mount(self.project, self.root / "watchdog", self.root / "overlay", record,
                               tree=self.root / "absent", sudo=())
         self.assertEqual(json.loads(record.read_text())["toolchain"], "hit")
+
+
+def fake_inside(directory, body, action="shared-tree-refresh"):
+    """A guest command that knows `action` and runs `body` for it, recording each call."""
+    inside = Path(directory) / "tauceti_native_inside.py"
+    calls = Path(directory) / "calls"
+    inside.write_text(textwrap.dedent(f"""\
+        import sys, time
+        open({str(calls)!r}, "a").write(" ".join(sys.argv[1:]) + "\\n")
+        action = sys.argv[1]
+        if action == {action!r}:
+        """) + textwrap.indent(textwrap.dedent(body), "    ") + "else:\n    raise SystemExit('booted')\n")
+    return inside, calls
+
+
+class Refresh(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.tree, self.project = build_entry(self.root)
+
+    def test_a_newer_entry_bound_by_the_host_is_refreshed(self):
+        inside, calls = fake_inside(self.root, 'print("Shared CI tree: now entry b (was a)")\n')
+        self.assertEqual(shared_tree.refresh(self.tree, inside), "refreshed")
+        self.assertEqual(calls.read_text(), "shared-tree-refresh\n")
+
+    def test_an_answer_without_a_newer_entry_is_kept(self):
+        inside, _ = fake_inside(self.root, 'print("Shared CI tree: kept entry a (newest)")\n')
+        self.assertEqual(shared_tree.refresh(self.tree, inside), "kept")
+
+    def test_a_host_that_declines_says_why(self):
+        inside, _ = fake_inside(self.root, 'print("Shared CI tree: kept entry a (late)")\n')
+        self.assertEqual(shared_tree.refresh(self.tree, inside), "kept:late")
+        inside, _ = fake_inside(self.root, 'print("Shared CI tree: kept entry None (error: Not a shared-tree entry)")\n')
+        self.assertEqual(shared_tree.refresh(self.tree, inside), "host-error")
+
+    def test_no_answer_from_the_host_falls_through(self):
+        inside, _ = fake_inside(self.root, 'print("Shared CI tree: no answer from the host; keeping the guest\'s entry")\n')
+        self.assertEqual(shared_tree.refresh(self.tree, inside), "no-answer")
+
+    def test_an_old_guest_command_is_never_run(self):
+        # An older command boots the guest for an action it does not know.
+        inside, calls = fake_inside(self.root, "pass\n", action="ci_started")
+        self.assertEqual(shared_tree.refresh(self.tree, inside), "unsupported")
+        self.assertFalse(calls.exists())
+
+    def test_no_bind_or_no_command_asks_nothing(self):
+        inside, calls = fake_inside(self.root, "pass\n")
+        self.assertEqual(shared_tree.refresh(self.root / "absent", inside), "unavailable")
+        self.assertEqual(shared_tree.refresh(self.tree, self.root / "absent.py"), "no-command")
+        self.assertFalse(calls.exists())
+
+    def test_a_failing_or_hanging_command_falls_through(self):
+        inside, _ = fake_inside(self.root, "raise OSError('read-only link')\n")
+        self.assertEqual(shared_tree.refresh(self.tree, inside), "error")
+        inside, _ = fake_inside(self.root, "time.sleep(30)\n")
+        self.assertEqual(shared_tree.refresh(self.tree, inside, timeout=0.5), "timeout")
+
+    def test_mount_asks_before_reading_the_tree_and_records_the_verdict(self):
+        # The host binds a newer entry: the mount must read that one, not the entry it found.
+        body = f"""\
+            import json, pathlib
+            ready = pathlib.Path({str(self.tree / "ready.json")!r})
+            value = json.loads(ready.read_text())
+            value["id"] = "newer"
+            ready.write_text(json.dumps(value))
+            print("Shared CI tree: now entry newer (was older)")
+            """
+        inside, _ = fake_inside(self.root, body)
+        record = self.root / "telemetry/shared-tree.json"
+        with FakeMounts(self):
+            status = shared_tree.mount(self.project, self.root / "watchdog", self.root / "work/_overlay", record,
+                                       sudo=(), tree=self.tree, key_tool=key_tool(self.root), inside=inside)
+        value = json.loads(record.read_text())
+        self.assertEqual((status, value["shared_tree"], value["entry"], value["refresh"]), (0, "hit", "newer", "refreshed"))
+
+    def test_mount_without_a_bind_records_no_refresh(self):
+        inside, calls = fake_inside(self.root, "pass\n")
+        record = self.root / "telemetry/shared-tree.json"
+        shared_tree.mount(self.project, self.root / "watchdog", self.root / "work/_overlay", record, sudo=(),
+                          tree=self.root / "absent", inside=inside)
+        self.assertNotIn("refresh", json.loads(record.read_text()))
+        self.assertFalse(calls.exists())
+
+    def test_an_entry_bound_while_mounting_is_a_miss(self):
+        # A late refresh lands between reading the record and taking the lower layer.
+        record = self.root / "telemetry/shared-tree.json"
+        ready = self.tree / "ready.json"
+
+        def rebind(path):
+            value = json.loads(ready.read_text())
+            value["id"] = "newer"
+            ready.write_text(json.dumps(value))
+            return False
+        with FakeMounts(self), patch.object(shared_tree, "UNSAFE_OPTION") as unsafe:
+            unsafe.search.side_effect = lambda path: rebind(path)
+            status = shared_tree.mount(self.project, self.root / "watchdog", self.root / "work/_overlay", record,
+                                       sudo=(), tree=self.tree, key_tool=key_tool(self.root))
+        value = json.loads(record.read_text())
+        self.assertEqual((status, value["shared_tree"]), (0, "miss:entry-changed"))
+        self.assertEqual(list((self.project / ".lake").iterdir()), [])
 
 
 class Workflow(unittest.TestCase):

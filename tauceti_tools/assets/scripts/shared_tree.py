@@ -16,6 +16,12 @@ anything writes to `pr/.lake`:
    candidate, so audits that read `build/lib/lean` wholesale never see a module the candidate
    deleted or that `main` deleted since the entry was made.
 
+A guest's entry is leased when Fleet stages it, perhaps long before this job, and every main
+commit since the entry is restored into the job's upper layer. So `toolchain` and `mount` first
+ask the host, through Fleet's `tauceti_native_inside.py shared-tree-refresh`, to bind its newest
+entry over the guest's (TauCetiFleet's native-runners.md). The answer comes within about 30
+seconds; a host without that command, no answer, or no newer entry all leave the bind as it is.
+
 Everything else is Lake's ordinary job: the later restore steps fetch only what is missing,
 and the build checks every trace and restores or rebuilds what differs, exactly as when the
 restored base is older than the merge base.
@@ -50,6 +56,10 @@ from pathlib import Path
 
 TREE = Path("/opt/tauceti-shared-tree")
 KEY_TOOL = Path("/usr/local/bin/tauceti_ci_tree.py")
+# Fleet's guest command; `shared-tree-refresh` waits up to 30 seconds for the host's answer.
+INSIDE = Path("/usr/local/bin/tauceti_native_inside.py")
+REFRESH_ACTION = "shared-tree-refresh"
+REFRESH_TIMEOUT = 45
 ROOT_LIBRARY = "TauCeti"
 # Where Lake keeps the root package's per-module outputs.
 OUTPUT_DIRECTORIES = ("build/lib/lean", "build/ir")
@@ -187,8 +197,54 @@ def prune(project, lake):
     return removed
 
 
-def toolchain(project, *, tree=TREE, toolchains=None, sudo=("sudo", "-n"), github_env=None, github_output=None):
+def refresh(tree=TREE, inside=None, timeout=REFRESH_TIMEOUT):
+    """Ask the host to bind its newest entry over this guest's; return a verdict, never raise.
+
+    `refreshed` when the host bound a newer entry, `kept` when this one is the newest,
+    `kept:<reason>` or `host-error` when the host declined for another reason, and otherwise why
+    it was not asked or did not answer. An older guest command treats an action it does not know
+    as its boot, so only one that names the action is run.
+    """
+    inside = Path(inside) if inside is not None else INSIDE
+    try:
+        if not tree.is_dir():
+            return "unavailable"
+        if not inside.is_file():
+            return "no-command"
+        if f"'{REFRESH_ACTION}'" not in inside.read_text(errors="replace"):
+            return "unsupported"
+        result = subprocess.run([sys.executable, str(inside), REFRESH_ACTION], capture_output=True, text=True,
+                                timeout=timeout)
+    except subprocess.TimeoutExpired:
+        print("Shared CI tree: the refresh request timed out; keeping the guest's entry")
+        return "timeout"
+    except Exception as error:  # noqa: BLE001 - the refresh is an optimisation; never fail the job
+        print(f"Shared CI tree: refresh not requested ({type(error).__name__}); keeping the guest's entry")
+        return "error"
+    lines = [line for line in result.stdout.splitlines() if line.startswith("Shared CI tree:")]
+    for line in lines:
+        print(line)
+    if result.returncode != 0:
+        print(f"Shared CI tree: the refresh request failed (exit {result.returncode}); keeping the guest's entry")
+        return "error"
+    answer = lines[-1] if lines else ""
+    if answer.startswith("Shared CI tree: now entry"):
+        return "refreshed"
+    if answer.startswith("Shared CI tree: kept entry"):
+        reason = re.search(r"\(([^()]*)\)$", answer)
+        reason = reason[1] if reason else ""
+        if reason == "newest":
+            return "kept"
+        if re.fullmatch(r"[a-z-]+", reason):
+            return "kept:" + reason
+        return "host-error"
+    return "no-answer"
+
+
+def toolchain(project, *, tree=TREE, toolchains=None, sudo=("sudo", "-n"), github_env=None, github_output=None,
+              inside=None):
     """Bind the entry's copy of this job's exact toolchain where elan looks for it, or decline."""
+    refresh(tree, inside)
     toolchains = Path(toolchains) if toolchains is not None else Path.home() / ".elan/toolchains"
     target = None
     made = mounted = False
@@ -259,14 +315,18 @@ def toolchain(project, *, tree=TREE, toolchains=None, sudo=("sudo", "-n"), githu
     return 0
 
 
-def mount(project, watchdog, overlay, record, *, tree=TREE, key_tool=KEY_TOOL, sudo=("sudo", "-n"), github_env=None):
+def mount(project, watchdog, overlay, record, *, tree=TREE, key_tool=KEY_TOOL, sudo=("sudo", "-n"), github_env=None,
+          inside=None):
     started = time.monotonic()
+    refreshed = refresh(tree, inside)
     project = Path(project).absolute()
     lake = project / ".lake"
     overlay = Path(overlay).absolute()
     value = dict(version=1, shared_tree="unavailable", at=time.time())
     if re.fullmatch(r"hit|miss:[a-z:A-Z-]+", os.environ.get("SHARED_TREE_TOOLCHAIN", "")):
         value["toolchain"] = os.environ["SHARED_TREE_TOOLCHAIN"]
+    if refreshed != "unavailable":
+        value["refresh"] = refreshed
     if not tree.is_dir():
         # No lease in this slot: the control group, or a host with the tree off.
         write_json(record, value)
@@ -305,6 +365,10 @@ def mount(project, watchdog, overlay, record, *, tree=TREE, key_tool=KEY_TOOL, s
             raise Miss("mount-failed") from None
         if not is_mount(lake) or mount_type(lake) != "overlay":
             raise RuntimeError("pr/.lake is not the overlay after mounting")
+        # A refresh the host made too late for its answer can bind a newer entry over the tree
+        # at any time. Unchanged now, it was unchanged when the overlay took its lower layer.
+        if read_ready(tree)["id"] != ready["id"]:
+            raise Miss("entry-changed")
         value["pruned"] = prune(project, lake)
         (lake / "tmp").mkdir(exist_ok=True)
         value.update(shared_tree="hit", mount_seconds=round(time.monotonic() - started, 1))
