@@ -220,6 +220,15 @@ class GateContract(unittest.TestCase):
         # GitHub's own answer outranks the label, which the conflicts job clears later.
         self.check("ready-to-merge", pr=dict(labelled, mergeable=True))
 
+    def test_a_merge_queue_members_conflict_is_the_queues_not_the_authors(self):
+        member = dict(PR, mergeable=False, labels=[{"name": "bors-staging"}])
+        self.assertIsNone(readiness.preliminary(member))
+        self.check("ready-to-merge", pr=member)
+        # Unknown mergeability read as the last known conflict (the label) exempts a member alike.
+        held = dict(member, mergeable=None, labels=[*member["labels"], {"name": readiness.CONFLICT_LABEL}])
+        self.assertIsNone(readiness.preliminary(held))
+        self.check("ready-to-merge", pr=held)
+
 
 class ReadEvidence(unittest.TestCase):
     def test_shared_unchanged_decision_reuses_a_self_tested_gate(self):
@@ -353,6 +362,37 @@ class ReadEvidence(unittest.TestCase):
         self.assertTrue(result["gate"]["merge"])
         self.assertFalse(result["eligible"])
         self.assertEqual(result["head"], "moved")
+
+    @patch.object(readiness.core, "gh_api", return_value=MERGE_BASE + "\n")
+    @patch.object(readiness, "diff_engine", return_value=SimpleNamespace(
+        git_diff=lambda remote, merge_base, head: PATHS))
+    @patch.object(readiness, "evidence")
+    def test_a_conflict_after_the_gate_needs_the_author_unless_the_queue_holds_the_pr(
+            self, evidence, diff, api):
+        conflicted = dict(PR, mergeable=None)
+        evidence.side_effect = [(conflicted, [board()], STATUSES), (dict(PR, mergeable=False), [], STATUSES)]
+        self.assertEqual(readiness.assess(1, repo="owner/repo", now=NOW)["category"], "awaiting-author")
+        member = dict(PR, mergeable=None, labels=[{"name": "bors-staging"}])
+        evidence.side_effect = [(member, [board()], STATUSES), (dict(member, mergeable=False), [], STATUSES)]
+        result = readiness.assess(1, repo="owner/repo", now=NOW)
+        self.assertEqual(result["category"], "ready-to-merge")
+        self.assertTrue(result["eligible"])
+
+    @patch.object(readiness.core, "gh_api", return_value=MERGE_BASE + "\n")
+    @patch.object(readiness, "diff_engine", return_value=SimpleNamespace(
+        git_diff=lambda remote, merge_base, head: PATHS))
+    @patch.object(readiness, "evidence")
+    def test_a_members_stale_awaiting_author_label_is_replaced(self, evidence, diff, api):
+        import labels
+        member = dict(PR, mergeable=False, labels=[{"name": "bors-staging"}, {"name": "awaiting-author"}])
+        evidence.side_effect = [(member, [board()], STATUSES), (member, [], STATUSES)]
+        status = readiness.assess(1, repo="owner/repo", now=NOW)
+        added, removed = [], []
+        with patch.object(labels.readiness, "assess", return_value=status), \
+                patch.object(labels, "add_label", lambda pr, name: added.append(name)), \
+                patch.object(labels, "remove_label", lambda pr, name: removed.append(name)):
+            labels.reconcile("1")
+        self.assertEqual((added, removed), (["ready-to-merge"], ["awaiting-author"]))
 
     def test_local_testing_is_decided_inside_existing_assessment(self):
         current = copy.deepcopy(PR)

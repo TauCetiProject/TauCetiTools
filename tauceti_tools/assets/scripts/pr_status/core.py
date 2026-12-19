@@ -26,6 +26,10 @@ from github_api import response, retry_after
 
 REPO = os.environ.get("GH_REPO", "TauCetiProject/TauCeti")
 KEEP_LABELS = {"keep", "hold", "wip", "human", "on-hold", "do-not-close"}
+# The merge queue's membership label (its `membership_label` setting). A member lands the head
+# the queue accepted and ignores later pushes; the queue resolves conflicts with main itself, and
+# removes the label when it hands a member back to its author.
+QUEUE_LABEL = "bors-staging"
 
 
 def automatic_bump(pr, *, repo=None):

@@ -1256,7 +1256,17 @@ export class RepositoryState extends DurableObject<Env> {
       if (event==='push' && String(body.ref).startsWith('refs/heads/')) {
         const row={ref:body.ref,object:{sha:body.after,type:'commit',url:'https://api.github.com/repos/'+repo.name+'/git/commits/'+body.after},updated_at:new Date(pointer.received).toISOString()};
         const removed=Boolean(body.deleted) || /^0+$/.test(body.after || '');
-        if (await this.put('refs',body.ref,row,pointer.received,removed,'',true)) await this.membership(queryKey({operation:'refs'}),body.ref,!removed);
+        // Events are ordered by arrival, and the delivery audit redelivers a failed push hours
+        // later. Main moves only from the commit a push names as `before`; any other push to it
+        // is out of order (a redelivery, or one after a lost push), so read main from GitHub.
+        let ordered=true;
+        if (body.ref==='refs/heads/main') {
+          const stored=(await this.store.exec<any>("SELECT data FROM resources WHERE kind='refs' AND id='refs/heads/main' AND tombstone=0")).toArray()[0];
+          const sha=stored?(await this.decode(stored.data))?.object?.sha:undefined;
+          ordered=!sha || sha===body.before;
+          if (!ordered && sha!==body.after) repairs.push({q:{repository:repo.name,operation:'refs',args:{name:'main'}},priority:0,dirty:true});
+        }
+        if (ordered && await this.put('refs',body.ref,row,pointer.received,removed,'',true)) await this.membership(queryKey({operation:'refs'}),body.ref,!removed);
       }
       if(event==='push' && !body.deleted && String(body.ref).startsWith('refs/heads/')) {
         const branch=String(body.ref).slice('refs/heads/'.length);

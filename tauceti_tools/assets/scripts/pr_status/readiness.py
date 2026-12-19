@@ -223,7 +223,8 @@ def preliminary(pr):
         result.update(category='on-hold', reason='PR is a draft or intentionally held')
     elif pr['base']['ref'] != 'main':
         result.update(category='awaiting-dependency', reason='PR targets another branch, not main')
-    elif conflicted(pr):
+    elif conflicted(pr) and core.QUEUE_LABEL not in labels:
+        # A queue member's conflict is the queue's to resolve; its author cannot change what lands.
         result.update(category='awaiting-author', reason='GitHub reports a merge conflict with the base')
     else:
         return None
@@ -494,7 +495,8 @@ def assess(pr, repo=None, now=None):
         result.update(eligible=False, category="awaiting-CI" if after["state"] == "open" else None,
                       reason="PR changed while collecting merge evidence; awaiting reconciliation",
                       head=after["head"]["sha"])
-    elif conflicted(after) and result["eligible"]:
+    elif (conflicted(after) and result["eligible"]
+          and core.QUEUE_LABEL not in {l["name"].lower() for l in after.get("labels", [])}):
         result.update(eligible=False, category="awaiting-author",
                       reason="GitHub reports a merge conflict with the base")
     elif (after["state"] == "open" and not after.get("draft")
