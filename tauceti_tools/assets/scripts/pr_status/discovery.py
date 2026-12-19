@@ -61,7 +61,7 @@ def stale(state, checkpoint, retained, observed):
     return [n for n in unknown if str(n) not in inventory]
 
 
-def discover(service, checkpoint, policy, *, full=False, repair_limit=50):
+def discover(service, checkpoint, policy, *, full=False, repair_limit=50, reasons=None):
     """Publish a boundary only alongside all work discovered through that boundary.
 
     Returns ``(direct, broad)``, each sorted. ``direct`` holds PRs whose own resources
@@ -70,6 +70,10 @@ def discover(service, checkpoint, policy, *, full=False, repair_limit=50):
     an expired decision, or the rotating repair. A main move or hourly expiry dirties
     every open PR, so callers assess ``direct`` first; otherwise a reviewed PR waits
     behind the whole open inventory.
+
+    A ``reasons`` dict is filled with why each returned PR was queued: ``own``, or
+    for broad work the first of ``policy``, ``reseed``, ``main``, ``expiry`` and
+    ``rotation`` that applies.
     """
     previous = checkpoint.get('shared_discovery')
     all_dirty = not previous or previous.get('policy') != policy or full
@@ -90,6 +94,7 @@ def discover(service, checkpoint, policy, *, full=False, repair_limit=50):
     for number, head in heads.items():
         by_head.setdefault(head, []).append(int(number))
     dirty = set(map(int, heads)) if all_dirty else set()
+    blanket, moved = set(dirty), set()
     direct = set()
     for row in changed:
         kind, identity, parent = row.get('kind'), row.get('id', ''), row.get('parent')
@@ -100,6 +105,7 @@ def discover(service, checkpoint, policy, *, full=False, repair_limit=50):
                 # A retired row without its parent cannot be silently omitted.
                 boundary, heads = seed(service)
                 dirty.update(map(int, heads))
+                blanket.update(map(int, heads))
                 break
             direct.add(int(parent))
         elif kind == 'status_context':
@@ -116,10 +122,12 @@ def discover(service, checkpoint, policy, *, full=False, repair_limit=50):
             elif operation == 'statuses':
                 direct.update(by_head.get(args.get('sha'), []))
         elif kind == 'refs' and identity == 'refs/heads/main':
-            dirty.update(map(int, heads))
+            moved.update(map(int, heads))
+    dirty.update(moved)
     decisions = checkpoint.get('decisions', {})
-    dirty.update(int(number) for number, record in decisions.items()
-                 if record.get('valid_until', 0) <= time.time() and number in heads)
+    expired = {int(number) for number, record in decisions.items()
+               if record.get('valid_until', 0) <= time.time() and number in heads}
+    dirty.update(expired)
     # Rotating repairs bound recovery from missed events without scanning run history.
     numbers = sorted(map(int, heads))
     after = previous.get('repair_after', 0)
@@ -127,6 +135,14 @@ def discover(service, checkpoint, policy, *, full=False, repair_limit=50):
     if len(rotating) < repair_limit:
         rotating += [n for n in numbers if n <= after][:repair_limit-len(rotating)]
     dirty.update(rotating)
+    if reasons is not None:
+        before = checkpoint.get('shared_discovery')
+        changed_policy = bool(before) and not full and before.get('policy') != policy
+        for number in dirty - direct:
+            reasons[number] = (('policy' if changed_policy else 'reseed') if number in blanket
+                               else 'main' if number in moved else 'expiry' if number in expired
+                               else 'rotation')
+        reasons.update(dict.fromkeys(direct, 'own'))
     checkpoint['shared_discovery'] = dict(revision=boundary, heads=heads, policy=policy,
                                         repair_after=rotating[-1] if rotating else 0)
     return sorted(direct), sorted(dirty - direct)
