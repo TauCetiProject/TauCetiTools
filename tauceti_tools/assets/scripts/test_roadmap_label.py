@@ -171,7 +171,43 @@ def run_unit() -> int:
             (directory / "README.md").touch()
         # The archive container has a README of its own, but is not an area.
         (root / "Completed" / "README.md").touch()
-        assert rl.canonical_areas(root) == {"ContourIntegration", "EffectiveBounds"}
+        assert rl.canonical_areas(root) == {
+            "ContourIntegration": "ContourIntegration", "EffectiveBounds": "EffectiveBounds"}
+
+        # A `label` key in metadata.toml shortens the label; the Roadmap: line keeps the name.
+        long_name = "QuantitativeOrbitMethodAndMicrolocalAnalysisOnLieGroups"
+        for name, label in ((long_name, "QuantOrbitMethodMicrolocalLieGroups"),
+                            (long_name + "PartII", None)):
+            directory = root / "TauCetiRoadmap" / name
+            directory.mkdir()
+            (directory / "README.md").touch()
+            (directory / "metadata.toml").write_text(
+                'topic = "math.RT"\n' + (f'label = "{label}"\n' if label else ""))
+        areas = rl.canonical_areas(root)
+        assert areas[long_name] == "QuantOrbitMethodMicrolocalLieGroups"
+        assert rl.classify("", f"Roadmap: {long_name}", TC, areas) == (
+            "roadmap/QuantOrbitMethodMicrolocalLieGroups")
+        assert rl.classify("", "Roadmap: ContourIntegration", TC, areas) == (
+            "roadmap/ContourIntegration")
+        # Only the slugless long name is a problem; its PRs are reported, not labelled.
+        problems = rl.label_problems(areas)
+        assert list(problems) == [long_name + "PartII"], problems
+        assert "set `label`" in problems[long_name + "PartII"]
+        # The label description names the full roadmap and fits GitHub's 100 characters.
+        _, desc = rl._label_meta("roadmap/QuantOrbitMethodMicrolocalLieGroups", areas)
+        assert desc == f"Roadmap: {long_name}", desc
+        assert rl._label_meta("roadmap/ContourIntegration", areas)[1] == (
+            "PR declares the ContourIntegration roadmap as its primary association")
+
+    # Slug rules: form, length, reserved names, uniqueness ignoring case.
+    assert rl.label_problems({"A": "A", "B": "a"}).keys() == {"A", "B"}
+    assert rl.label_problems({"A": "none"}).keys() == {"A"}
+    assert rl.label_problems({"A": "Good-II", "B": "Good-II-GL2Type", "C": "Good-2"}) == {}
+    for bad in ("Bad_Slug", "Bad--II", "Bad-", "-Bad", "2Bad"):
+        assert rl.label_problems({"A": bad}).keys() == {"A"}, bad
+    assert rl.label_problems({"A": "x" * rl.MAX_SLUG}) == {}
+    assert rl.label_problems({"A": "x" * (rl.MAX_SLUG + 1)}).keys() == {"A"}
+    assert len(rl.area_label("x" * rl.MAX_SLUG)) == rl.MAX_LABEL == 50
 
     print(f"\n{len(CASES) - fails}/{len(CASES)} classifier cases passed")
     return 1 if fails else 0
@@ -193,7 +229,7 @@ def run_replay(repo: str, roadmap_dir: str) -> int:
         check=True, text=True, stdout=subprocess.PIPE).stdout)
     from collections import Counter
     tally: Counter[str] = Counter()
-    valid = {rl.NONE_LABEL, rl.UNKNOWN_LABEL} | {rl.area_label(a) for a in areas}
+    valid = {rl.NONE_LABEL, rl.UNKNOWN_LABEL} | {rl.area_label(a, areas) for a in areas}
     for p in prs:
         files = [f["path"] for f in p.get("files") or []]
         label = rl.classify(p.get("title") or "", p.get("body") or "", files, areas)
