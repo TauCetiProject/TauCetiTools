@@ -144,7 +144,14 @@ class ControlBatches(unittest.TestCase):
         self.assertIn("--max-wait 15", reconcile["run"])
         self.assertIn("--state-in", reconcile["run"])
         self.assertIn("--state-out", reconcile["run"])
-        self.assertNotIn("--pr ", reconcile["run"])
+        # The open-PR pass is one stateful batch. Only the manual `backfill-prs` dispatch, which exits
+        # before it, labels named PRs one at a time, and only digit runs reach its command line.
+        batch = reconcile["run"].split("scripts/control_batches/roadmap_batch.py", 1)[1]
+        self.assertNotIn("--pr ", batch)
+        if "--pr " in reconcile["run"]:
+            backfill = reconcile["run"].split("scripts/control_batches/roadmap_batch.py", 1)[0]
+            self.assertIn('[[ "$BACKFILL_PRS" =~ ^[0-9\\ ]+$ ]]', backfill)
+            self.assertIn('exit "$failed"', backfill)
         self.assertIn("limit=$((2 * count + 1))", reconcile["run"], "listing bound must grow with the repository")
         self.assertTrue(any(s.get("uses") == "actions/upload-artifact@v4" and s.get("if") == "always()"
                             for s in job["steps"]))
