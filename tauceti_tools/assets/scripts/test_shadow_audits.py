@@ -281,7 +281,10 @@ class ShadowLeanTest(unittest.TestCase):
             "module\npublic theorem bad : False := by sorry\n",
             "module\npublic theorem bad : False := by admit\n",
             "module\npublic opaque bad : False := by sorry\n",
-            "module\npublic import Lean\npublic theorem bad : 1 = 1 := by native_decide\n",
+            # Since Lean v4.38.0-rc1, `native_decide` is an elaboration error unless
+            # `trustEvalAsAxioms` is set; set it so the native computation axiom reaches the audit.
+            "module\npublic import Lean\nset_option trustEvalAsAxioms true in\n"
+            "public theorem bad : 1 = 1 := by native_decide\n",
             "module\npublic axiom Lean.ofReduceBool : False\n",
             "module\npublic axiom Lean.ofReduceNat : False\n",
             "module\npublic axiom Lean.trustCompiler : False\n",
