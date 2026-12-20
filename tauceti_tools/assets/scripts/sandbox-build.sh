@@ -122,7 +122,7 @@ build_phase() {
   # restores only outputs whose inputs still match, never the base version of a changed module, so
   # declaration-names.sh reads those from the restored cache (base-headers.py), extracting only the
   # archives whose file names could hold one. For all of TauCeti that took 2 to 5s on 96 CPUs,
-  # where unpacking the whole cache for it (bulk-unpack-cache.py) took about 110s there and about
+  # where unpacking the whole cache for it with one leantar took about 110s there and about
   # 400s on a 96-CPU fleet guest, against about 30s for Lake's own restore. Advisory: a failure
   # here only means no record.
   phase build

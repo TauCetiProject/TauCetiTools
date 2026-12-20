@@ -133,8 +133,8 @@ def extract(candidates, staging):
                 for index, (digest, archive) in enumerate(candidates)]
     sysroot = subprocess.check_output(["lean", "--print-prefix"], text=True).strip()
     env = dict(os.environ)
-    # One process extracts every candidate, so give it the pool of up to 16 threads that the
-    # whole-cache bulk unpack used; Lake's own restore later runs many leantars at 4 each.
+    # One process extracts every candidate, so give it a pool of up to 16 threads; Lake's own
+    # restore later runs many leantars at 4 each.
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
     env["RAYON_NUM_THREADS"] = str(min(16, cpus))
     # A `-j` batch unpacks on Rust worker threads, whose 2 MiB default stack leantar 0.1.21
