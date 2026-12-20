@@ -349,6 +349,15 @@ def wait_summary(assessed, left):
     return summary
 
 
+def latency_class(reason):
+    """Report a wait as fresh by why the PR was queued, not by this batch's scheduling.
+
+    A failed assessment leaves the fresh set for the retry queue, and a full sweep has
+    no fresh set, but the PR is still waiting on its own activity.
+    """
+    return 'fresh' if reason == 'own' else 'background'
+
+
 def save_progress(path, state):
     """Atomically checkpoint pending work, retries and this process's quota hold.
 
@@ -472,6 +481,8 @@ def main(argv=None):
                                                full=args.all_open and state['active'] is None,
                                                reasons=reasons)
             log(f"discovered: {len(direct)} PRs with their own activity; {len(broad)} by broad invalidation")
+            # The workflow passes its triggering event's PR, which the shared journal may not show yet.
+            reasons.update(dict.fromkeys(args.pr, 'own'))
             for number, reason in reasons.items():
                 tally(reason, 'queued')
                 # A PR retained from an earlier batch keeps why it was first queued, unless
@@ -619,8 +630,7 @@ def main(argv=None):
                     since = state['first_pending'].pop(key, None)
                     reason = state['queued_reason'].pop(key, 'other')
                     if since is not None:
-                        waits['fresh' if fresh is not None and number in fresh else 'background'].append(
-                            max(0, int(time.time() - epoch(since))))
+                        waits[latency_class(reason)].append(max(0, int(time.time() - epoch(since))))
                     tally(reason, 'assessed')
                     if relabelled:
                         tally(reason, 'relabelled')
@@ -679,10 +689,9 @@ def main(argv=None):
         oldest = min(state['first_pending'].values(), default=None)
         age = max(0, int(time.time() - epoch(oldest))) if oldest else 0
         log('pr-status-pending: ' + json.dumps(dict(count=len(state['first_pending']), oldest_seconds=age)))
-        still_fresh = set(map(str, (state.get('active') or {}).get('fresh', [])))
         left = dict(fresh=[], background=[])
         for key, since in state['first_pending'].items():
-            left['fresh' if key in still_fresh else 'background'].append(max(0, int(time.time() - epoch(since))))
+            left[latency_class(state['queued_reason'].get(key))].append(max(0, int(time.time() - epoch(since))))
         log('pr-status-latency: ' + json.dumps({kind: wait_summary(waits[kind], left[kind]) for kind in waits},
                                                sort_keys=True))
         log('pr-status-queue: ' + json.dumps(queue, sort_keys=True))
