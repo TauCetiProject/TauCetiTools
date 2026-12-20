@@ -26,6 +26,8 @@ MAX_DESCRIPTION = 100
 
 
 def _fnv1a32(text: str) -> int:
+    # A lone surrogate (possible in a JSON target marker) hashes as U+FFFD, as TextEncoder encodes it.
+    text = "".join("\ufffd" if 0xD800 <= ord(c) <= 0xDFFF else c for c in text)
     value = 0x811C9DC5
     for byte in text.encode("utf-8"):
         value = ((value ^ byte) * 0x01000193) & 0xFFFFFFFF

@@ -21,6 +21,10 @@ class LabelNames(unittest.TestCase):
         # Two names with the same first 33 characters still get different labels.
         self.assertNotEqual(area_label(LONG + "PartII"), area_label(LONG))
 
+    def test_a_lone_surrogate_hashes_instead_of_failing(self):
+        self.assertEqual(len(label_key("\ud800" * 50)), 42)
+        self.assertEqual(label_key("\ud800" * 50)[33:], label_key("\ufffd" * 50)[33:])
+
     def test_labels_map_back_and_collisions_are_refused(self):
         self.assertEqual(label_areas({LONG, "PDE"}), {LONG_LABEL: LONG, "roadmap/PDE": "PDE"})
         with self.assertRaises(ValueError):

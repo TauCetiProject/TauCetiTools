@@ -12,7 +12,7 @@ from tauceti_tools.survey_facts import in_scope, summarize, target_focuses
 # Longer than GitHub's label limit allows after `roadmap/`, so labelled by a hashed key.
 LONG = "PadicHodgeParametersInLocallyAnalyticRepresentations"
 KEY_SAMPLES = [LONG, "PDE", "A" * 42, "A" * 43, "QuantitativeOrbitMethodAndMicrolocalAnalysisOnLieGroups",
-               "Équations" * 6]
+               "Équations" * 6, "\ud800" * 50, "\U0001d49c" * 45]
 
 
 def cases():
