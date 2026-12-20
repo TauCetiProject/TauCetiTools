@@ -327,6 +327,9 @@ def load_progress(path, since):
         fresh = active.get('fresh', [])
         active['fresh'] = [n for n in dict.fromkeys(fresh) if n in set(active['pending'])] \
             if isinstance(fresh, list) and all(type(n) is int for n in fresh) else []
+        # Checkpoints written before queued_reason existed record own activity only here.
+        for number in active['fresh']:
+            state['queued_reason'].setdefault(str(number), 'own')
     return state
 
 

@@ -226,6 +226,24 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual((latency['fresh']['assessed'], latency['background']['assessed']), (1, 0))
         self.assertEqual(self.report(log, 'pr-status-queue: ')['own']['assessed'], 1)
 
+    def test_shared_fresh_work_in_a_checkpoint_without_queue_reasons_stays_fresh(self):
+        service = self.shared_service([1])
+        with patch.dict(os.environ, TAUCETI_PR_STATUS_SHARED_EVIDENCE='true'), \
+             patch('shared.State', return_value=service), patch.object(batch, 'log') as log:
+            self.assertEqual(batch.main(self.args), 0)
+            service.changes.return_value = (101, [dict(kind='reviews', id='5', parent='1')])
+            self.labels.side_effect = core.RateLimited('quota')
+            self.assertEqual(batch.main(self.args), 75)
+            # As written before queue reasons were recorded.
+            saved = self.read()
+            del saved['queued_reason']
+            self.path.write_text(json.dumps(saved))
+            service.changes.return_value = (101, [])
+            self.labels.side_effect = None
+            self.assertEqual(batch.main(self.args), 0)
+        latency = self.report(log, 'pr-status-latency: ')
+        self.assertEqual((latency['fresh']['assessed'], latency['background']['assessed']), (1, 0))
+
     def test_wait_summary_ranks_waits_and_reports_what_is_left(self):
         self.assertEqual(batch.wait_summary(list(range(1, 101)), [7, 900]),
                          dict(assessed=100, unassessed=2, oldest_unassessed_seconds=900,
