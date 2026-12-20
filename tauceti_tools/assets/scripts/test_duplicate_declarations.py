@@ -172,8 +172,35 @@ class DuplicateDeclarationsTest(unittest.TestCase):
             "TauCeti.Base": base,
             "TauCeti.A": "module\npublic import TauCeti.Base\n" + uses.format("usesA"),
             "TauCeti.B": "module\npublic import TauCeti.Base\n" + uses.format("usesB"),
-        }, full=True)
+        })
+        # The metadata scan accepts them; the fixture's full audit covers the import checker.
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("phase audit-import", result.stdout)
+
+    def test_constructor_injectivity_and_sparse_cases_equations_are_allowed(self):
+        # Since v4.38 Lean realizes `C.hinj` and `<sparse casesOn>.else_eq` in every module that
+        # needs them (`simp [g]` over a match with a wildcard needs `g._sparseCasesOn_1.else_eq`).
+        uses = ("public theorem {0} (t : T) (h : t ≠ .a) : g t = 0 := by cases t <;> simp_all [g]\n"
+                "public theorem {0}Inj : True := by have := @P.mk.hinj; trivial\n")
+        result = self.fixture({
+            "TauCeti.Base": "module\npublic inductive T where | a | b | c | d\n"
+                            "@[expose] public def g : T → Nat | .a => 1 | _ => 0\n"
+                            "public structure P where\n  x : Nat\n  y : Nat\n",
+            "TauCeti.A": "module\npublic import TauCeti.Base\n" + uses.format("usesA"),
+            "TauCeti.B": "module\npublic import TauCeti.Base\n" + uses.format("usesB"),
+        })
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("phase audit-import", result.stdout)
+
+    def test_user_hinj_theorem_on_a_non_constructor_is_not_exempt(self):
+        # Lean reserves `C.hinj` only for constructors, so this is a user declaration.
+        self.assert_collision(self.fixture({
+            "TauCeti.Base": "module\npublic structure P where\n  x : Nat\n  y : Nat\n",
+            "TauCeti.A": "module\npublic import TauCeti.Base\n"
+                         "public theorem P.hinj : True := True.intro\n",
+            "TauCeti.B": "module\npublic import TauCeti.Base\n"
+                         "public theorem P.hinj : True := True.intro\n",
+        }), "P.hinj")
 
     def test_user_theorem_named_like_a_packed_induction_auxiliary_is_not_exempt(self):
         self.assert_collision(self.fixture({
