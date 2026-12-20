@@ -14,9 +14,9 @@ publishes the damage (batch 506 attempt 339, 24 Nov 2026: a 524,288-byte `.olean
                                           trace and cache records (exit 3 when it removed any),
                                           so the next `lake build` compiles it from source
 
-Hashes use the toolchain's own Lake hash (CacheHash.lean), as bulk-unpack-cache.py does. Exit 2
-means the check itself could not run. Runs inside the build sandbox; it reads only the project's
-`.lake` and executes no project code. This guards against accidents, not against candidate code,
+Hashes use the toolchain's own Lake hash (CacheHash.lean). Exit 2 means the check itself could
+not run. Runs inside the build sandbox; it reads only the project's `.lake` and executes no project
+code. This guards against accidents, not against candidate code,
 which can write any bytes it likes under `.lake` anyway.
 """
 
