@@ -591,6 +591,78 @@ test('existing init fragments are rebuilt from cached comments without GitHub re
  }finally{globalThis.fetch=oldFetch;await db.close();}
 });
 
+test('focused surveys opt into the union of primary and consumer roadmaps',async()=>{
+ const {state,db,env}=await fixture();try{
+  const repo='org/repo',now=Date.now();
+  await state.setMeta('repository',{id:'100',name:repo,installation:'200'});
+  await db.prepare('INSERT INTO collections VALUES(?,?,?,?,?,?,?)').run('open_prs:{}','open_prs','{}',1,now,0,null);
+  for(const [number,area,body] of [
+   [1,'PDE','Private description'],
+   [2,'Topology','Roadmap: Topology\nConsumer roadmap: PDE\nConsumer roadmap: PDE'],
+   [3,'PDE','Roadmap: PDE\nConsumer roadmap: PDE'],
+   [4,'Topology','Roadmap: Topology\n> Consumer roadmap: PDE\n```text\nConsumer roadmap: PDE\n```'],
+   [5,'Topology','Roadmap: Topology\nConsumer roadmap: PDE'],
+   [6,'Topology','Roadmap: Topology\nConsumer roadmap: pde'],
+   [7,'Topology',[
+    'Roadmap: Topology',
+    '````markdown',
+    '```',
+    'Consumer roadmap: PDE',
+    '```` still inside the example',
+    'Consumer roadmap: PDE',
+    '~~~~',
+    'Consumer roadmap: PDE',
+    '`````  ',
+    'Consumer roadmap: Algebra',
+   ].join('\n')],
+  ]) {
+   const sha=number.toString(16).repeat(40);
+   await state.put('pr',String(number),{number,state:'OPEN',headRefOid:sha,body,labels:[{name:'roadmap/'+area}],author:{login:'fixture'}});
+   await state.membership('open_prs:{}',String(number),true);
+  }
+  // A projection from before the deployment must still use its stored body.
+  const cached=await db.prepare('SELECT data FROM survey_inventory WHERE number=?').get('2');
+  const {consumer_roadmaps,...oldProjection}=JSON.parse(cached.data);
+  assert.deepEqual(consumer_roadmaps,['PDE']);
+  const sha='2'.repeat(40),issue={number:2};
+  const board={id:'200',body:'<!--tauceti-scoreboard--> <!--tauceti-meta:v1 '+JSON.stringify({head_sha:sha,states:{reuse:'blocking_request'}})+'-->'};
+  await state.put('issue_comments','200',board,now,false,'2');
+  await state.membership('issue_comments:{"number":2}','200',true);
+  await state.put('status_context',sha+':build',{context:'build',state:'SUCCESS'},now,false,sha,true);
+  for(const [operation,args] of [['issue_comments',issue],['review_comments',issue]]) {
+   const json=JSON.stringify(args);
+   await db.prepare('INSERT INTO collections VALUES(?,?,?,?,?,?,?)').run(operation+':'+json,operation,json,1,now,0,null);
+  }
+  await state.hydrateSurvey('2');
+  await db.prepare('UPDATE survey_inventory SET data=? WHERE number=?').run(JSON.stringify(oldProjection),'2');
+  let network=0;env.INSTALLATIONS={get(){network++;throw Error('survey called GitHub');}};
+  const query=async args=>{
+   const reply=await state.fetch(new Request('https://internal/query',{method:'POST',body:JSON.stringify({repository:repo,operation:'survey',args})}));
+   assert.equal(reply.status,200);
+   return reply.json();
+  };
+  const legacy=await query({roadmap:'PDE'});
+  assert.deepEqual(legacy.data.map(r=>r.pr.number),[1,3]);
+  assert.ok(legacy.data.every(r=>!Object.hasOwn(r.pr,'consumer_roadmaps')));
+  const expanded=await query({roadmap:'PDE',consumers:'1'});
+  assert.equal(expanded.contract,legacy.contract);
+  assert.deepEqual(expanded.author_counts,legacy.author_counts);
+  assert.deepEqual(expanded.data.map(r=>r.pr.number),[1,2,3,5]);
+  assert.deepEqual(expanded.data.map(r=>r.pr.consumer_roadmaps),[[],['PDE'],['PDE'],['PDE']]);
+  const prereq=expanded.data[1];
+  assert.deepEqual(prereq.pr.labels,[{name:'roadmap/Topology'}]);
+  assert.equal(prereq.pr.statusCheckRollup[0].state,'SUCCESS');
+  assert.equal(prereq.review.issue_complete,true);
+  assert.equal(prereq.review.meta.states.reuse,'blocking_request');
+  assert.ok(expanded.data.every(r=>!Object.hasOwn(r.pr,'body')));
+  assert.deepEqual((await query({roadmap:'PDE',numbers:'4',consumers:'1'})).data.map(r=>r.pr.number),[4]);
+  const algebra=await query({roadmap:'Algebra',consumers:'1'});
+  assert.deepEqual(algebra.data.map(r=>r.pr.number),[7]);
+  assert.deepEqual(algebra.data[0].pr.consumer_roadmaps,['Algebra']);
+  assert.equal(network,0);
+ }finally{await db.close();}
+});
+
 test('surveys expose exact-head webhook statuses without claiming full status or history coverage',async()=>{
  const {state,db,env}=await fixture();try{
   const sha='a'.repeat(40),other='b'.repeat(40),repo='org/repo';
