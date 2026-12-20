@@ -81,6 +81,8 @@ import sys
 
 from arxiv_categories import ARXIV_MATH, read_topic
 
+from tauceti_tools.roadmap_labels import label_key
+
 AREAS_DIR = "TauCetiRoadmap"
 COMPLETED_DIR = "Completed"
 UNSORTED = "Unsorted"
@@ -667,10 +669,17 @@ def fetch_prs(repo: str) -> list[dict]:
     return _normalize(raw)
 
 
-def area_of(pr: dict) -> str | None:
-    """The one roadmap a pull request advances, or None when it has no label or several."""
+def area_of(pr: dict, by_key: dict[str, str] | None = None) -> str | None:
+    """The one roadmap a pull request advances, or None when it has no label or several.
+
+    A roadmap name too long for a GitHub label is labelled by a shortened key
+    (tauceti_tools/roadmap_labels.py); `by_key` maps keys back to names.
+    """
     labs = [l for l in pr["labels"] if l.startswith(AREA_PREFIX) and l not in EXCLUDE]
-    return labs[0][len(AREA_PREFIX):] if len(labs) == 1 else None
+    if len(labs) != 1:
+        return None
+    key = labs[0][len(AREA_PREFIX):]
+    return (by_key or {}).get(key, key)
 
 
 def week_start(d: dt.date) -> dt.date:
@@ -688,6 +697,7 @@ def activity(prs: list[dict], cutoff: dt.datetime, weeks: int = WEEKS, known: se
     and why; a pull request is never assigned to a row by guesswork.
     """
     cutoff = cutoff.astimezone(dt.timezone.utc)
+    by_key = {label_key(name): name for name in known or ()}
     today = cutoff.date()
     recent_from = cutoff - dt.timedelta(days=RECENT_DAYS)
     week0 = week_start(today) - dt.timedelta(weeks=weeks - 1)
@@ -699,7 +709,7 @@ def activity(prs: list[dict], cutoff: dt.datetime, weeks: int = WEEKS, known: se
     for pr in prs:
         if pr.get("open"):
             glob["open"] += 1
-            area = area_of(pr)
+            area = area_of(pr, by_key)
             if area is not None and (known is None or area in known):
                 per[area]["open"] += 1
             continue
@@ -713,7 +723,7 @@ def activity(prs: list[dict], cutoff: dt.datetime, weeks: int = WEEKS, known: se
             glob["weekly"][wi] += 1
         if recent:
             glob["recent"] += 1
-        area = area_of(pr)
+        area = area_of(pr, by_key)
         if area is None:
             n = len([l for l in pr["labels"] if l.startswith(AREA_PREFIX) and l not in EXCLUDE])
             glob["unattributed"]["several_labels" if n > 1 else "no_label"] += 1

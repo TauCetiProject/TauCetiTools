@@ -10,6 +10,8 @@ import json
 import re
 from pathlib import Path
 
+from .roadmap_labels import label_key
+
 SPEC = json.loads(Path(__file__).with_name("survey_contract.json").read_text())
 CONTRACT = SPEC["id"]
 
@@ -35,6 +37,11 @@ def target_focuses(body):
 
 
 def roadmap_focuses(labels, targets=(), branch=""):
+    """A PR's roadmap focuses as label keys (`roadmap_labels.label_key`), None when unresolved.
+
+    A key is the area name itself unless the name is too long for a GitHub label, so compare a
+    roadmap name with these through `label_key(name)`, or use `in_scope`.
+    """
     labels = {label for label in labels if label.startswith("roadmap/")}
     areas = labels - {"roadmap/", "roadmap/none", "roadmap/Unknown"}
     if areas:
@@ -44,7 +51,7 @@ def roadmap_focuses(labels, targets=(), branch=""):
     if "roadmap/none" in labels:
         return set()
     if targets:
-        return set(targets)
+        return {label_key(target) for target in targets}
     return None if not labels and branch.startswith("roadmap/") else set()
 
 
@@ -55,8 +62,8 @@ def in_scope(labels, targets=(), branch="", roadmap="any", skip=()):
     if areas is None or not areas:
         return True
     if roadmap not in ("", "any", "auto"):
-        return roadmap in areas
-    return bool(areas - set(skip))
+        return label_key(roadmap) in areas
+    return bool(areas - {label_key(area) for area in skip})
 
 
 def _comment_id(comment):

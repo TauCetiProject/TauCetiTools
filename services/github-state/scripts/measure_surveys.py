@@ -19,6 +19,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from tauceti_tools.system import atomic
 from tauceti_tools.system import ensure_ssl_cert_file
+from tauceti_tools.roadmap_labels import area_label
 from tauceti_tools.survey_facts import summarize
 
 
@@ -100,7 +101,7 @@ def main():
             r["pr"]["number"]
             for r in rows
             if r["pr"]["number"] in samples
-            and any(label.get("name") == "roadmap/" + roadmap for label in r["pr"].get("labels", []))
+            and any(label.get("name") == area_label(roadmap) for label in r["pr"].get("labels", []))
         ]
         if assigned:
             preferred.extend([assigned[0], assigned[-1]])

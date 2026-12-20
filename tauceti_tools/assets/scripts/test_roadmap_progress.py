@@ -611,6 +611,20 @@ class Activity(unittest.TestCase):
         self.assertEqual(per["PDE"]["recent"], 2)
         self.assertEqual(per["PDE"]["last"], "2026-09-15T10:00:00Z")
 
+    def test_a_shortened_roadmap_label_counts_for_its_roadmap(self):
+        long = "PadicHodgeParametersInLocallyAnalyticRepresentations"
+        cutoff = dt.datetime(2026, 9, 17, 12, 0, tzinfo=UTC)
+        prs = [
+            {"number": 1, "merged_at": "2026-09-15T10:00:00Z",
+             "labels": ["roadmap/PadicHodgeParametersInLocallyAnal-bfc80791"]},
+            {"number": 2, "merged_at": None, "open": True,
+             "labels": ["roadmap/PadicHodgeParametersInLocallyAnal-bfc80791"]},
+        ]
+        _, glob, per = rp.activity(prs, cutoff, weeks=4, known={long, "PDE"})
+        self.assertEqual(set(per), {long})
+        self.assertEqual((per[long]["total"], per[long]["open"]), (1, 1))
+        self.assertEqual(glob["unattributed"]["unknown_area"], 0)
+
     def test_load_prs_accepts_every_shape_deduplicates_and_keeps_the_collection_time(self):
         with tempfile.TemporaryDirectory() as d:
             p = pathlib.Path(d) / "a.json"

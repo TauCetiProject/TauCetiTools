@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import Iterable
 
 from arxiv_categories import ARXIV_MATH, read_topic
+from tauceti_tools.roadmap_labels import area_label
 
 # Kept equal to pr_status.core.REVIEW_APP_LOGINS; this script does not import pr_status.
 REVIEW_APP_LOGINS = frozenset({"tauceti-review-poster[bot]"})
@@ -1411,8 +1412,8 @@ def roadmap_of(labels: Iterable[str]) -> str | None:
 
 
 def roadmap_categories(roadmap_dir: Path) -> dict[str, str]:
-    """`roadmap/<Area>` -> the arXiv category that roadmap declares in its `metadata.toml`
-    (`topic = "math.NT"`), for the roadmaps (directories with a README.md) under `TauCetiRoadmap/`
+    """A roadmap's label (`area_label`: `roadmap/<Area>`, shortened for a long name) -> the arXiv
+    category that roadmap declares in its `metadata.toml` (`topic = "math.NT"`), for the roadmaps (directories with a README.md) under `TauCetiRoadmap/`
     and `Completed/` of a TauCetiRoadmap checkout. Where a name is in both, the active roadmap
     decides, whatever its metadata says: an archived roadmap's category never stands in for an
     active one's, so an active roadmap with no file, an unreadable one or a value that is not an
@@ -1436,7 +1437,7 @@ def roadmap_categories(roadmap_dir: Path) -> dict[str, str]:
             decided.add(d.name)
             topic = read_topic(d)
             if topic is not None:
-                out[f"{ROADMAP_PREFIX}{d.name}"] = topic
+                out[area_label(d.name)] = topic
     return out
 
 

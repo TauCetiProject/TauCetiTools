@@ -6,7 +6,13 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tauceti_tools.roadmap_labels import area_label, label_key
 from tauceti_tools.survey_facts import in_scope, summarize, target_focuses
+
+# Longer than GitHub's label limit allows after `roadmap/`, so labelled by a hashed key.
+LONG = "PadicHodgeParametersInLocallyAnalyticRepresentations"
+KEY_SAMPLES = [LONG, "PDE", "A" * 42, "A" * 43, "QuantitativeOrbitMethodAndMicrolocalAnalysisOnLieGroups",
+               "Équations" * 6]
 
 
 def cases():
@@ -105,16 +111,18 @@ def cases():
                 ["roadmap/PDE", "roadmap/Unknown"],
                 ["roadmap/Unknown"],
                 ["roadmap/none"],
+                [area_label(LONG)],
+                [area_label(LONG), "roadmap/PDE"],
             ]
         )
-        body = "<!--tauceti-target:v1 " + json.dumps({"focus": rng.choice(["PDE", "Topology", "auto"])}) + "-->"
+        body = "<!--tauceti-target:v1 " + json.dumps({"focus": rng.choice(["PDE", "Topology", "auto", LONG])}) + "-->"
         row = {
             "labels": [{"name": label} for label in labels],
             "body": body,
             "headRefName": rng.choice(["roadmap/work", "feature"]),
         }
-        scope = rng.choice(["PDE", "Topology", "any"])
-        skip = rng.choice([[], ["PDE"]])
+        scope = rng.choice(["PDE", "Topology", "any", LONG])
+        skip = rng.choice([[], ["PDE"], [LONG]])
         expected = summarize(issues, reviews)
         if expected["contest"]:
             expected["contest"]["id"] = str(expected["contest"]["id"])
@@ -127,6 +135,7 @@ def cases():
                 "skip": skip,
                 "expected": expected,
                 "focuses": target_focuses(body),
+                "label_keys": {name: label_key(name) for name in KEY_SAMPLES},
                 "included": in_scope(labels, target_focuses(body), row["headRefName"], scope, skip),
             }
         )
