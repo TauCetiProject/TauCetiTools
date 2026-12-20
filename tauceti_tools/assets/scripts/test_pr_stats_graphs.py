@@ -1286,6 +1286,16 @@ class CategoryGroupingTest(unittest.TestCase):
         for name in ("Revived", "Rewritten", "Garbled"):
             self.assertNotIn(f"roadmap/{name}", stats.roadmap_categories(self.root))
 
+    def test_a_long_roadmap_s_category_is_keyed_by_its_shortened_label(self):
+        name = "PadicHodgeParametersInLocallyAnalyticRepresentations"
+        d = self.root / "TauCetiRoadmap" / name
+        d.mkdir()
+        (d / "README.md").write_text(f"# {name}\n")
+        (d / "metadata.toml").write_text('topic = "math.NT"\n')
+        categories = stats.roadmap_categories(self.root)
+        self.assertEqual(categories["roadmap/PadicHodgeParametersInLocallyAnal-bfc80791"], "math.NT")
+        self.assertNotIn(f"roadmap/{name}", categories)
+
     def test_no_checkout_means_no_categories(self):
         self.assertEqual(stats.roadmap_categories(self.root / "missing"), {})
 

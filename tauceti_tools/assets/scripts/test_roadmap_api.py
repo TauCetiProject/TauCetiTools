@@ -292,6 +292,38 @@ class Mutations(unittest.TestCase):
         self.api.request.assert_called_once_with("PATCH", "repos/o/r/labels/roadmap%2Fnone",
                                                  {"color": color, "description": desc})
 
+    def test_a_long_roadmap_gets_a_label_github_accepts_that_names_it(self):
+        long = "PadicHodgeParametersInLocallyAnalyticRepresentations"
+        body = f"Roadmap: {long}"
+        label = rl.classify("feat: x", body, ["TauCeti/Foo.lean"], {long, "PDE"})
+        self.assertLessEqual(len(label), 50)
+        self.assertEqual(label, "roadmap/PadicHodgeParametersInLocallyAnal-bfc80791")
+        self.api.request.side_effect = [ga.APIError("GET", "label", 404, {}), {}, {}]
+        rl.apply_label(self.api, "o/r", 1, label, {long, "PDE"}, info(labels=())["labels"])
+        created = self.api.request.call_args_list[1].args[2]
+        self.assertEqual(created["name"], label)
+        self.assertLessEqual(len(created["description"]), 100)
+        self.assertIn(long, created["description"])
+        # A name that already fits keeps its label and description.
+        self.assertEqual(rl.area_label("PDE"), "roadmap/PDE")
+        self.assertEqual(rl._label_meta("roadmap/PDE", {"PDE"})[1],
+                         "PR declares the PDE roadmap as its primary association")
+
+    def test_every_current_area_label_fits_and_a_shared_label_stops_the_run(self):
+        names = ["QuantitativeOrbitMethodAndMicrolocalAnalysisOnLieGroups",
+                 "CompletedCohomologyAndLocalGlobalCompatibility",
+                 "CompletedCohomologyAndLocalGlobalCompatibilityPartII"]
+        labels = {rl.area_label(name) for name in names}
+        self.assertEqual(len(labels), len(names))
+        self.assertTrue(all(len(label) <= 50 for label in labels))
+        with tempfile.TemporaryDirectory() as root:
+            for name in ("Widgets", "widgets"):
+                (Path(root) / name).mkdir()
+                (Path(root) / name / "README.md").write_text("x")
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(rl.main(["--roadmap-dir", root, "--pr", "1"]), 2)
+            self.assertIn("would share the label", err.getvalue())
+
     def test_structure_reuses_snapshot_and_skips_identical_comment(self):
         snapshot = {"info": info(), "files": FILES}
         findings = {"TauCeti/FooBar.lean": sn.candidates_for("TauCeti/FooBar.lean", {"TauCeti/Foo.lean"})}

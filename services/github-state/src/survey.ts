@@ -29,19 +29,32 @@ export function consumerRoadmaps(body:string): string[] {
   }
   return [...areas].sort();
 }
+// tauceti_tools/roadmap_labels.py: a roadmap name over 42 characters labels as its first 33,
+// '-', and 8 hex digits of the 32-bit FNV-1a hash of its UTF-8 bytes, within GitHub's 50.
+export function roadmapLabelKey(area:string): string {
+  const chars=Array.from(area);
+  if(chars.length<=42) return area;
+  let hash=0x811c9dc5;
+  for(const byte of new TextEncoder().encode(area)) hash=Math.imul(hash^byte,0x01000193)>>>0;
+  return chars.slice(0,33).join('')+'-'+hash.toString(16).padStart(8,'0');
+}
+// Focuses are label keys; compare a roadmap name through roadmapLabelKey.
 export function roadmapFocuses(labels:string[],targets:string[]=[],branch=''): string[] | null {
   const marked=labels.filter(l=>l.startsWith('roadmap/')),areas=marked.filter(l=>!['roadmap/','roadmap/none','roadmap/Unknown'].includes(l));
   if(areas.length) return [...new Set(areas.map(l=>l.slice(8)))];
   if(marked.includes('roadmap/Unknown')) return null;
   if(marked.includes('roadmap/none')) return [];
-  if(targets.length) return targets;
+  if(targets.length) return [...new Set(targets.map(roadmapLabelKey))];
   return !marked.length && branch.startsWith('roadmap/')?null:[];
 }
 export function inScope(row:any,roadmap='any',skip:string[]=[],includeConsumers=false): boolean {
   const areas=roadmapFocuses((row.labels || []).map((l:any)=>l.name),row.target_focuses || targetFocuses(row.body),row.headRefName);
   if(!areas?.length) return true;
-  if(['','any','auto'].includes(roadmap))return areas.some(a=>!skip.includes(a));
-  return areas.includes(roadmap) || includeConsumers && (row.consumer_roadmaps ?? consumerRoadmaps(row.body)).includes(roadmap);
+  if(['','any','auto'].includes(roadmap)) {
+    const skipped=skip.map(roadmapLabelKey);
+    return areas.some(a=>!skipped.includes(a));
+  }
+  return areas.includes(roadmapLabelKey(roadmap)) || includeConsumers && (row.consumer_roadmaps ?? consumerRoadmaps(row.body)).includes(roadmap);
 }
 export function compactMeta(value:any): any {
   if(!object(value) || value.mode==='init') return null;

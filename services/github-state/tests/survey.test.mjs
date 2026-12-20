@@ -13,6 +13,7 @@ test('Python fallback and TypeScript projection agree on 240 changing histories 
   assert.deepEqual(facts.summarize(c.issues,c.reviews),c.expected);
   assert.deepEqual(facts.targetFocuses(c.row.body),c.focuses);
   assert.equal(facts.inScope(c.row,c.scope,c.skip),c.included);
+  for(const [name,key] of Object.entries(c.label_keys)) assert.equal(facts.roadmapLabelKey(name),key);
  }
 });
 

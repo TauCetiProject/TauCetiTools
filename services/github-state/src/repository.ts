@@ -8,7 +8,7 @@ import { batchLimit } from './catalog';
 import { Lane, LANES, laneAt, settings } from './reconciliation';
 import { RepairCoordinator, RepairGroup, RepairIdentity, RepairQuantum, RepairEffect, repairPath } from './repair_coordinator';
 import { repairHop, RepairTransportTimeout, REPAIR_HOP_MS } from './repair_io';
-import { SURVEY_CONTRACT, SURVEY_INDEX_VERSION, compactPR, issueFragment, reviewFragment, summarizeFragments, inScope, roadmapFocuses } from './survey';
+import { SURVEY_CONTRACT, SURVEY_INDEX_VERSION, compactPR, issueFragment, reviewFragment, summarizeFragments, inScope, roadmapFocuses, roadmapLabelKey } from './survey';
 import { readPromotionReceipts } from './activity_landings';
 import { scoreboardRounds } from './activity_reviews';
 import { queueMetrics } from './queue_monitoring';
@@ -905,13 +905,13 @@ export class RepositoryState extends DurableObject<Env> {
       ?`CASE WHEN s.data LIKE '%"consumer!_roadmaps":[%' ESCAPE '!' THEN s.data ELSE r.data END`
       :'COALESCE(s.data,r.data)';
     const rows=await this.scanRows(`SELECT ${data} data FROM members m ${collectionJoin(this.store)} resources r ON r.kind='pr' AND r.id=m.id LEFT JOIN survey_inventory s ON s.number=r.id WHERE m.collection=? AND r.tombstone=0 ORDER BY CAST(r.id AS INTEGER),r.id`,queryKey(inventory));
-    const author_counts:Record<string,number>={};
+    const author_counts:Record<string,number>={},skippedKeys=skip.map(roadmapLabelKey);
     const selected=[];
     for await(const stored of this.decodeRows(rows)) {
       const row=compactPR(stored);
       if(row.state && row.state!=='OPEN')continue;
       const areas=roadmapFocuses((row.labels || []).map((label:any)=>label.name),row.target_focuses,row.headRefName);
-      if(!row.isDraft && (areas===null || areas.some(area=>!skip.includes(area)))) {
+      if(!row.isDraft && (areas===null || areas.some(area=>!skippedKeys.includes(area)))) {
         const author=row.author?.login || '';author_counts[author]=(author_counts[author] || 0)+1;
       }
       if(numbers?numbers.has(String(row.number)):inScope(row,scope,skip,includeConsumers))selected.push(row);
