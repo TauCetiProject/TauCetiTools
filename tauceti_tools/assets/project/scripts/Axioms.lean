@@ -289,11 +289,17 @@ structure NameScan where
   parents : Std.HashSet Name := {}
   /-- Alternative counts of matchers that are local or the parent of a local name. -/
   matchers : NameMap Nat := {}
-  /-- The clique (`declNames`) of each well-founded or structural recursive definition that is
-  local or the parent of a local name, from `WF.eqnInfoExt` and `Structural.eqnInfoExt`. -/
-  recursive : NameMap (Array Name) := {}
-  /-- Sparse `casesOn` auxiliaries that are local or the parent of a local name. -/
-  sparseCasesOn : NameSet := {}
+  /-- For each well-founded recursive definition that is local or the parent of a local name,
+  the module whose `WF.eqnInfoExt` entry describes it and the entry's clique (`declNames`).
+  Only an entry from the module that declares the definition is kept, as Lean's lookup does. -/
+  wfInfo : NameMap (Name × Array Name) := {}
+  /-- The same from `Structural.eqnInfoExt`. -/
+  structuralInfo : NameMap (Name × Array Name) := {}
+  /-- Sparse `casesOn` auxiliaries that are local or the parent of a local name, with the
+  declaring module whose sparse `casesOn` info entry describes them. -/
+  sparseCasesOn : NameMap Name := {}
+  /-- Every name in `collisions`. -/
+  colliding : NameSet := {}
   /-- Each colliding name with its earlier and later owner. -/
   collisions : Array (Name × Name × Name) := #[]
 
@@ -345,10 +351,16 @@ def scanModule (mod : Name) (localModule : Bool) (parts : Array (ModuleData × C
     if !localModule && !scan.owners.contains name && !scan.parents.contains name then continue
     let (name, names) := (ownName name).run scan.ownedNames
     scan := { scan with ownedNames := names }
-    if localModule then scan := { scan with parents := scan.parents.insert name.getPrefix }
+    if localModule then
+      scan := { scan with parents := scan.parents.insert name.getPrefix }
+      -- `f._unary.induct` is judged by `f.induct`, so `f` is a parent too.
+      if let .str (.str f packed) "induct" := name then
+        if packed == "_unary" || packed == "_mutual" then
+          scan := { scan with parents := scan.parents.insert f }
     if let some previous := scan.owners[name]? then
       if previous.module != mod && (localModule || previous.localModule) then
-        scan := { scan with collisions := scan.collisions.push (name, previous.module, mod) }
+        scan := { scan with collisions := scan.collisions.push (name, previous.module, mod),
+                            colliding := scan.colliding.insert name }
       if previous.localModule && !localModule then continue
     scan := { scan with owners := scan.owners.insert name {
       module := mod, localModule,
@@ -360,21 +372,26 @@ def scanModule (mod : Name) (localModule : Bool) (parts : Array (ModuleData × C
     let (name, names) := (ownName entry.name).run scan.ownedNames
     scan := { scan with ownedNames := names,
                         matchers := scan.matchers.insert name entry.info.numAlts }
+  -- Keep an entry only when this module declares the constant it describes (it owns it now).
+  let declaredHere (entryName : Name) : Bool :=
+    (localModule || scan.parents.contains entryName) &&
+      (scan.owners[entryName]?.map (·.module)) == some mod
   for (entryName, info) in moduleEntries Elab.WF.eqnInfoExt.toPersistentEnvExtension data do
-    if !localModule && !scan.parents.contains entryName then continue
+    if !declaredHere entryName then continue
     let (name, names) := (ownName entryName).run scan.ownedNames
     let (declNames, names) := (info.declNames.mapM ownName).run names
-    scan := { scan with ownedNames := names, recursive := scan.recursive.insert name declNames }
+    scan := { scan with ownedNames := names, wfInfo := scan.wfInfo.insert name (mod, declNames) }
   for (entryName, info) in moduleEntries Elab.Structural.eqnInfoExt.toPersistentEnvExtension data do
-    if !localModule && !scan.parents.contains entryName then continue
+    if !declaredHere entryName then continue
     let (name, names) := (ownName entryName).run scan.ownedNames
     let (declNames, names) := (info.declNames.mapM ownName).run names
-    scan := { scan with ownedNames := names, recursive := scan.recursive.insert name declNames }
+    scan := { scan with ownedNames := names,
+                        structuralInfo := scan.structuralInfo.insert name (mod, declNames) }
   for (entryName, _) in moduleEntriesNamed (Name × Meta.SparseCasesOnInfo)
       sparseCasesOnInfoExtName data do
-    if !localModule && !scan.parents.contains entryName then continue
+    if !declaredHere entryName then continue
     let (name, names) := (ownName entryName).run scan.ownedNames
-    scan := { scan with ownedNames := names, sparseCasesOn := scan.sparseCasesOn.insert name }
+    scan := { scan with ownedNames := names, sparseCasesOn := scan.sparseCasesOn.insert name mod }
   for (name, _) in moduleEntries declRangeExt.toPersistentEnvExtension data do
     if !localModule && !scan.owners.contains name then continue
     let (name, names) := (ownName name).run scan.ownedNames
@@ -407,12 +424,33 @@ copy; each mirrors the reserved-name predicate the import checker applies:
 - `f.induct` and `f.induct_unfolding` for a safe well-founded or structural recursive `f`, and
   `f.mutual_induct` and `f.mutual_induct_unfolding` when `f` heads a mutual clique
   (`Lean.Meta.Tactic.FunInd.isFunInductName`);
-- `f._unary.induct` and `f._mutual.induct` when `f.induct` is one of these (`isFunIndPackedAux`). -/
-partial def commonReservedName (scan : NameScan) (name : Name) : Bool := Id.run do
+- `f._unary.induct` and `f._mutual.induct` when `f.induct` is one of these (`isFunIndPackedAux`).
+
+Metadata about `parent` counts only when `parent` does not itself collide and the entry comes from
+the module that declares it. -/
+def commonReservedName (scan : NameScan) (name : Name) : Bool := Id.run do
   if isMatchCongrEqn scan.matchers name then return true
+  -- Lean.Meta.Tactic.FunInd.isFunInductName, with the entries read from the scan.
+  let funInduct (parent : Name) (suffix : String) : Bool := Id.run do
+    if scan.colliding.contains parent then return false
+    let some info := scan.owners[parent]? | return false
+    unless info.safeDefinition do return false
+    let fromOwner (entry : Option (Name × Array Name)) : Option (Array Name) :=
+      match entry with
+      | some (mod, declNames) => if mod == info.module then some declNames else none
+      | none => none
+    let wf := fromOwner (scan.wfInfo.find? parent)
+    let structural := fromOwner (scan.structuralInfo.find? parent)
+    if suffix == "induct" || suffix == "induct_unfolding" then
+      return wf.isSome || structural.isSome
+    if suffix == "mutual_induct" || suffix == "mutual_induct_unfolding" then
+      if let some declNames := wf then
+        if declNames.size > 1 then return declNames[0]! == parent
+      if let some declNames := structural then
+        if declNames.size > 1 then return declNames[0]! == parent
+    return false
   if let .str (.str f packed) "induct" := name then
-    if packed == "_unary" || packed == "_mutual" then
-      return commonReservedName scan (.str f "induct")
+    if packed == "_unary" || packed == "_mutual" then return funInduct f "induct"
   let .str parent suffix := name | return false
   let some info := scan.owners[parent]? | return false
   if Meta.isHCongrReservedNameSuffix suffix || suffix == Meta.congrSimpSuffix then return true
@@ -420,13 +458,9 @@ partial def commonReservedName (scan : NameScan) (name : Name) : Bool := Id.run 
     let .str _ base := parent.eraseMacroScopes | return false
     return !base.startsWith "match_"
   if suffix == "hinj" then return info.constructor
-  if suffix == "else_eq" then return scan.sparseCasesOn.contains parent
-  if suffix == "induct" || suffix == "induct_unfolding" then
-    return info.safeDefinition && scan.recursive.contains parent
-  if suffix == "mutual_induct" || suffix == "mutual_induct_unfolding" then
-    let some declNames := scan.recursive.find? parent | return false
-    return info.safeDefinition && declNames.size > 1 && declNames[0]! == parent
-  return false
+  if suffix == "else_eq" then
+    return !scan.colliding.contains parent && scan.sparseCasesOn.find? parent == some info.module
+  return funInduct parent suffix
 
 /-- Scan the metadata of `modules` and their transitive imports without importing them. -/
 def scanAll (modules : Array Name) : IO NameScan := do

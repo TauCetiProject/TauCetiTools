@@ -192,14 +192,15 @@ class DuplicateDeclarationsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("phase audit-import", result.stdout)
 
-    def test_user_theorem_named_like_constructor_injectivity_is_not_exempt(self):
+    def test_user_hinj_theorem_on_a_non_constructor_is_not_exempt(self):
+        # Lean reserves `C.hinj` only for constructors, so this is a user declaration.
         self.assert_collision(self.fixture({
             "TauCeti.Base": "module\npublic structure P where\n  x : Nat\n  y : Nat\n",
             "TauCeti.A": "module\npublic import TauCeti.Base\n"
-                         "public theorem P.mk.hinj' : True := True.intro\n",
+                         "public theorem P.hinj : True := True.intro\n",
             "TauCeti.B": "module\npublic import TauCeti.Base\n"
-                         "public theorem P.mk.hinj' : True := True.intro\n",
-        }), "P.mk.hinj'")
+                         "public theorem P.hinj : True := True.intro\n",
+        }), "P.hinj")
 
     def test_user_theorem_named_like_a_packed_induction_auxiliary_is_not_exempt(self):
         self.assert_collision(self.fixture({
