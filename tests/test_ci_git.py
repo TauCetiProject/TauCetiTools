@@ -138,7 +138,87 @@ class CiGitTests(unittest.TestCase):
         self.assertEqual(len(backoffs), 1)
         self.assertTrue(10 <= backoffs[0] <= 20)
         written = "".join(call.args[0] for call in stderr.write.call_args_list)
-        self.assertIn("fetch attempt 1/3 exceeded its 120-second deadline; retrying", written)
+        self.assertIn("fetch attempt 1/3 exceeded its 600-second deadline; retrying", written)
+
+    def test_identity_fetch_attempts_get_the_source_fetch_deadline(self):
+        # A slow link moves the commit history in minutes; a two-minute attempt restarted it from nothing.
+        real = ci_git.run_process_group
+        timeouts = []
+
+        def record(command, env, timeout):
+            timeouts.append(timeout)
+            return real(command, env, timeout)
+
+        with patch.object(ci_git, "run_process_group", side_effect=record):
+            self.resolve(head_repository="Fork/Repo", head=self.base)
+        self.assertEqual(timeouts, [ci_git.FETCH_TIMEOUT, ci_git.FETCH_TIMEOUT])
+        self.assertEqual(ci_git.FETCH_TIMEOUT, 600)
+
+    def test_resolve_exits_transient_only_when_git_failed(self):
+        def exit_code(error):
+            argv = ["ci_git.py", "resolve", "--repository", "Owner/Repo", "--head-repository", "Owner/Repo",
+                    "--head", self.head, "--base-ref", "main", "--store", str(self.root / "cli.git")]
+            with patch.object(ci_git, "resolve", side_effect=error), patch.object(sys, "argv", argv), \
+                    patch("sys.stderr"), self.assertRaises(SystemExit) as stopped:
+                ci_git.main()
+            return stopped.exception.code
+
+        def exhausted(error):
+            error.transfer_exhausted = True
+            return error
+
+        self.assertEqual(exit_code(exhausted(subprocess.TimeoutExpired(["git", "fetch"], 600))), ci_git.TRANSIENT_EXIT)
+        self.assertEqual(exit_code(exhausted(subprocess.CalledProcessError(128, ["git", "fetch"]))), ci_git.TRANSIENT_EXIT)
+        # A local Git failure, such as merge-base on unrelated histories, is not a transfer to retry.
+        self.assertEqual(exit_code(subprocess.CalledProcessError(1, ["git", "merge-base"])), 1)
+        self.assertEqual(exit_code(ValueError("candidate ref differs from this dispatch")), 1)
+        self.assertEqual(ci_git.TRANSIENT_EXIT, 75)
+
+    def test_an_exhausted_identity_fetch_is_marked_as_a_transfer(self):
+        def stall(command, env, timeout):
+            raise subprocess.TimeoutExpired(command, timeout)
+
+        with patch.object(ci_git, "run_process_group", side_effect=stall), patch.object(ci_git.time, "sleep"), \
+                patch("sys.stderr"), self.assertRaises(subprocess.TimeoutExpired) as raised:
+            self.resolve()
+        self.assertTrue(raised.exception.transfer_exhausted)
+
+    def test_resolve_stops_the_transfer_when_the_job_is_cancelled(self):
+        # SIGTERM reaches the resolver, not Git's own session; it must stop the transfer and exit.
+        marker = self.root / "child.pid"
+        script = ("import subprocess, sys\n"
+                  "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                  f"open({str(marker)!r}, 'w').write(str(child.pid))\n"
+                  "child.wait()\n")
+        driver = (f"import sys, subprocess\nsys.path.insert(0, {str(SCRIPT.parent)!r})\nimport ci_git\n"
+                  "def slow(self, url, refs, attempts=3):\n"
+                  f"    ci_git.run_process_group([sys.executable, '-c', {script!r}], dict(__import__('os').environ), 600)\n"
+                  "ci_git.Git.fetch = slow\n"
+                  "ci_git.main()\n")
+        process = subprocess.Popen([sys.executable, "-c", driver, "resolve", "--repository", "Owner/Repo",
+                                    "--head-repository", "Owner/Repo", "--head", self.head, "--base-ref", "main",
+                                    "--store", str(self.root / "cancel.git")],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(100):
+            if marker.exists() and marker.read_text():
+                break
+            time.sleep(0.1)
+        else:
+            process.kill()
+            self.fail("the transfer never started")
+        process.terminate()
+        self.assertEqual(process.wait(timeout=30), 128 + 15)
+        child = int(marker.read_text())
+        for _ in range(100):
+            try:
+                os.kill(child, 0)
+                if Path(f"/proc/{child}/stat").read_text().split(")")[-1].split()[0] == "Z":
+                    break
+            except (ProcessLookupError, FileNotFoundError):
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("the transfer outlived the cancelled resolver")
 
     def test_identity_fetch_fails_closed_after_three_attempts(self):
         def stall(command, env, timeout):

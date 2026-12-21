@@ -242,6 +242,9 @@ HOSTED_TIMEOUT_DESCRIPTION = self_tested_route.HOSTED_TIMEOUT_DESCRIPTION
 # The `build` description PR CI posts when a runner setup step failed before the build (pr-build.yml),
 # handled the same way.
 SETUP_DESCRIPTION = self_tested_route.SETUP_DESCRIPTION
+# The `build` description PR CI posts when Git could not fetch the candidate's identity or source
+# history on any attempt (pr-build.yml), handled the same way.
+GIT_FETCH_DESCRIPTION = self_tested_route.GIT_FETCH_DESCRIPTION
 INFRASTRUCTURE_DESCRIPTIONS = self_tested_route.INFRASTRUCTURE_DESCRIPTIONS
 # How far back the hourly pass lists cancelled runs. Every interruption is seen by many passes
 # within it; the report's memory keeps what an earlier pass learned about a head after that.
@@ -380,8 +383,8 @@ def cut_off_build(pull):
 
 def infrastructure_build(pull):
     """Whether the head's failing `build` status is PR CI's report of a build failed only on
-    infrastructure: the CI host ran out of threads, a hosted build ran past its time limit, or a
-    runner setup step failed."""
+    infrastructure: the CI host ran out of threads, a hosted build ran past its time limit, a
+    runner setup step failed, or a Git fetch from the forge failed."""
     row = build_status(pull["commits"]["nodes"][-1]["commit"]) or {}
     return row.get("state", "").lower() == "failure" and (row.get("description") or "").startswith(INFRASTRUCTURE_DESCRIPTIONS)
 

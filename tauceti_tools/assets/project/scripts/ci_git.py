@@ -25,10 +25,20 @@ import time
 
 PINS = ("lake-manifest.json", "lean-toolchain")
 GIT_TIMEOUT = 120
-# An identity fetch normally takes seconds, but a host's connection to GitHub can
-# stall with no output. Retry such a transfer like actions/checkout does: three
-# tries with 10-20 seconds of jitter, each with its own deadline.
+# An identity fetch carries every commit of the base branch (about 160 MiB of
+# commits in TauCeti at the end of 2026, growing with history). That takes seconds
+# on a well-connected host, but minutes on a contributed host with a slower link
+# to GitHub, and an attempt stopped at its deadline restarts from nothing. Give
+# each attempt the same ten minutes as ci_checkout.py's source fetch, and retry a
+# failed or stalled transfer like actions/checkout does: three tries with 10-20
+# seconds of jitter.
+FETCH_TIMEOUT = 600
 FETCH_ATTEMPTS = 3
+# `resolve` exits with this code (EX_TEMPFAIL) only when a fetch failed or ran
+# past its deadline on every attempt, so the workflow can report infrastructure
+# rather than a verdict. A rejected identity (a moved head, a diverged staging
+# ref, no single merge base) or a local Git failure still exits 1.
+TRANSIENT_EXIT = 75
 
 
 def sha(value):
@@ -167,12 +177,14 @@ class Git:
                                   url, *(f"+{source}:{destination}" for source, destination in references)]
         for attempt in range(1, attempts + 1):
             try:
-                return run_process_group(command, self.env, GIT_TIMEOUT)
+                return run_process_group(command, self.env, FETCH_TIMEOUT)
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
                 if attempt == attempts:
+                    # Only an exhausted transfer is retryable infrastructure (TRANSIENT_EXIT).
+                    error.transfer_exhausted = True
                     raise
                 # Never replay remote stderr: it could contain credentials.
-                reason = (f"exceeded its {GIT_TIMEOUT}-second deadline" if isinstance(error, subprocess.TimeoutExpired)
+                reason = (f"exceeded its {FETCH_TIMEOUT}-second deadline" if isinstance(error, subprocess.TimeoutExpired)
                           else f"exited {error.returncode}")
                 print(f"ci-git: fetch attempt {attempt}/{attempts} {reason}; retrying", file=sys.stderr, flush=True)
                 time.sleep(random.randint(10, 20))
@@ -839,6 +851,14 @@ def main():
     scope = commands.add_parser("scope", help="print changed paths (one per line on stdin) needing a human merge")
     scope.add_argument("--lean-root", default="TauCeti")
     args = parser.parse_args()
+    if args.command == "resolve":
+        # A cancelled job signals this process, not the detached Git process group: turn SIGTERM
+        # into SystemExit so run_process_group stops the transfer before Python exits.
+        def cancel(signum, _frame):
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            raise SystemExit(128 + signum)
+
+        signal.signal(signal.SIGTERM, cancel)
     try:
         if args.command == "resolve":
             repository, head_repository, credential = cli_source_repositories(
@@ -868,9 +888,10 @@ def main():
     except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         # Do not print network stderr or the environment: either could contain
         # credentials. Local identity diagnostics above are safe and actionable.
-        diagnostic = (f"Git operation exceeded its {GIT_TIMEOUT}-second deadline" if isinstance(error, subprocess.TimeoutExpired)
+        transient = getattr(error, "transfer_exhausted", False)
+        diagnostic = (f"Git operation exceeded its {error.timeout:g}-second deadline" if isinstance(error, subprocess.TimeoutExpired)
                       else f"Git operation exited {error.returncode}" if isinstance(error, subprocess.CalledProcessError) else str(error))
-        parser.exit(1, f"ci-git: {diagnostic}\n")
+        parser.exit(TRANSIENT_EXIT if args.command == "resolve" and transient else 1, f"ci-git: {diagnostic}\n")
 
 
 if __name__ == "__main__":

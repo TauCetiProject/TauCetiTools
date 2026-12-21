@@ -40,8 +40,12 @@ HOSTED_TIMEOUT_DESCRIPTION = "infrastructure failure: the build ran past the hos
 # PR CI's `build` description for a build never started because a runner setup step (elan,
 # bubblewrap, toolchain or cache download) failed (pr-build.yml): infrastructure, retried once.
 SETUP_DESCRIPTION = "infrastructure failure: a runner setup step failed; CI recovery retries once"
+# PR CI's `build` description for a build never started because Git could not fetch the candidate's
+# identity or source history from the forge on any attempt (pr-build.yml, ci_git.py, ci_checkout.py):
+# infrastructure, retried once.
+GIT_FETCH_DESCRIPTION = "infrastructure failure: a Git fetch from the forge failed; CI recovery retries once"
 # Every infrastructure failure that is owed one retry and is not a verdict on the head.
-INFRASTRUCTURE_DESCRIPTIONS = (THREADS_DESCRIPTION, HOSTED_TIMEOUT_DESCRIPTION, SETUP_DESCRIPTION)
+INFRASTRUCTURE_DESCRIPTIONS = (THREADS_DESCRIPTION, HOSTED_TIMEOUT_DESCRIPTION, SETUP_DESCRIPTION, GIT_FETCH_DESCRIPTION)
 
 
 def context(number):
@@ -80,9 +84,10 @@ def red_build(state, description=""):
 
     Such a build removes the label from that head's PR, whoever the author: the label
     skips PR CI, it does not overrule PR CI that ran and failed. A cut-off build (cancelled
-    before it recorded its tested head, or while it was building), or one that failed only because the CI host ran out of threads, a hosted build ran past its time
-    limit or a runner setup step failed, is infrastructure, not a verdict, and leaves the label
-    in place.
+    before it recorded its tested head, or while it was building), or one that failed only
+    because the CI host ran out of threads, a hosted build ran past its time limit, a runner
+    setup step failed or a Git fetch failed, is infrastructure, not a verdict, and leaves the
+    label in place.
     """
     return (str(state or "").lower() in {"failure", "error"}
             and not str(description or "").startswith((*CUT_OFF_DESCRIPTIONS, *INFRASTRUCTURE_DESCRIPTIONS)))
