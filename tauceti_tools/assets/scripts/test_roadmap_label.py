@@ -208,6 +208,16 @@ def run_unit() -> int:
     assert rl.label_problems({"A": "x" * rl.MAX_SLUG}) == {}
     assert rl.label_problems({"A": "x" * (rl.MAX_SLUG + 1)}).keys() == {"A"}
     assert len(rl.area_label("x" * rl.MAX_SLUG)) == rl.MAX_LABEL == 50
+    # A rejected slug never classifies as a label, least of all as roadmap/none or roadmap/Unknown.
+    for reserved in ("none", "Unknown", "NONE"):
+        areas = {"Algebra": reserved, "PDE": "PDE"}
+        for body in ("Roadmap: Algebra", "Roadmap: Algebra\nConsumer roadmap: PDE"):
+            assert rl.classify("", body, TC, areas) == rl.UNUSABLE_PREFIX + "Algebra", (reserved, body)
+        assert rl.classify("", "Roadmap: PDE", TC, areas) == "roadmap/PDE"
+        # The same holds when the area comes from a citation or a target marker.
+        for body in ("It advances TauCetiRoadmap/Algebra/README.md.",
+                     '<!--tauceti-target:v1 {"focus":"Algebra","id":"x"}-->'):
+            assert rl.classify("", body, TC, areas) == rl.UNUSABLE_PREFIX + "Algebra", (reserved, body)
 
     print(f"\n{len(CASES) - fails}/{len(CASES)} classifier cases passed")
     return 1 if fails else 0

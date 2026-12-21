@@ -33,7 +33,8 @@ of its `metadata.toml` and otherwise the roadmap's directory name. The
 ``Roadmap:`` line keeps naming the directory; only the label is shortened, and
 the label description names the full roadmap. A slug that cannot make a valid
 label is reported (`label_problems`) and its PRs are left unlabelled rather than
-failing every run.
+failing every run: `classify` returns `UNUSABLE_PREFIX` + the roadmap name for
+them, which is not a label, so `apply_label` neither adds nor removes anything.
 File paths and conventional-commit titles are deliberately not used as roadmap
 evidence.
 
@@ -78,6 +79,9 @@ from github_api import APIError, Deferred, GitHub, history_snapshots, pr_snapsho
 
 NONE_LABEL = "roadmap/none"
 UNKNOWN_LABEL = "roadmap/Unknown"
+# `classify`'s result for a roadmap whose slug `label_problems` rejects. It lacks the `roadmap/`
+# prefix, so it can never equal a label (a slug `none` would otherwise read as `NONE_LABEL`).
+UNUSABLE_PREFIX = "unusable-slug:"
 
 
 # GitHub's limit on a label name, and the slug length that `roadmap/` leaves.
@@ -107,6 +111,13 @@ _ALLOWED_PATH = re.compile(r"^(?:TauCeti/|TauCeti\.lean$|lake-manifest\.json$|le
 
 _PINS = {"lake-manifest.json", "lean-toolchain"}
 _TARGET_MARKER = re.compile(r"<!--tauceti-target:v1 (\{[^}]*\})-->")
+
+
+def _target_label(area: str, areas) -> str:
+    """`area_label`, or `UNUSABLE_PREFIX` + ``area`` when the area's slug cannot make a label."""
+    if isinstance(areas, dict) and area in label_problems(areas):
+        return UNUSABLE_PREFIX + area
+    return area_label(area, areas)
 
 
 def is_infra(files: list[str]) -> bool:
@@ -235,9 +246,9 @@ def classify(title: str, body: str, files: list[str], areas: set[str]) -> str:
         if declared == "none":
             return NONE_LABEL if not indirect else UNKNOWN_LABEL
         indirect -= parse_consumer_areas(body, areas)
-        return area_label(declared, areas) if indirect <= {declared} else UNKNOWN_LABEL
+        return _target_label(declared, areas) if indirect <= {declared} else UNKNOWN_LABEL
 
-    return area_label(next(iter(indirect)), areas) if len(indirect) == 1 else UNKNOWN_LABEL
+    return _target_label(next(iter(indirect)), areas) if len(indirect) == 1 else UNKNOWN_LABEL
 
 
 # --- roadmap area discovery ------------------------------------------------
@@ -377,10 +388,11 @@ NUDGE_BODY = (
 def apply_label(api: GitHub, repo: str, pr: int, target: str, areas: set[str] | dict[str, str], current) -> None:
     """Change only roadmap labels; preserve every unrelated label."""
     bad = label_problems(areas) if isinstance(areas, dict) else {}
-    if target not in {NONE_LABEL, UNKNOWN_LABEL} and (
-            len(target) > MAX_LABEL or target in {area_label(a, areas) for a in bad}):
-        # label_problems has reported this roadmap's slug; leave the PR for the fix.
-        print(f"::warning::PR #{pr}: {target} is not a usable label; not labelled")
+    if not target.startswith("roadmap/") or len(target) > MAX_LABEL or (
+            target not in {NONE_LABEL, UNKNOWN_LABEL} and target in {area_label(a, areas) for a in bad}):
+        # label_problems has reported this roadmap's slug (`classify` returns UNUSABLE_PREFIX +
+        # its name): leave every label on the PR as it is until the slug is fixed.
+        print(f"::warning::PR #{pr}: {target} is not a usable label; labels left unchanged")
         api.skip_write("roadmap-label")
         return
     have = {item["name"] for item in current}
@@ -493,6 +505,8 @@ class RecoveryState:
             return False
         if record["attempts"]:
             return True  # Retry even when a previous successful window has passed it.
+        if record["label"].startswith(UNUSABLE_PREFIX):
+            return False  # Labels were left alone on purpose; a fixed slug changes `key` instead.
         current = {item["name"] for item in info["labels"] if item["name"].startswith("roadmap/")}
         return current != {record["label"]}  # A changed roadmap label must self-heal too.
 
@@ -713,7 +727,8 @@ def main(argv: list[str] | None = None) -> int:
                     label = run_pr(api, args, areas, pr, snapshot=snapshot,
                                    preserve_labels=bool(current and not args.allow_relabel))
                     tally[label] += 1
-                    if args.apply and current != {label} and current and not args.allow_relabel:
+                    if (args.apply and current != {label} and current and not args.allow_relabel
+                            and label.startswith("roadmap/")):
                         print(f"PR #{pr}: preserving {sorted(current)}; pass --allow-relabel to change it", file=sys.stderr)
                 except Deferred:
                     raise

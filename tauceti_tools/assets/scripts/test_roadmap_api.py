@@ -249,6 +249,17 @@ class Mutations(unittest.TestCase):
                                 ("POST", "repos/o/r/issues/1/labels", {"labels": ["roadmap/PDE"]}),
                                 ("DELETE", "repos/o/r/issues/1/labels/roadmap%2Fnone")])
 
+    def test_rejected_slug_is_never_applied_and_keeps_the_current_label(self):
+        for slug in ("none", "Unknown", "x" * (rl.MAX_SLUG + 1), "Bad_Slug", "pde"):
+            self.api.reset_mock()
+            areas = {"Algebra": slug, "PDE": "PDE"}
+            target = rl.classify("", "Roadmap: Algebra", ["TauCeti/Algebra/Foo.lean"], areas)
+            self.assertEqual(target, rl.UNUSABLE_PREFIX + "Algebra")
+            with contextlib.redirect_stdout(io.StringIO()):
+                rl.apply_label(self.api, "o/r", 1, target, areas, info(labels=("roadmap/Algebra", "ready"))["labels"])
+            self.api.request.assert_not_called()
+            self.api.skip_write.assert_called_once_with("roadmap-label")
+
     def test_only_missing_labels_are_created_and_cached(self):
         self.api.request.side_effect = [ga.APIError("GET", "label", 404, {}), {}]
         for _ in range(2):
@@ -529,6 +540,15 @@ class Recovery(unittest.TestCase):
         state.success(1, "roadmap/PDE", key)
         self.assertFalse(state.select(dict(original, updated_at="2030-01-01T00:00:00Z"), {"PDE"}))
         self.assertTrue(state.select(dict(original, body="Roadmap: none"), {"PDE"}))
+
+    def test_cached_unusable_slug_is_not_reselected_until_its_inputs_change(self):
+        state = rl.RecoveryState()
+        areas = {"PDE": "none"}
+        original = info()
+        state.success(1, rl.classify("", original["body"], ["TauCeti/PDE/Foo.lean"], areas),
+                      rl.input_key(original, areas))
+        self.assertFalse(state.select(original, areas))
+        self.assertTrue(state.select(original, {"PDE": "PDE"}))
 
     def test_cache_uses_actual_processed_inputs_not_the_earlier_listing(self):
         args = self.args(structure_nudge=False, nudge=False)
