@@ -776,5 +776,47 @@ class SetupFailureTests(unittest.TestCase):
                          ("failure", "shim expiry probe failed \u2014 see failed checker step"))
 
 
+
+class CancelledBuildTests(unittest.TestCase):
+    """A sandboxed phase cancelled while it ran (the job's six-hour timeout) is no verdict on the head."""
+
+    verdict = SetupFailureTests.verdict
+    GENERIC = ("failure", "sandboxed build, audit, or simp-NF lint failed")
+
+    def cut(self, outcomes, **env):
+        with tempfile.TemporaryDirectory() as runner_temp:
+            return self.verdict(1, SANDBOX_PHASE_OUTCOMES=outcomes, RUNNER_TEMP=runner_temp, **env)
+
+    def test_a_pr_gets_the_cut_off_description(self):
+        from tauceti_tools.self_tested import CANCELLED_DESCRIPTION, CUT_OFF_DESCRIPTIONS, red_build
+        self.assertIn(CANCELLED_DESCRIPTION, CUT_OFF_DESCRIPTIONS)
+        self.assertFalse(red_build("failure", CANCELLED_DESCRIPTION))
+        self.assertLessEqual(len(CANCELLED_DESCRIPTION), 140)
+        # The build phase cut off, or a later phase after the build passed.
+        for outcomes in ("cancelled skipped skipped skipped skipped skipped",
+                         "success cancelled skipped skipped skipped skipped",
+                         "success success success cancelled skipped skipped"):
+            with self.subTest(outcomes=outcomes):
+                self.assertEqual(self.cut(outcomes, SANDBOX_BUILD_OUTCOME=outcomes.split()[0]),
+                                 ("failure", CANCELLED_DESCRIPTION))
+
+    def test_a_batch_and_a_completed_failure_keep_their_verdicts(self):
+        self.assertEqual(self.cut("cancelled skipped skipped skipped skipped skipped", IS_BATCH="true"), self.GENERIC)
+        self.assertEqual(self.cut("failure skipped skipped skipped skipped skipped", SANDBOX_BUILD_OUTCOME="failure",
+                                  BUILD_OUTCOME="failure"), self.GENERIC)
+        self.assertEqual(self.cut("success failure cancelled skipped skipped skipped", BUILD_OUTCOME="failure"),
+                         self.GENERIC)
+        self.assertEqual(self.cut("cancelled skipped skipped skipped skipped skipped", SOURCE_REJECTED="1"),
+                         ("failure", "a pre-build source check failed; see the failed guard step"))
+
+    def test_completed_shim_rejections_keep_their_verdicts(self):
+        cancelled = "cancelled skipped skipped skipped skipped skipped"
+        for env in (dict(SHIM_COVERAGE_OUTCOME="failure"), dict(SHIM_COVERAGE_RC="1")):
+            with self.subTest(env=env):
+                self.assertEqual(self.cut(cancelled, **env),
+                                 ("failure", "shim expiry metadata invalid \u2014 see failed checker step"))
+        self.assertEqual(self.cut(cancelled, SHIM_EXPIRY_RC="3"),
+                         ("failure", "Mathlib replacements landed \u2014 autonomous shim migration required"))
+
 if __name__ == "__main__":
     unittest.main()

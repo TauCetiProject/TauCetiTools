@@ -723,6 +723,15 @@ class OldCutOffBuildTests(unittest.TestCase):
         self.assertEqual(self.recover(api, apply=True), [])  # the retry is spent
         self.assertEqual(dispatches(api), ["1"])
 
+    def test_an_old_build_cancelled_while_it_ran_is_retried_once(self):
+        old = cancelled(created_at="2026-10-20T11:00:00Z", run_started_at="2026-10-20T11:00:00Z")
+        api = Interrupted([self.head(recovery.self_tested_route.CANCELLED_DESCRIPTION)], jobs={30: [TIMED_OUT]})
+        api.request = lambda method, path, data=None, original=api.request: (
+            old if path == "repos/owner/project/actions/runs/30" else original(method, path, data))
+        self.assertEqual([s["retry_of_interrupted"] for s in self.recover(api, apply=True)], [30])
+        self.assertEqual(self.recover(api, apply=True), [])  # the retry is spent
+        self.assertEqual(dispatches(api), ["1"])
+
     def test_an_old_real_failure_costs_no_run_read(self):
         api = Interrupted([self.head("sandboxed build, audit, or simp-NF lint failed")], jobs={30: [TIMED_OUT]})
         self.assertEqual(self.recover(api, apply=True), [])

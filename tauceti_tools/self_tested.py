@@ -25,6 +25,12 @@ PIN_FILES = ("lake-manifest.json", "lean-toolchain")
 # PR CI's `build` description for a build cut off before it recorded its tested head
 # (pr-build.yml): a cancellation or timeout, which ci_recovery retries, not a verdict.
 CUT_OFF_DESCRIPTION = "build not run \u2014 tested H/B/T identity missing or invalid"
+# PR CI's `build` description for a build phase cancelled while it ran (pr-build.yml), usually at the
+# job's six-hour timeout: the build never finished, so this is no verdict either, and ci_recovery
+# retries the head once as it does any interrupted build.
+CANCELLED_DESCRIPTION = "build cut off: the job was cancelled or timed out before the build finished; CI recovery retries once"
+# Every cut-off build: no verdict on the head.
+CUT_OFF_DESCRIPTIONS = (CUT_OFF_DESCRIPTION, CANCELLED_DESCRIPTION)
 # PR CI's `build` description for a build failed only because the CI host ran out of threads
 # (pr-build.yml, thread_exhaustion.py): infrastructure, which ci_recovery retries once.
 THREADS_DESCRIPTION = "infrastructure failure: the CI host ran out of threads; CI recovery retries once"
@@ -73,13 +79,13 @@ def red_build(state, description=""):
     """Whether a head's `build` status is a completed, failed PR build.
 
     Such a build removes the label from that head's PR, whoever the author: the label
-    skips PR CI, it does not overrule PR CI that ran and failed. A cut-off build, or one
-    that failed only because the CI host ran out of threads, a hosted build ran past its time
+    skips PR CI, it does not overrule PR CI that ran and failed. A cut-off build (cancelled
+    before it recorded its tested head, or while it was building), or one that failed only because the CI host ran out of threads, a hosted build ran past its time
     limit or a runner setup step failed, is infrastructure, not a verdict, and leaves the label
     in place.
     """
     return (str(state or "").lower() in {"failure", "error"}
-            and not str(description or "").startswith((CUT_OFF_DESCRIPTION, *INFRASTRUCTURE_DESCRIPTIONS)))
+            and not str(description or "").startswith((*CUT_OFF_DESCRIPTIONS, *INFRASTRUCTURE_DESCRIPTIONS)))
 
 
 def latest_status(rows, context=CONTEXT):
