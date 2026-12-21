@@ -2297,6 +2297,7 @@ jobs:
           IMPORT_HEADERS_OUTCOME: ${{ steps.import_headers.outcome }}
           DOT_NOTATION_OUTCOME: ${{ steps.dot_notation.outcome }}
           SANDBOX_BUILD_OUTCOME: ${{ steps.sandbox_build.outcome }}
+          SANDBOX_PHASE_OUTCOMES: ${{ steps.sandbox_build.outcome }} ${{ steps.sandbox_audits.outcome }} ${{ steps.sandbox_module_system.outcome }} ${{ steps.sandbox_lint_env.outcome }} ${{ steps.sandbox_lint_style.outcome }} ${{ steps.sandbox_finish.outcome }}
           BUILD_OUTCOME: ${{ steps.build.outcome }}
           SHIM_COVERAGE_OUTCOME: ${{ steps.shim_coverage.outcome }}
           SHIM_EXPIRY_OUTCOME: ${{ steps.shim_expiry.outcome }}
@@ -2419,6 +2420,12 @@ jobs:
           if { [ -n "${SHIM_COVERAGE_RC:-}" ] && [ "${SHIM_COVERAGE_RC:-}" != "0" ]; } \
              || [ "$SHIM_COVERAGE_OUTCOME" = "failure" ]; then shim_coverage_failed=1; fi
           # A setup failure is the verdict only when no check that did run rejected the candidate.
+          # Whether a sandboxed phase was cancelled while it ran and none failed.
+          phase_cancelled=0
+          case " ${SANDBOX_PHASE_OUTCOMES:-} " in
+            *" failure "*) ;;
+            *" cancelled "*) phase_cancelled=1 ;;
+          esac
           setup_failed=
           if [ "$source_check" != failure ] && [ "$shim_coverage_failed" != 1 ]; then setup_failed="${SETUP_FAILED:-}"; fi
 
@@ -2455,12 +2462,6 @@ jobs:
             state=failure; desc="dot-notation lint did not complete; re-run pr-build"
           elif [ "$source_check" = failure ]; then
             state=failure; desc="a pre-build source check failed; see the failed guard step"
-          elif [ "$SANDBOX_BUILD_OUTCOME" = "cancelled" ] && [ "${IS_BATCH:-}" != "true" ]; then
-            # The build phase was cancelled while it ran, usually at the job's six-hour timeout (a
-            # cold rebuild after a Mathlib bump on a busy Fleet host). It never finished, so this is
-            # no verdict on the head: self_tested.py and ci_recovery.py match this description word
-            # for word, and the bump repair worker does not take it for a red build.
-            state=failure; desc="build cut off: the job was cancelled or timed out before the build finished; CI recovery retries once"
           elif [ "$BUILD_OUTCOME" = "failure" ] && [ "${IS_BATCH:-}" != "true" ] \
              && [ "$SANDBOX_BUILD_OUTCOME" = "failure" ] && [ -s "$RUNNER_TEMP/thread-exhaustion" ]; then
             # ci_recovery.py and self_tested.py match this description word for word: the CI recovery
@@ -2476,6 +2477,14 @@ jobs:
             state=failure; desc="shim expiry metadata invalid — see failed checker step"
           elif [ "${SHIM_EXPIRY_RC:-}" = "3" ]; then
             state=failure; desc="Mathlib replacements landed — autonomous shim migration required"
+          elif [ "$phase_cancelled" = 1 ] && [ "${IS_BATCH:-}" != "true" ]; then
+            # A sandboxed phase was cancelled while it ran and none failed, usually at the job's
+            # six-hour timeout (a cold rebuild after a Mathlib bump on a busy Fleet host). The build
+            # never finished, so this is no verdict on the head: self_tested.py and ci_recovery.py
+            # match this description word for word, and the bump repair worker does not take it for
+            # a red build. Completed rejections above (the source guards, a failed phase, the shim
+            # checks) keep their verdicts.
+            state=failure; desc="build cut off: the job was cancelled or timed out before the build finished; CI recovery retries once"
           elif { [ -n "${SHIM_EXPIRY_RC:-}" ] \
                  && [ "${SHIM_EXPIRY_RC:-}" != "0" ]; } \
                || [ "$SHIM_EXPIRY_OUTCOME" = "failure" ]; then
