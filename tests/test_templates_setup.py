@@ -352,7 +352,8 @@ class RunScriptTests(unittest.TestCase):
         for found, expected in (("/opt/first-on-path/bash", "/opt/first-on-path/bash"), (None, "bash")):
             with self.subTest(found=found), patch("tauceti_tools.templates.bootstrap", return_value=None), \
                     patch("tauceti_tools.templates.shutil.which", return_value=found) as which, \
-                    patch("tauceti_tools.templates.subprocess.call", return_value=0) as call:
+                    patch("tauceti_tools.templates.subprocess.Popen") as call:
+                call.return_value.__enter__.return_value.wait.return_value = 0
                 self.assertEqual(run_script("lake-cache-get.sh", ["."]), 0)
                 command = call.call_args.args[0]
                 self.assertEqual(command[0], expected)
