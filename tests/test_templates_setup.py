@@ -376,11 +376,15 @@ class ScriptSignalTests(unittest.TestCase):
                 "print('ready', flush=True)\n"
                 "time.sleep(60)\n"
             )
+            (Path(name) / "scripts").mkdir()
+            (Path(name) / "scripts/stopper.py").write_text(script)
             wrapper = (
-                "import subprocess, sys\n"
-                "from tauceti_tools.templates import wait_forwarding_signals\n"
-                f"process = subprocess.Popen([sys.executable, '-c', {script!r}])\n"
-                "raise SystemExit(wait_forwarding_signals(process))\n"
+                "from pathlib import Path\n"
+                "from unittest.mock import patch\n"
+                "import tauceti_tools.templates as templates\n"
+                f"with patch.object(templates, 'ASSETS', Path({name!r})), "
+                "patch.object(templates, 'bootstrap', return_value=None):\n"
+                "    raise SystemExit(templates.run_script('stopper.py', []))\n"
             )
             root = Path(__file__).resolve().parents[1]
             outer = subprocess.Popen(
@@ -394,6 +398,20 @@ class ScriptSignalTests(unittest.TestCase):
                 outer.terminate()  # the wrapper alone, as a timeout that signals one PID does
                 self.assertEqual(outer.wait(timeout=30), 7)
             self.assertTrue(marker.exists())
+
+    def test_signals_before_the_script_starts_are_held_for_it(self):
+        from unittest.mock import Mock
+
+        from tauceti_tools.templates import ForwardedSignals
+
+        signals = ForwardedSignals()
+        signals.handle(15, None)
+        self.assertEqual(signals.pending, [15])
+        process = Mock()
+        signals.attach(process)
+        process.send_signal.assert_called_once_with(15)
+        process.send_signal.side_effect = ValueError("unsupported signal on Windows")
+        signals.handle(2, None)  # must not escape the handler
 
 
 if __name__ == "__main__":

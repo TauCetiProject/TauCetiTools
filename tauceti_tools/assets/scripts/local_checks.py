@@ -65,19 +65,31 @@ def _restore_mask(mask):
 
 
 def remove_tree(path):
-    """Remove a scratch tree, making read-only directories writable first if a plain rmtree fails."""
-    shutil.rmtree(path, ignore_errors=True)
-    if not os.path.lexists(path):
-        return
-    for directory, _subdirectories, _files in os.walk(path):
-        try:
-            os.chmod(directory, 0o700)
-        except OSError:
-            pass
+    """Remove a scratch tree, making unreadable or read-only entries writable when removal is refused."""
+    retried = set()
+
+    def retry(_function, name, error):
+        if name in retried:
+            raise error if isinstance(error, BaseException) else error[1]  # onexc, or onerror's exc_info
+        retried.add(name)
+        for target in (os.path.dirname(name), name):
+            if target != name or not os.path.islink(name):  # never chmod through a symlink
+                try:
+                    os.chmod(target, 0o700)
+                except OSError:
+                    pass
+        if os.path.isdir(name) and not os.path.islink(name):
+            shutil.rmtree(name, **{HANDLER: retry})
+        elif os.path.lexists(name):
+            os.unlink(name)
+
     try:
-        shutil.rmtree(path)
+        shutil.rmtree(path, **{HANDLER: retry})
     except OSError as error:
         print(f"local-checks: could not remove {path}: {error}", file=sys.stderr)
+
+
+HANDLER = "onexc" if sys.version_info >= (3, 12) else "onerror"
 
 
 @contextmanager
@@ -95,20 +107,21 @@ def scratch(prefix):
         _restore_mask(mask)
         yield path
     finally:
-        _block_termination()
         try:
-            if path is not None:
-                remove_tree(path)
-        finally:
-            _restore_mask(mask)
+            _block_termination()
+        finally:  # even when the signal lands before the mask takes effect
+            try:
+                if path is not None:
+                    remove_tree(path)
+            finally:
+                _restore_mask(mask)
 
 
 def extract_tree(root, commit, path, destination):
     """Extract `path` at `commit` into `destination`, streaming `git archive` into `tar` with no archive on disk."""
+    # Git's stderr is inherited: an unread pipe could fill and stall the archive tar is waiting on.
     with subprocess.Popen(
-        ["git", "--no-optional-locks", "-C", str(root), "archive", commit, path],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        ["git", "--no-optional-locks", "-C", str(root), "archive", commit, path], stdout=subprocess.PIPE
     ) as archive:
         try:
             subprocess.run(["tar", "-xf", "-", "-C", str(destination)], stdin=archive.stdout, check=True)
@@ -120,14 +133,53 @@ def extract_tree(root, commit, path, destination):
             raise
         finally:
             archive.stdout.close()
-        error = archive.stderr.read()
     if archive.returncode:
-        raise subprocess.CalledProcessError(archive.returncode, archive.args, stderr=error)
+        raise subprocess.CalledProcessError(archive.returncode, archive.args)
+
+
+# Time a terminated check gets to run its own cleanup (lint-style.sh's trap) before it is killed.
+GRACE_SECONDS = 30
+
+
+def execute(argv, env=None, check=True):
+    """`subprocess.run`, except that a terminated run stops the check's whole process tree gently.
+
+    `subprocess.run` SIGKILLs only its direct child on any exception, which skips the child's own
+    cleanup and leaves Lake and Lean grandchildren running. Each check runs in its own process
+    group instead; on termination the group gets the same signal and `GRACE_SECONDS` to clean up
+    before it is killed.
+    """
+    group = os.name == "posix"
+    with subprocess.Popen(argv, env=env, start_new_session=group) as process:
+
+        def stop(number):
+            try:
+                if group:
+                    os.killpg(process.pid, number)
+                else:
+                    process.send_signal(number)
+            except (OSError, ValueError):
+                pass
+
+        try:
+            code = process.wait()
+        except BaseException as error:
+            stop(error.number if isinstance(error, Terminated) else signal.SIGTERM)
+            try:
+                process.wait(timeout=GRACE_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
+            stop(signal.SIGKILL if group else signal.SIGTERM)  # stragglers in the group
+            process.kill()
+            raise
+    if check and code:
+        raise subprocess.CalledProcessError(code, argv)
+    return code
 
 
 def run(name, *args, env=None):
     command = [sys.executable] if name.endswith(".py") else ["bash", "-o", "pipefail"]
-    subprocess.run([*command, str(SCRIPTS / name), *map(str, args)], env=env, check=True)
+    execute([*command, str(SCRIPTS / name), *map(str, args)], env=env)
 
 
 def sources(root, selected):
@@ -297,7 +349,7 @@ def main(argv=None):
             if not args.modules:
                 raise ValueError("--scoped needs --modules")
             command += ["--modules", str(args.modules.resolve())]
-        return subprocess.call(command, env=env)
+        return execute(command, env=env, check=False)
     if args.scoped:
         raise ValueError("--scoped applies to the module-system phase only")
     selected = scope(root, args.base or local_main(root), args.policy)
@@ -312,13 +364,13 @@ def main(argv=None):
         if args.phase in ("sources", "lint", "verify"):
             sources(root, selected)
         if args.phase == "verify":
-            subprocess.run(["lake", "build", "--iofail"], env=env, check=True)
+            execute(["lake", "build", "--iofail"], env=env)
         if args.phase in ("shim-expiry", "lint", "verify"):
             shims(root, selected, args.policy)
         if args.phase in ("axioms", "test", "verify"):
             run("local_axioms.py", "--modules", modules, "--root", LEAN_ROOT, env=env)
         if args.phase in ("test", "verify"):
-            subprocess.run(["lake", "env", "lean", "--run", str(SCRIPTS / "ModuleSystem.lean")], env=env, check=True)
+            execute(["lake", "env", "lean", "--run", str(SCRIPTS / "ModuleSystem.lean")], env=env)
         if args.lint_modules:
             lint_modules = set(modules.read_text().splitlines()) | set(args.lint_modules.read_text().splitlines())
             modules = name / "lint-modules.txt"

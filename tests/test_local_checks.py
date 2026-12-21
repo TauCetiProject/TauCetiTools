@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -49,20 +50,11 @@ class LocalChecks(unittest.TestCase):
 
     def test_verify_orders_sources_before_one_build_and_reuses_ci_helpers(self):
         calls = []
-        actual_run = subprocess.run
         with (
             patch.object(checks, "run", side_effect=lambda name, *a, **kw: calls.append(name)),
-            patch.object(checks.subprocess, "run", wraps=subprocess.run) as execute,
+            patch.object(checks, "execute", side_effect=lambda argv, **kw: calls.append(argv[:2]) or 0),
             contextlib.redirect_stdout(io.StringIO()),
         ):
-
-            def invoke(argv, **kw):
-                if Path(argv[0]).name == "git":
-                    return actual_run(argv, **kw)
-                calls.append(argv[:2])
-                return subprocess.CompletedProcess(argv, 0)
-
-            execute.side_effect = invoke
             self.assertEqual(checks.main(["verify"]), 0)
         self.assertLess(calls.index("check_source_options.py"), calls.index(["lake", "build"]))
         self.assertEqual(calls.count(["lake", "build"]), 1)
@@ -140,6 +132,9 @@ class LocalChecks(unittest.TestCase):
     def test_scratch_directories_are_removed_on_failure_even_when_read_only(self):
         scratch_root = self.root / "scratch"
         scratch_root.mkdir()
+        outside = self.root / "outside.txt"
+        outside.write_text("not ours\n")
+        outside.chmod(0o400)
         with patch.object(checks.tempfile, "tempdir", str(scratch_root)):
             with self.assertRaises(RuntimeError):
                 with checks.scratch("local-dot-notation-") as directory:
@@ -148,7 +143,33 @@ class LocalChecks(unittest.TestCase):
                     locked.mkdir(parents=True)
                     (locked / "A.lean").write_text("module\n")
                     locked.chmod(0o500)
+                    hidden = directory / "TauCeti/Hidden"
+                    (hidden / "Deeper").mkdir(parents=True)
+                    hidden.chmod(0)
+                    (directory / "TauCeti/Outside").symlink_to(outside)
                     raise RuntimeError("check failed")
+        self.assertEqual(list(scratch_root.iterdir()), [])
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o400)  # removal never chmods through a link
+
+    def test_signal_landing_as_cleanup_starts_still_removes_the_directory(self):
+        scratch_root = self.root / "scratch"
+        scratch_root.mkdir()
+        block = checks._block_termination
+        calls = []
+
+        def interrupted():
+            calls.append(None)
+            if len(calls) == 2:  # the call at the start of cleanup
+                raise checks.Terminated(signal.SIGTERM)
+            return block()
+
+        with (
+            patch.object(checks.tempfile, "tempdir", str(scratch_root)),
+            patch.object(checks, "_block_termination", side_effect=interrupted),
+        ):
+            with self.assertRaises(checks.Terminated):
+                with checks.scratch("local-shims-") as directory:
+                    (directory / "base").mkdir()
         self.assertEqual(list(scratch_root.iterdir()), [])
 
     def test_base_tree_streams_without_an_archive_and_failures_leave_nothing(self):
@@ -220,6 +241,34 @@ class LocalChecks(unittest.TestCase):
         self.assertEqual(list(scratch_root.iterdir()), [])
 
     @unittest.skipUnless(hasattr(signal, "SIGTERM") and os.name == "posix", "POSIX signals")
+    def test_sigterm_lets_the_running_check_finish_its_own_cleanup(self):
+        scratch_root = self.root / "scratch"
+        scratch_root.mkdir()
+        marker = self.root / "trap-ran"
+        script = self.root / "check.sh"
+        grandchild = self.root / "grandchild.pid"
+        script.write_text(f"trap 'touch {marker}' EXIT\nsleep 60 &\necho $! > {grandchild}\necho ready\nwait\n")
+        code = self.terminated_child(
+            f"""
+            with checks.scratch("local-checks-"):
+                checks.execute(["bash", {str(script)!r}])
+            """,
+            scratch_root,
+        )
+        self.assertEqual(code, 128 + signal.SIGTERM)
+        self.assertTrue(marker.exists())  # not SIGKILLed: lint-style.sh's trap removes its own copy
+        pid = int(grandchild.read_text())
+        for _ in range(100):  # the signal reached the whole check, not just its first process
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail(f"grandchild {pid} still running")
+        self.assertEqual(list(scratch_root.iterdir()), [])
+
+    @unittest.skipUnless(hasattr(signal, "SIGTERM") and os.name == "posix", "POSIX signals")
     def test_sigterm_while_idle_in_python_removes_the_scratch_directory(self):
         scratch_root = self.root / "scratch"
         scratch_root.mkdir()
@@ -260,7 +309,7 @@ class LocalChecks(unittest.TestCase):
     def test_module_system_audits_the_library_unless_scoped_to_a_list(self):
         modules = self.root / "modules.txt"
         modules.write_text("TauCeti.A\n")
-        with patch.object(checks.subprocess, "call", return_value=0) as call, contextlib.redirect_stdout(io.StringIO()):
+        with patch.object(checks, "execute", return_value=0) as call, contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(checks.main(["module-system", "--modules", str(modules)]), 0)
             self.assertEqual(call.call_args.args[0][:4], ["lake", "env", "lean", "--run"])
             self.assertEqual(len(call.call_args.args[0]), 5)  # the whole library, as before: no list is passed
