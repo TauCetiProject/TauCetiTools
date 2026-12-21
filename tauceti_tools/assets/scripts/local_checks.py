@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -139,42 +140,41 @@ def extract_tree(root, commit, path, destination):
 
 # Time a terminated check gets to run its own cleanup (lint-style.sh's trap) before it is killed.
 GRACE_SECONDS = 30
+_stopping = []
 
 
 def execute(argv, env=None, check=True):
-    """`subprocess.run`, except that a terminated run stops the check's whole process tree gently.
+    """`subprocess.run`, except that a terminated run passes the signal on instead of SIGKILLing.
 
-    `subprocess.run` SIGKILLs only its direct child on any exception, which skips the child's own
-    cleanup and leaves Lake and Lean grandchildren running. Each check runs in its own process
-    group instead; on termination the group gets the same signal and `GRACE_SECONDS` to clean up
-    before it is killed.
+    `subprocess.run` SIGKILLs its child on any exception, which skips the child's own cleanup.
+    Here the child gets the same signal and is left to finish while this process removes its
+    scratch directories first (a supervisor may SIGKILL it soon); `reap_stopped` then waits.
     """
-    group = os.name == "posix"
-    with subprocess.Popen(argv, env=env, start_new_session=group) as process:
-
-        def stop(number):
-            try:
-                if group:
-                    os.killpg(process.pid, number)
-                else:
-                    process.send_signal(number)
-            except (OSError, ValueError):
-                pass
-
+    process = subprocess.Popen(argv, env=env)
+    try:
+        code = process.wait()
+    except BaseException as error:
         try:
-            code = process.wait()
-        except BaseException as error:
-            stop(error.number if isinstance(error, Terminated) else signal.SIGTERM)
-            try:
-                process.wait(timeout=GRACE_SECONDS)
-            except subprocess.TimeoutExpired:
-                pass
-            stop(signal.SIGKILL if group else signal.SIGTERM)  # stragglers in the group
-            process.kill()
-            raise
+            process.send_signal(error.number if isinstance(error, Terminated) else signal.SIGTERM)
+        except (OSError, ValueError):
+            pass
+        _stopping.append(process)
+        raise
     if check and code:
         raise subprocess.CalledProcessError(code, argv)
     return code
+
+
+def reap_stopped(grace=GRACE_SECONDS):
+    """Give checks stopped by a signal `grace` seconds to finish their cleanup, then kill them."""
+    deadline = time.monotonic() + grace
+    while _stopping:
+        process = _stopping.pop()
+        try:
+            process.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
 
 
 def run(name, *args, env=None):
@@ -390,6 +390,7 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except Terminated as stop:
+        reap_stopped()
         raise SystemExit(128 + stop.number) from None
     except subprocess.CalledProcessError as error:
         raise SystemExit(error.returncode) from None

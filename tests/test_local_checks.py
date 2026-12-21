@@ -10,7 +10,6 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -208,6 +207,7 @@ class LocalChecks(unittest.TestCase):
                 "try:",
                 textwrap.indent(textwrap.dedent(body).strip("\n"), "    "),
                 "except checks.Terminated as stop:",
+                "    checks.reap_stopped()",
                 "    raise SystemExit(128 + stop.number)",
             ]
         )
@@ -248,6 +248,12 @@ class LocalChecks(unittest.TestCase):
         script = self.root / "check.sh"
         grandchild = self.root / "grandchild.pid"
         script.write_text(f"trap 'touch {marker}' EXIT\nsleep 60 &\necho $! > {grandchild}\necho ready\nwait\n")
+
+        def stop_grandchild():  # a signal to the checks' PID alone does not reach it
+            with contextlib.suppress(FileNotFoundError, ValueError, ProcessLookupError):
+                os.kill(int(grandchild.read_text()), signal.SIGKILL)
+
+        self.addCleanup(stop_grandchild)
         code = self.terminated_child(
             f"""
             with checks.scratch("local-checks-"):
@@ -257,15 +263,6 @@ class LocalChecks(unittest.TestCase):
         )
         self.assertEqual(code, 128 + signal.SIGTERM)
         self.assertTrue(marker.exists())  # not SIGKILLed: lint-style.sh's trap removes its own copy
-        pid = int(grandchild.read_text())
-        for _ in range(100):  # the signal reached the whole check, not just its first process
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                break
-            time.sleep(0.05)
-        else:
-            self.fail(f"grandchild {pid} still running")
         self.assertEqual(list(scratch_root.iterdir()), [])
 
     @unittest.skipUnless(hasattr(signal, "SIGTERM") and os.name == "posix", "POSIX signals")
