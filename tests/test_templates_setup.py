@@ -361,5 +361,39 @@ class RunScriptTests(unittest.TestCase):
                 which.assert_called_once_with("bash")
 
 
+@unittest.skipUnless(os.name == "posix", "POSIX signals")
+class ScriptSignalTests(unittest.TestCase):
+    def test_sigterm_reaches_the_script_which_cleans_up_before_the_wrapper_exits(self):
+        with tempfile.TemporaryDirectory() as name:
+            marker = Path(name) / "cleaned"
+            script = (
+                "import signal, sys, time\n"
+                "def stop(number, frame):\n"
+                f"    open({str(marker)!r}, 'w').close()\n"
+                "    sys.exit(7)\n"
+                "signal.signal(signal.SIGTERM, stop)\n"
+                "print('ready', flush=True)\n"
+                "time.sleep(60)\n"
+            )
+            wrapper = (
+                "import subprocess, sys\n"
+                "from tauceti_tools.templates import wait_forwarding_signals\n"
+                f"process = subprocess.Popen([sys.executable, '-c', {script!r}])\n"
+                "raise SystemExit(wait_forwarding_signals(process))\n"
+            )
+            root = Path(__file__).resolve().parents[1]
+            outer = subprocess.Popen(
+                [sys.executable, "-c", wrapper],
+                env=dict(os.environ, PYTHONPATH=str(root)),
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            with outer:
+                self.assertEqual(outer.stdout.readline().strip(), "ready")
+                outer.terminate()  # the wrapper alone, as a timeout that signals one PID does
+                self.assertEqual(outer.wait(timeout=30), 7)
+            self.assertTrue(marker.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

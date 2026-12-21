@@ -5,9 +5,11 @@ import importlib.util
 import io
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -134,6 +136,104 @@ class LocalChecks(unittest.TestCase):
         self.assertEqual(scoped[scoped.index("--baseline") + 1], checks.SCRIPTS / "lint-dot-notation-baseline.txt")
         # A Lake-pin change checks the whole library, as CI does.
         self.assertNotIn("--only-modules", full)
+
+    def test_scratch_directories_are_removed_on_failure_even_when_read_only(self):
+        scratch_root = self.root / "scratch"
+        scratch_root.mkdir()
+        with patch.object(checks.tempfile, "tempdir", str(scratch_root)):
+            with self.assertRaises(RuntimeError):
+                with checks.scratch("local-dot-notation-") as directory:
+                    self.assertEqual(directory.parent, scratch_root)  # TMPDIR, through tempfile
+                    locked = directory / "TauCeti/Locked"
+                    locked.mkdir(parents=True)
+                    (locked / "A.lean").write_text("module\n")
+                    locked.chmod(0o500)
+                    raise RuntimeError("check failed")
+        self.assertEqual(list(scratch_root.iterdir()), [])
+
+    def test_base_tree_streams_without_an_archive_and_failures_leave_nothing(self):
+        scratch_root = self.root / "scratch"
+        scratch_root.mkdir()
+        (self.root / "TauCeti/A.lean").write_text("module\n-- edited\n")
+        seen = []
+
+        def record(name, *args, **kwargs):
+            base = Path(args[args.index("--base-source-root") + 1])
+            seen.append(sorted(p.name for p in base.parent.iterdir()))
+            self.assertEqual((base / "A.lean").read_text(), "module\n")
+
+        selected = checks.scope(self.root, self.base, "ordinary")
+        with patch.object(checks.tempfile, "tempdir", str(scratch_root)):
+            with patch.object(checks, "run", side_effect=record):
+                checks.dot_notation(self.root, selected, self.root / "modules.txt")
+            self.assertEqual(seen, [["TauCeti"]])  # no base.tar beside the tree
+            with self.assertRaises(subprocess.CalledProcessError):
+                checks.dot_notation(self.root, dict(selected, merge_base="0" * 40), self.root / "modules.txt")
+            with patch.object(checks, "run", side_effect=subprocess.CalledProcessError(1, "lint")):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    checks.dot_notation(self.root, selected, self.root / "modules.txt")
+        self.assertEqual(list(scratch_root.iterdir()), [])
+
+    def terminated_child(self, body, scratch_root):
+        """Run `body` under the local checks' signal handling, SIGTERM it once it reports ready."""
+        program = "\n".join(
+            [
+                "import importlib.util, subprocess, sys, time",
+                f"sys.path.insert(0, {str(SCRIPTS)!r})",
+                f"spec = importlib.util.spec_from_file_location('local_checks', {str(SCRIPTS / 'local_checks.py')!r})",
+                "checks = importlib.util.module_from_spec(spec)",
+                "spec.loader.exec_module(checks)",
+                "checks.handle_termination()",
+                "try:",
+                textwrap.indent(textwrap.dedent(body).strip("\n"), "    "),
+                "except checks.Terminated as stop:",
+                "    raise SystemExit(128 + stop.number)",
+            ]
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-c", program],
+            env=dict(os.environ, TMPDIR=str(scratch_root), PYTHONPATH=str(SCRIPTS.parents[2])),
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(child.stdout.close)
+        self.assertEqual(child.stdout.readline().strip(), "ready")
+        child.send_signal(signal.SIGTERM)
+        return child.wait(timeout=30)
+
+    @unittest.skipUnless(hasattr(signal, "SIGTERM") and os.name == "posix", "POSIX signals")
+    def test_sigterm_removes_nested_scratch_directories_and_kills_the_running_check(self):
+        scratch_root = self.root / "scratch"
+        scratch_root.mkdir()
+        code = self.terminated_child(
+            """
+            with checks.scratch("local-checks-") as outer, checks.scratch("local-dot-notation-") as inner:
+                (inner / "TauCeti").mkdir()
+                (inner / "TauCeti/A.lean").write_text("module\\n")
+                (inner / "TauCeti").chmod(0o500)
+                print("ready", flush=True)
+                subprocess.run(["sleep", "60"], check=True)
+            """,
+            scratch_root,
+        )
+        self.assertEqual(code, 128 + signal.SIGTERM)
+        self.assertEqual(list(scratch_root.iterdir()), [])
+
+    @unittest.skipUnless(hasattr(signal, "SIGTERM") and os.name == "posix", "POSIX signals")
+    def test_sigterm_while_idle_in_python_removes_the_scratch_directory(self):
+        scratch_root = self.root / "scratch"
+        scratch_root.mkdir()
+        code = self.terminated_child(
+            """
+            with checks.scratch("local-shims-") as directory:
+                (directory / "mathlib-shims.json").write_text("{}")
+                print("ready", flush=True)
+                time.sleep(60)
+            """,
+            scratch_root,
+        )
+        self.assertEqual(code, 128 + signal.SIGTERM)
+        self.assertEqual(list(scratch_root.iterdir()), [])
 
     def test_unknown_scope_never_runs_checks(self):
         self.git("update-ref", "-d", "refs/remotes/origin/main")

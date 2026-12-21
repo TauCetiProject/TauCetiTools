@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import importlib.util
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 from functools import lru_cache
 from pathlib import Path
 
@@ -354,10 +357,39 @@ def run_script(name: str, args: list[str], project: Project | None = None) -> in
         env = dict(os.environ)
         if project is not None:
             env.update(TAUCETI_PROJECT_ROOT=str(root), TAUCETI_TRUSTED_SCRIPTS=str(executable.parent))
-        return subprocess.call([*command, *args], env=env)
+        with subprocess.Popen([*command, *args], env=env) as process:
+            return wait_forwarding_signals(process)
     finally:
         if project is not None:
             shutil.rmtree(destination, ignore_errors=True)
+
+
+FORWARDED = tuple(getattr(signal, name) for name in ("SIGTERM", "SIGHUP", "SIGINT") if hasattr(signal, name))
+
+
+def wait_forwarding_signals(process: subprocess.Popen) -> int:
+    """Wait for a script, passing termination signals on instead of dying first.
+
+    The wrapper's own default (exit on SIGTERM, or SIGKILL the child after KeyboardInterrupt as
+    `subprocess.call` does) would orphan the copied scripts here and cut short the child's own
+    cleanup of its temporary trees. Forwarding lets the child unwind, then this wrapper unwinds.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return process.wait()
+
+    def forward(number, _frame):
+        try:
+            process.send_signal(number)
+        except OSError:
+            pass
+
+    previous = {number: signal.signal(number, forward) for number in FORWARDED}
+    try:
+        return process.wait()
+    finally:
+        for number, handler in previous.items():
+            if handler is not None:  # None: installed outside Python, which cannot be restored
+                signal.signal(number, handler)
 
 
 @lru_cache(maxsize=2)
@@ -366,6 +398,7 @@ def shared_import_directory(*, qualified=False) -> Path:
     if project is None:
         return ASSETS / "scripts"
     directory = Path(tempfile.mkdtemp(prefix="tauceti-imports-"))
+    atexit.register(shutil.rmtree, directory, True)
     materialize(project, directory, policy_dir=checkout_root() / "scripts", qualified=qualified)
     return directory
 

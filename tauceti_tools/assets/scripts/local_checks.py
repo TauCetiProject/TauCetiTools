@@ -10,9 +10,11 @@ import argparse
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 from tauceti_tools.assets.scripts import ci_git
@@ -23,6 +25,104 @@ SCRIPTS = Path(__file__).resolve().parent
 
 class Violation(ValueError):
     pass
+
+
+# A worker or agent timeout ends a check with SIGTERM (or SIGHUP when its terminal goes away).
+# Python's default for those signals exits without unwinding, which used to leave each
+# extracted base tree (about 2 GB on TauCeti) behind in the temporary directory.
+TERMINATING = tuple(getattr(signal, name) for name in ("SIGTERM", "SIGHUP", "SIGINT") if hasattr(signal, name))
+
+
+class Terminated(BaseException):
+    """Raised by the termination handler so every `scratch` directory is removed on the way out."""
+
+    def __init__(self, number):
+        super().__init__(number)
+        self.number = number
+
+
+def _terminate(number, _frame):
+    # One unwind is enough: further signals must not interrupt the cleanup it runs.
+    for other in TERMINATING:
+        signal.signal(other, signal.SIG_IGN)
+    raise Terminated(number)
+
+
+def handle_termination():
+    for number in TERMINATING:
+        signal.signal(number, _terminate)
+
+
+def _block_termination():
+    if hasattr(signal, "pthread_sigmask"):
+        return signal.pthread_sigmask(signal.SIG_BLOCK, TERMINATING)
+    return None
+
+
+def _restore_mask(mask):
+    if mask is not None:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
+def remove_tree(path):
+    """Remove a scratch tree, making read-only directories writable first if a plain rmtree fails."""
+    shutil.rmtree(path, ignore_errors=True)
+    if not os.path.lexists(path):
+        return
+    for directory, _subdirectories, _files in os.walk(path):
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
+    try:
+        shutil.rmtree(path)
+    except OSError as error:
+        print(f"local-checks: could not remove {path}: {error}", file=sys.stderr)
+
+
+@contextmanager
+def scratch(prefix):
+    """A fresh directory under TMPDIR (via `tempfile`), removed on every exit, including termination.
+
+    Termination signals are held while the directory is created and while it is removed, so a
+    signal can neither orphan it between `mkdtemp` and `try` nor cut its removal short; a signal
+    held there is delivered as soon as the mask is restored.
+    """
+    path = None
+    mask = _block_termination()
+    try:
+        path = Path(tempfile.mkdtemp(prefix=prefix))
+        _restore_mask(mask)
+        yield path
+    finally:
+        _block_termination()
+        try:
+            if path is not None:
+                remove_tree(path)
+        finally:
+            _restore_mask(mask)
+
+
+def extract_tree(root, commit, path, destination):
+    """Extract `path` at `commit` into `destination`, streaming `git archive` into `tar` with no archive on disk."""
+    with subprocess.Popen(
+        ["git", "--no-optional-locks", "-C", str(root), "archive", commit, path],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as archive:
+        try:
+            subprocess.run(["tar", "-xf", "-", "-C", str(destination)], stdin=archive.stdout, check=True)
+            # tar may stop at the end-of-archive marker; drain the padding so git does not die of SIGPIPE.
+            while archive.stdout.read(1 << 16):
+                pass
+        except BaseException:
+            archive.kill()
+            raise
+        finally:
+            archive.stdout.close()
+        error = archive.stderr.read()
+    if archive.returncode:
+        raise subprocess.CalledProcessError(archive.returncode, archive.args, stderr=error)
 
 
 def run(name, *args, env=None):
@@ -50,8 +150,8 @@ def working_tree_commit(root):
     It lives only in the object database. Untracked files outside the library are scratch,
     not PR content, so they are left out, as the local scope's untracked inventory does.
     """
-    with tempfile.TemporaryDirectory(prefix="local-guard-index-") as name:
-        index = Path(name) / "index"
+    with scratch("local-guard-index-") as name:
+        index = name / "index"
         current = Path(git(root, "rev-parse", "--path-format=absolute", "--git-path", "index").decode().strip())
         if current.is_file():
             shutil.copyfile(current, index)  # keeps the stat cache, so unchanged files are not rehashed
@@ -124,12 +224,9 @@ def dot_notation(root, selected, modules):
         "--context-cache",
         root / ".lake/dot-notation-context/context.json",
     ]
-    with tempfile.TemporaryDirectory(prefix="local-dot-notation-") as name:
+    with scratch("local-dot-notation-") as directory:
         if selected["mode"] == "scoped":
-            directory = Path(name)
-            archive = directory / "base.tar"
-            archive.write_bytes(git(root, "archive", selected["merge_base"], library))
-            subprocess.run(["tar", "-xf", str(archive), "-C", str(directory)], check=True)
+            extract_tree(root, selected["merge_base"], library, directory)
             args += ["--only-modules", modules, "--base-source-root", directory / library]
         run("lint-dot-notation.py", *args)
 
@@ -144,14 +241,11 @@ def shims(root, selected, policy):
         baseline = None
     if not manifest.exists() and baseline is None:
         return  # Checkouts before the shim registry have no obligations.
-    with tempfile.TemporaryDirectory(prefix="local-shims-") as name:
-        directory = Path(name)
+    with scratch("local-shims-") as directory:
         args = ["--repo-root", root, "--manifest", manifest, "--fail-on-available"]
         if baseline is not None:
             (directory / "mathlib-shims.json").write_bytes(baseline)
-            archive = directory / "base.tar"
-            archive.write_bytes(git(root, "archive", merge, LEAN_ROOT.replace(".", "/")))
-            subprocess.run(["tar", "-xf", str(archive), "-C", str(directory)], check=True)
+            extract_tree(root, merge, LEAN_ROOT.replace(".", "/"), directory)
             args += ["--base-manifest", directory / "mathlib-shims.json", "--base-root", directory]
             pins = git(
                 root, "diff", "--no-ext-diff", "--name-only", merge, "--", "lake-manifest.json", "lean-toolchain"
@@ -210,8 +304,8 @@ def main(argv=None):
     print(f"scope: {selected['mode']}: {selected['reason']}", flush=True)
     if selected["mode"] == "unknown":
         raise ValueError(f"cannot determine local check scope: {selected['reason']}")
-    with tempfile.TemporaryDirectory(prefix="local-checks-") as name:
-        modules = Path(name) / "modules.txt"
+    with scratch("local-checks-") as name:
+        modules = name / "modules.txt"
         modules.write_text("".join(module + "\n" for module in selected["modules"]))
         if args.modules:
             modules = args.modules.resolve()
@@ -227,7 +321,7 @@ def main(argv=None):
             subprocess.run(["lake", "env", "lean", "--run", str(SCRIPTS / "ModuleSystem.lean")], env=env, check=True)
         if args.lint_modules:
             lint_modules = set(modules.read_text().splitlines()) | set(args.lint_modules.read_text().splitlines())
-            modules = Path(name) / "lint-modules.txt"
+            modules = name / "lint-modules.txt"
             modules.write_text("".join(m + "\n" for m in sorted(lint_modules) if m))
         if args.phase in ("style", "lint", "verify"):
             env.update(LINT_CHANGED_ONLY="1" if selected["mode"] == "scoped" else "0", LINT_ONLY_MODULES=str(modules))
@@ -240,8 +334,11 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    handle_termination()
     try:
         raise SystemExit(main())
+    except Terminated as stop:
+        raise SystemExit(128 + stop.number) from None
     except subprocess.CalledProcessError as error:
         raise SystemExit(error.returncode) from None
     except Violation as error:
