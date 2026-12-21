@@ -352,13 +352,66 @@ class RunScriptTests(unittest.TestCase):
         for found, expected in (("/opt/first-on-path/bash", "/opt/first-on-path/bash"), (None, "bash")):
             with self.subTest(found=found), patch("tauceti_tools.templates.bootstrap", return_value=None), \
                     patch("tauceti_tools.templates.shutil.which", return_value=found) as which, \
-                    patch("tauceti_tools.templates.subprocess.call", return_value=0) as call:
+                    patch("tauceti_tools.templates.subprocess.Popen") as call:
+                call.return_value.__enter__.return_value.wait.return_value = 0
                 self.assertEqual(run_script("lake-cache-get.sh", ["."]), 0)
                 command = call.call_args.args[0]
                 self.assertEqual(command[0], expected)
                 self.assertEqual(Path(command[1]).name, "lake-cache-get.sh")
                 self.assertEqual(command[2:], ["."])
                 which.assert_called_once_with("bash")
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX signals")
+class ScriptSignalTests(unittest.TestCase):
+    def test_sigterm_reaches_the_script_which_cleans_up_before_the_wrapper_exits(self):
+        with tempfile.TemporaryDirectory() as name:
+            marker = Path(name) / "cleaned"
+            script = (
+                "import signal, sys, time\n"
+                "def stop(number, frame):\n"
+                f"    open({str(marker)!r}, 'w').close()\n"
+                "    sys.exit(7)\n"
+                "signal.signal(signal.SIGTERM, stop)\n"
+                "print('ready', flush=True)\n"
+                "time.sleep(60)\n"
+            )
+            (Path(name) / "scripts").mkdir()
+            (Path(name) / "scripts/stopper.py").write_text(script)
+            wrapper = (
+                "from pathlib import Path\n"
+                "from unittest.mock import patch\n"
+                "import tauceti_tools.templates as templates\n"
+                f"with patch.object(templates, 'ASSETS', Path({name!r})), "
+                "patch.object(templates, 'bootstrap', return_value=None):\n"
+                "    raise SystemExit(templates.run_script('stopper.py', []))\n"
+            )
+            root = Path(__file__).resolve().parents[1]
+            outer = subprocess.Popen(
+                [sys.executable, "-c", wrapper],
+                env=dict(os.environ, PYTHONPATH=str(root)),
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            with outer:
+                self.assertEqual(outer.stdout.readline().strip(), "ready")
+                outer.terminate()  # the wrapper alone, as a timeout that signals one PID does
+                self.assertEqual(outer.wait(timeout=30), 7)
+            self.assertTrue(marker.exists())
+
+    def test_signals_before_the_script_starts_are_held_for_it(self):
+        from unittest.mock import Mock
+
+        from tauceti_tools.templates import ForwardedSignals
+
+        signals = ForwardedSignals()
+        signals.handle(15, None)
+        self.assertEqual(signals.pending, [15])
+        process = Mock()
+        signals.attach(process)
+        process.send_signal.assert_called_once_with(15)
+        process.send_signal.side_effect = ValueError("unsupported signal on Windows")
+        signals.handle(2, None)  # must not escape the handler
 
 
 if __name__ == "__main__":

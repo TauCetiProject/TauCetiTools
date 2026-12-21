@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import importlib.util
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 from functools import lru_cache
 from pathlib import Path
 
@@ -340,24 +343,77 @@ def run_script(name: str, args: list[str], project: Project | None = None) -> in
         raise ValueError(f"No shared script named {name}")
     if project is None:
         project = (bootstrap_qualified if name in LOCAL_SCRIPTS else bootstrap)([])
-    if project is None:
-        # Legacy Tau Ceti operation needs no new configuration.
-        executable = source
-    else:
-        root = checkout_root()
-        destination = Path(tempfile.mkdtemp(prefix="tauceti-scripts-"))
-        materialize(project, destination, policy_dir=root / "scripts", qualified=name in LOCAL_SCRIPTS)
-        executable = destination / name
-    # Resolve bash through PATH: on Windows a bare "bash" finds System32's WSL launcher first.
-    command = [sys.executable, str(executable)] if executable.suffix == ".py" else [shutil.which("bash") or "bash", str(executable)]
-    try:
-        env = dict(os.environ)
-        if project is not None:
-            env.update(TAUCETI_PROJECT_ROOT=str(root), TAUCETI_TRUSTED_SCRIPTS=str(executable.parent))
-        return subprocess.call([*command, *args], env=env)
-    finally:
-        if project is not None:
-            shutil.rmtree(destination, ignore_errors=True)
+    with ForwardedSignals() as signals:
+        destination = None
+        try:
+            if project is None:
+                # Legacy Tau Ceti operation needs no new configuration.
+                executable = source
+            else:
+                root = checkout_root()
+                destination = Path(tempfile.mkdtemp(prefix="tauceti-scripts-"))
+                materialize(project, destination, policy_dir=root / "scripts", qualified=name in LOCAL_SCRIPTS)
+                executable = destination / name
+            # Resolve bash through PATH: on Windows a bare "bash" finds System32's WSL launcher first.
+            command = [sys.executable, str(executable)] if executable.suffix == ".py" else [shutil.which("bash") or "bash", str(executable)]
+            env = dict(os.environ)
+            if project is not None:
+                env.update(TAUCETI_PROJECT_ROOT=str(root), TAUCETI_TRUSTED_SCRIPTS=str(executable.parent))
+            if signals.pending:
+                return 128 + signals.pending[0]  # stopped before the script started
+            with subprocess.Popen([*command, *args], env=env) as process:
+                signals.attach(process)
+                return process.wait()
+        finally:
+            if destination is not None:
+                shutil.rmtree(destination, ignore_errors=True)
+
+
+FORWARDED = tuple(getattr(signal, name) for name in ("SIGTERM", "SIGHUP", "SIGINT") if hasattr(signal, name))
+
+
+class ForwardedSignals:
+    """Pass termination signals on to the script instead of dying first.
+
+    The wrapper's own default (exit on SIGTERM, or SIGKILL the child after KeyboardInterrupt as
+    `subprocess.call` does) would orphan the rendered scripts and cut short the child's own cleanup
+    of its temporary trees. Signals that arrive before the script starts are held and either stop
+    the run before it starts or are delivered as soon as it has; later ones go straight to it, and
+    the handlers stay in place until the rendered scripts are removed.
+    """
+
+    def __init__(self):
+        self.pending: list[int] = []
+        self.process: subprocess.Popen | None = None
+        self.previous: dict = {}
+
+    def __enter__(self):
+        if threading.current_thread() is threading.main_thread():
+            self.previous = {number: signal.signal(number, self.handle) for number in FORWARDED}
+        return self
+
+    def __exit__(self, *_exc):
+        for number, handler in self.previous.items():
+            if handler is not None:  # None: installed outside Python, which cannot be restored
+                signal.signal(number, handler)
+        return False
+
+    def handle(self, number, _frame):
+        if self.process is None:
+            self.pending.append(number)
+        else:
+            self.forward(number)
+
+    def forward(self, number):
+        try:
+            self.process.send_signal(number)
+        except (OSError, ValueError):  # gone already; or Windows, where the console signals the child itself
+            pass
+
+    def attach(self, process: subprocess.Popen):
+        self.process = process
+        for number in self.pending:
+            self.forward(number)
 
 
 @lru_cache(maxsize=2)
@@ -366,6 +422,7 @@ def shared_import_directory(*, qualified=False) -> Path:
     if project is None:
         return ASSETS / "scripts"
     directory = Path(tempfile.mkdtemp(prefix="tauceti-imports-"))
+    atexit.register(shutil.rmtree, directory, True)
     materialize(project, directory, policy_dir=checkout_root() / "scripts", qualified=qualified)
     return directory
 
