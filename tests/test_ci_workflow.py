@@ -776,5 +776,27 @@ class SetupFailureTests(unittest.TestCase):
                          ("failure", "shim expiry probe failed \u2014 see failed checker step"))
 
 
+
+class CancelledBuildTests(unittest.TestCase):
+    """A build phase cancelled while it ran (the job's six-hour timeout) is no verdict on the head."""
+
+    verdict = SetupFailureTests.verdict
+
+    def test_a_pr_gets_the_cut_off_description(self):
+        from tauceti_tools.self_tested import CANCELLED_DESCRIPTION, CUT_OFF_DESCRIPTIONS, red_build
+        self.assertIn(CANCELLED_DESCRIPTION, CUT_OFF_DESCRIPTIONS)
+        self.assertEqual(self.verdict(1, SANDBOX_BUILD_OUTCOME="cancelled"), ("failure", CANCELLED_DESCRIPTION))
+        self.assertFalse(red_build("failure", CANCELLED_DESCRIPTION))
+        self.assertLessEqual(len(CANCELLED_DESCRIPTION), 140)
+
+    def test_a_batch_and_a_completed_failure_keep_their_verdicts(self):
+        self.assertEqual(self.verdict(1, SANDBOX_BUILD_OUTCOME="cancelled", IS_BATCH="true"),
+                         ("failure", "sandboxed build, audit, or simp-NF lint failed"))
+        with tempfile.TemporaryDirectory() as runner_temp:
+            self.assertEqual(self.verdict(1, SANDBOX_BUILD_OUTCOME="failure", BUILD_OUTCOME="failure", RUNNER_TEMP=runner_temp),
+                             ("failure", "sandboxed build, audit, or simp-NF lint failed"))
+        self.assertEqual(self.verdict(1, SANDBOX_BUILD_OUTCOME="cancelled", SOURCE_REJECTED="1"),
+                         ("failure", "a pre-build source check failed; see the failed guard step"))
+
 if __name__ == "__main__":
     unittest.main()

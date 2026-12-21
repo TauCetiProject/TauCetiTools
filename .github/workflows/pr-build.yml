@@ -2455,6 +2455,12 @@ jobs:
             state=failure; desc="dot-notation lint did not complete; re-run pr-build"
           elif [ "$source_check" = failure ]; then
             state=failure; desc="a pre-build source check failed; see the failed guard step"
+          elif [ "$SANDBOX_BUILD_OUTCOME" = "cancelled" ] && [ "${IS_BATCH:-}" != "true" ]; then
+            # The build phase was cancelled while it ran, usually at the job's six-hour timeout (a
+            # cold rebuild after a Mathlib bump on a busy Fleet host). It never finished, so this is
+            # no verdict on the head: self_tested.py and ci_recovery.py match this description word
+            # for word, and the bump repair worker does not take it for a red build.
+            state=failure; desc="build cut off: the job was cancelled or timed out before the build finished; CI recovery retries once"
           elif [ "$BUILD_OUTCOME" = "failure" ] && [ "${IS_BATCH:-}" != "true" ] \
              && [ "$SANDBOX_BUILD_OUTCOME" = "failure" ] && [ -s "$RUNNER_TEMP/thread-exhaustion" ]; then
             # ci_recovery.py and self_tested.py match this description word for word: the CI recovery

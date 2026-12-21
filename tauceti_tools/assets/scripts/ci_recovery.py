@@ -230,6 +230,9 @@ def cancelled_before_build(api, repo, run):
 # head was recorded (pr-build.yml). A label event's `skip_build` dispatch cancels an in-flight build
 # through the per-PR concurrency group this way, so such a head can wait any length of time.
 CUT_OFF_DESCRIPTION = self_tested_route.CUT_OFF_DESCRIPTION
+# A build phase cancelled while it ran (usually at the job's six-hour timeout) is reported with its own
+# description and handled exactly like the cut-off above.
+CUT_OFF_DESCRIPTIONS = self_tested_route.CUT_OFF_DESCRIPTIONS
 # The `build` description PR CI posts when its build failed only because the CI host ran out of
 # threads (pr-build.yml, thread_exhaustion.py). Like a cut-off build, the head is owed one retry.
 THREADS_DESCRIPTION = self_tested_route.THREADS_DESCRIPTION
@@ -372,7 +375,7 @@ def interrupted_heads(api, repo, observed, now, memory, api_reserve=0, api_budge
 def cut_off_build(pull):
     """Whether the head's failing `build` status is PR CI's report of a build cut off mid-run."""
     row = build_status(pull["commits"]["nodes"][-1]["commit"]) or {}
-    return row.get("state", "").lower() == "failure" and (row.get("description") or "").startswith(CUT_OFF_DESCRIPTION)
+    return row.get("state", "").lower() == "failure" and (row.get("description") or "").startswith(CUT_OFF_DESCRIPTIONS)
 
 
 def infrastructure_build(pull):

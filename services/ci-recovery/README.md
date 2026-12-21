@@ -82,8 +82,11 @@ cancelled pr-build runs finds the candidates, and each costs one jobs read; the 
 checked before the listing and before each jobs read. A build cut off before that window is found
 through its `build` description instead ("build not run — tested H/B/T identity missing or
 invalid", which PR CI posts when a run is cancelled before it records the tested head; a label
-event's `skip_build` dispatch does this through the per-PR concurrency group): its run is read
-directly, at one run read and one jobs read, and judged the same way, whatever its age.
+event's `skip_build` dispatch does this through the per-PR concurrency group), or through the
+description PR CI posts when the build phase itself was cancelled while it ran ("build cut off: the
+job was cancelled or timed out before the build finished; CI recovery retries once"): its run is read
+directly, at one run read and one jobs read, and judged the same way, whatever its age. Neither
+description is a verdict on the head, so neither removes `self-tested`.
 
 A build that failed only because the CI host ran out of threads gets the same one retry. The
 sandboxed build runs `lake build` under `thread_exhaustion.py`, which exits 75 when the build failed and was not cancelled,
