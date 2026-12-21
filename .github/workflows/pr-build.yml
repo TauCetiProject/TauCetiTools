@@ -2441,7 +2441,10 @@ jobs:
           # a useful build because all harness code is workflow-pinned. A lakefile edit or invalid
           # pin is never executed and therefore reports a required failure rather than pretending
           # that a different configuration built.
-          if [ -n "${GIT_FETCH_FAILED:-}" ] && [ "${IS_BATCH:-}" != "true" ]; then
+          # A main-integration build publishes only its own status, which CI recovery never retries.
+          retryable_fetch=
+          if [ "${IS_BATCH:-}" != "true" ] && [ "${MAIN_INTEGRATION:-false}" != true ]; then retryable_fetch=1; fi
+          if [ -n "${GIT_FETCH_FAILED:-}" ] && [ -n "$retryable_fetch" ]; then
             # Nothing ran after the identity fetch failed, so no other verdict can exist. ci_recovery.py
             # and self_tested.py match this description word for word, as below.
             state=failure; desc="infrastructure failure: a Git fetch from the forge failed; CI recovery retries once"
@@ -2454,8 +2457,9 @@ jobs:
           elif [ "${BUMP_BAD:-}" = "1" ] || [ "${INFRA:-}" = "1" ] \
              || [ "${TOO_LARGE:-}" = "1" ] || [ "${DIFF_UNKNOWN:-}" = "1" ]; then
             state=failure; desc="build not run — see the scope check"
-          elif [ "$SOURCE_FETCH_OUTCOME" = "failure" ] && [ "${IS_BATCH:-}" != "true" ]; then
-            # Every source guard runs after this fetch, so nothing has judged the candidate yet.
+          elif [ "$SOURCE_FETCH_OUTCOME" = "failure" ] && [ "${SOURCE_TRANSFER_FAILED:-}" = 1 ] && [ -n "$retryable_fetch" ]; then
+            # Every attempt of a transfer failed (ci_checkout.py), and every source guard runs after
+            # this fetch, so nothing has judged the candidate yet.
             state=failure; desc="infrastructure failure: a Git fetch from the forge failed; CI recovery retries once"
           elif [ "$SOURCE_FETCH_OUTCOME" = "failure" ]; then
             state=failure; desc="build not run — complete source fetch failed; re-run pr-build"

@@ -34,9 +34,10 @@ GIT_TIMEOUT = 120
 # seconds of jitter.
 FETCH_TIMEOUT = 600
 FETCH_ATTEMPTS = 3
-# `resolve` exits with this code (EX_TEMPFAIL) when Git itself failed or ran past
-# its deadline, so the workflow can report infrastructure rather than a verdict.
-# A rejected identity (a moved head, a diverged staging ref) still exits 1.
+# `resolve` exits with this code (EX_TEMPFAIL) only when a fetch failed or ran
+# past its deadline on every attempt, so the workflow can report infrastructure
+# rather than a verdict. A rejected identity (a moved head, a diverged staging
+# ref, no single merge base) or a local Git failure still exits 1.
 TRANSIENT_EXIT = 75
 
 
@@ -179,6 +180,8 @@ class Git:
                 return run_process_group(command, self.env, FETCH_TIMEOUT)
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
                 if attempt == attempts:
+                    # Only an exhausted transfer is retryable infrastructure (TRANSIENT_EXIT).
+                    error.transfer_exhausted = True
                     raise
                 # Never replay remote stderr: it could contain credentials.
                 reason = (f"exceeded its {FETCH_TIMEOUT}-second deadline" if isinstance(error, subprocess.TimeoutExpired)
@@ -848,6 +851,14 @@ def main():
     scope = commands.add_parser("scope", help="print changed paths (one per line on stdin) needing a human merge")
     scope.add_argument("--lean-root", default="TauCeti")
     args = parser.parse_args()
+    if args.command == "resolve":
+        # A cancelled job signals this process, not the detached Git process group: turn SIGTERM
+        # into SystemExit so run_process_group stops the transfer before Python exits.
+        def cancel(signum, _frame):
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            raise SystemExit(128 + signum)
+
+        signal.signal(signal.SIGTERM, cancel)
     try:
         if args.command == "resolve":
             repository, head_repository, credential = cli_source_repositories(
@@ -877,7 +888,7 @@ def main():
     except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         # Do not print network stderr or the environment: either could contain
         # credentials. Local identity diagnostics above are safe and actionable.
-        transient = isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired))
+        transient = getattr(error, "transfer_exhausted", False)
         diagnostic = (f"Git operation exceeded its {error.timeout:g}-second deadline" if isinstance(error, subprocess.TimeoutExpired)
                       else f"Git operation exited {error.returncode}" if isinstance(error, subprocess.CalledProcessError) else str(error))
         parser.exit(TRANSIENT_EXIT if args.command == "resolve" and transient else 1, f"ci-git: {diagnostic}\n")

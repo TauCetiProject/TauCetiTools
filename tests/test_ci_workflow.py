@@ -775,12 +775,25 @@ class SetupFailureTests(unittest.TestCase):
         # The identity fetch sets INFRA too, which would otherwise read as a scope failure.
         self.assertEqual(self.verdict(0, GIT_FETCH_FAILED="Git identity fetch", INFRA="1"),
                          ("failure", GIT_FETCH_DESCRIPTION))
-        self.assertEqual(self.verdict(0, SOURCE_FETCH_OUTCOME="failure"), ("failure", GIT_FETCH_DESCRIPTION))
+        self.assertEqual(self.verdict(0, SOURCE_FETCH_OUTCOME="failure", SOURCE_TRANSFER_FAILED="1"),
+                         ("failure", GIT_FETCH_DESCRIPTION))
+
+    def test_a_source_fetch_that_failed_after_its_transfer_is_not_retried(self):
+        # A merge-base mismatch or a local write failure fails the step without SOURCE_TRANSFER_FAILED.
+        self.assertEqual(self.verdict(0, SOURCE_FETCH_OUTCOME="failure"),
+                         ("failure", "build not run \u2014 complete source fetch failed; re-run pr-build"))
+
+    def test_main_integration_keeps_its_terminal_git_fetch_failure(self):
+        self.assertEqual(self.verdict(0, GIT_FETCH_FAILED="Git identity fetch", INFRA="1", MAIN_INTEGRATION="true"),
+                         ("failure", "build not run \u2014 see the scope check"))
+        self.assertEqual(self.verdict(0, SOURCE_FETCH_OUTCOME="failure", SOURCE_TRANSFER_FAILED="1",
+                                      MAIN_INTEGRATION="true"),
+                         ("failure", "build not run \u2014 complete source fetch failed; re-run pr-build"))
 
     def test_a_batch_keeps_its_terminal_git_fetch_failure(self):
         self.assertEqual(self.verdict(0, GIT_FETCH_FAILED="Git identity fetch", INFRA="1", IS_BATCH="true"),
                          ("failure", "build not run \u2014 see the scope check"))
-        self.assertEqual(self.verdict(0, SOURCE_FETCH_OUTCOME="failure", IS_BATCH="true"),
+        self.assertEqual(self.verdict(0, SOURCE_FETCH_OUTCOME="failure", SOURCE_TRANSFER_FAILED="1", IS_BATCH="true"),
                          ("failure", "build not run \u2014 complete source fetch failed; re-run pr-build"))
 
     def test_a_rejected_identity_is_not_retried(self):

@@ -285,6 +285,30 @@ class Checkouts(unittest.TestCase):
             self.assertTrue(all(10 <= call.args[0] <= 20 for call in sleep.call_args_list))
             self.assertEqual(git.fetch_timeout, 600)
 
+    def test_only_an_exhausted_transfer_marks_the_fetch_retryable(self):
+        # PR CI reports SOURCE_TRANSFER_FAILED as a Git fetch failure that CI recovery retries once.
+        def cli(error):
+            environment = self.root / f"github-env-{len(list(self.root.glob('github-env-*')))}"
+            environment.touch()
+            argv = ["ci_checkout.py", "fetch", "--repository", "Owner/Repo", "--head-repository", "Owner/Repo",
+                    "--head", self.head, "--base", self.tip, "--mergebase", self.base,
+                    "--workspace", str(self.workspace), "--github-env", str(environment)]
+            with patch.object(checkout, "fetch_sources", side_effect=error), patch.object(sys, "argv", argv), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(checkout.main(), 1)
+            return environment.read_text()
+
+        with tempfile.TemporaryDirectory() as home:
+            git = checkout.SourceGit(self.workspace / "store", home)
+            with patch.object(git, "transfer", side_effect=subprocess.TimeoutExpired("git", 600)), \
+                    patch.object(checkout.time, "sleep"), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(subprocess.TimeoutExpired) as raised:
+                git.fetch_sources("https://github.com/Owner/Repo.git", [])
+        self.assertTrue(raised.exception.transfer_exhausted)
+        self.assertEqual(cli(raised.exception), "SOURCE_TRANSFER_FAILED=1\n")
+        self.assertEqual(cli(ValueError("source history differs from the resolved merge base")), "")
+        self.assertEqual(cli(subprocess.CalledProcessError(1, ["git", "fsck"])), "")
+
     def test_transfer_diagnostics_redact_credentials_and_escape_remote_text(self):
         token = "credential-not-for-logs"
         encoded = base64.b64encode(f"x-access-token:{token}".encode()).decode()

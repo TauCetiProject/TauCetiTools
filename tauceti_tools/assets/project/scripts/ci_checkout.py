@@ -119,6 +119,8 @@ class SourceGit(Git):
                 # syntax, rather than replaying remote text as runner commands.
                 print("CI source fetch failed: " + json.dumps(diagnostic[-4096:]), file=sys.stderr, flush=True)
                 if attempt == attempts:
+                    # The workflow reports only an exhausted transfer as a retryable Git fetch failure.
+                    error.transfer_exhausted = True
                     raise
                 time.sleep(random.randint(10, 20))
 
@@ -377,6 +379,7 @@ def main():
     more.add_argument("--fallback", help="add this path instead of any --path that is not plain")
     args = vars(parser.parse_args())
     action = args.pop("action")
+    environment = None
     try:
         if action == "fetch":
             environment = args.pop("github_env")
@@ -402,6 +405,11 @@ def main():
         # Do not print the credential-bearing environment. The workflow keeps
         # resolved H/B for its existing always-run checkout-failure reporting.
         print(f"::error::CI source checkout failed: {error}", file=sys.stderr)
+        if action == "fetch" and environment is not None and getattr(error, "transfer_exhausted", False):
+            # Every attempt of a transfer failed: infrastructure, which PR CI reports for CI
+            # recovery to retry once. Validation and local failures stay ordinary failures.
+            with contextlib.suppress(OSError), environment.open("a") as stream:
+                stream.write("SOURCE_TRANSFER_FAILED=1\n")
         return 1
     return 0
 
