@@ -623,8 +623,14 @@ jobs:
           identity_args=(--repository "$REPOSITORY" --head-repository "$REPO"
             --head "$SHA" --base-ref "$BASE_REF" --store "$RUNNER_TEMP/ci-identity.git")
           if [ -n "${STAGING_REF:-}" ]; then identity_args+=(--staging-ref "$STAGING_REF"); fi
-          if ! identity=$(python3 gate/scripts/ci_git.py resolve "${identity_args[@]}"); then
+          identity_rc=0
+          identity=$(python3 gate/scripts/ci_git.py resolve "${identity_args[@]}") || identity_rc=$?
+          if [ "$identity_rc" != 0 ]; then
             echo 'INFRA=1' >> "$GITHUB_ENV"
+            # Exit 75: Git itself failed or ran past its deadline on every attempt (ci_git.py
+            # TRANSIENT_EXIT), which says nothing about the candidate. The report posts the
+            # failure CI recovery retries once. A rejected identity exits 1 and stays terminal.
+            if [ "$identity_rc" = 75 ]; then echo 'GIT_FETCH_FAILED=Git identity fetch' >> "$GITHUB_ENV"; fi
             echo "::error::Git identity unavailable; reporting failure on the known head without building"
             exit 1
           fi
@@ -2435,7 +2441,11 @@ jobs:
           # a useful build because all harness code is workflow-pinned. A lakefile edit or invalid
           # pin is never executed and therefore reports a required failure rather than pretending
           # that a different configuration built.
-          if [ "${INTEGRATION_CONFLICT:-}" = "1" ]; then
+          if [ -n "${GIT_FETCH_FAILED:-}" ] && [ "${IS_BATCH:-}" != "true" ]; then
+            # Nothing ran after the identity fetch failed, so no other verdict can exist. ci_recovery.py
+            # and self_tested.py match this description word for word, as below.
+            state=failure; desc="infrastructure failure: a Git fetch from the forge failed; CI recovery retries once"
+          elif [ "${INTEGRATION_CONFLICT:-}" = "1" ]; then
             state=failure; desc="integration with captured main conflicts; the PR needs a rebase onto main, see H/B in run"
           elif [ "${INTEGRATION_BAD:-}" = "1" ]; then
             state=failure; desc="build not run — integration preparation failed; see H/B diagnostics in run"
@@ -2444,6 +2454,9 @@ jobs:
           elif [ "${BUMP_BAD:-}" = "1" ] || [ "${INFRA:-}" = "1" ] \
              || [ "${TOO_LARGE:-}" = "1" ] || [ "${DIFF_UNKNOWN:-}" = "1" ]; then
             state=failure; desc="build not run — see the scope check"
+          elif [ "$SOURCE_FETCH_OUTCOME" = "failure" ] && [ "${IS_BATCH:-}" != "true" ]; then
+            # Every source guard runs after this fetch, so nothing has judged the candidate yet.
+            state=failure; desc="infrastructure failure: a Git fetch from the forge failed; CI recovery retries once"
           elif [ "$SOURCE_FETCH_OUTCOME" = "failure" ]; then
             state=failure; desc="build not run — complete source fetch failed; re-run pr-build"
           elif [ -n "$setup_failed" ] && [ "${IS_BATCH:-}" != "true" ]; then

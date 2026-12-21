@@ -138,7 +138,35 @@ class CiGitTests(unittest.TestCase):
         self.assertEqual(len(backoffs), 1)
         self.assertTrue(10 <= backoffs[0] <= 20)
         written = "".join(call.args[0] for call in stderr.write.call_args_list)
-        self.assertIn("fetch attempt 1/3 exceeded its 120-second deadline; retrying", written)
+        self.assertIn("fetch attempt 1/3 exceeded its 600-second deadline; retrying", written)
+
+    def test_identity_fetch_attempts_get_the_source_fetch_deadline(self):
+        # A slow link moves the commit history in minutes; a two-minute attempt restarted it from nothing.
+        real = ci_git.run_process_group
+        timeouts = []
+
+        def record(command, env, timeout):
+            timeouts.append(timeout)
+            return real(command, env, timeout)
+
+        with patch.object(ci_git, "run_process_group", side_effect=record):
+            self.resolve(head_repository="Fork/Repo", head=self.base)
+        self.assertEqual(timeouts, [ci_git.FETCH_TIMEOUT, ci_git.FETCH_TIMEOUT])
+        self.assertEqual(ci_git.FETCH_TIMEOUT, 600)
+
+    def test_resolve_exits_transient_only_when_git_failed(self):
+        def exit_code(error):
+            argv = ["ci_git.py", "resolve", "--repository", "Owner/Repo", "--head-repository", "Owner/Repo",
+                    "--head", self.head, "--base-ref", "main", "--store", str(self.root / "cli.git")]
+            with patch.object(ci_git, "resolve", side_effect=error), patch.object(sys, "argv", argv), \
+                    patch("sys.stderr"), self.assertRaises(SystemExit) as stopped:
+                ci_git.main()
+            return stopped.exception.code
+
+        self.assertEqual(exit_code(subprocess.TimeoutExpired(["git", "fetch"], 600)), ci_git.TRANSIENT_EXIT)
+        self.assertEqual(exit_code(subprocess.CalledProcessError(128, ["git", "fetch"])), ci_git.TRANSIENT_EXIT)
+        self.assertEqual(exit_code(ValueError("candidate ref differs from this dispatch")), 1)
+        self.assertEqual(ci_git.TRANSIENT_EXIT, 75)
 
     def test_identity_fetch_fails_closed_after_three_attempts(self):
         def stall(command, env, timeout):

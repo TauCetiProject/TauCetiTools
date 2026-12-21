@@ -117,6 +117,12 @@ shim probe, which needs elan and bubblewrap, and posts the `build` description "
 failure: a runner setup step failed; CI recovery retries once"; the run's warning names the step. A
 queue batch gets a terminal failure naming the step instead.
 
+A build that never started because Git could not fetch from the forge is handled the same way. That is
+the identity fetch in "Resolve PR head" (`ci_git.py resolve` exits 75 once every attempt failed or ran
+past its deadline; a rejected identity, such as a moved head, exits 1 and stays terminal) or the
+complete source history fetch. PR CI posts the `build` description "infrastructure failure: a Git
+fetch from the forge failed; CI recovery retries once". A queue batch keeps its terminal failure.
+
 Each pass also reports stuck heads: open, non-draft, non-`self-tested` heads that, three hours after
 their last push, have no `build` status and no live pr-build, or whose build and its one retry were
 both interrupted, and that carry none of the final-state labels (`awaiting-author`,

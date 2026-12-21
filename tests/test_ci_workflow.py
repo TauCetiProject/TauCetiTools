@@ -769,6 +769,26 @@ class SetupFailureTests(unittest.TestCase):
                 self.assertEqual(self.verdict(1, SETUP_FAILED=failed, SOURCE_REJECTED="1", IS_BATCH="true"),
                                  ("failure", "a pre-build source check failed; see the failed guard step"))
 
+    def test_a_failed_git_fetch_gets_the_failure_ci_recovery_retries_once(self):
+        from tauceti_tools.self_tested import GIT_FETCH_DESCRIPTION, INFRASTRUCTURE_DESCRIPTIONS
+        self.assertIn(GIT_FETCH_DESCRIPTION, INFRASTRUCTURE_DESCRIPTIONS)
+        # The identity fetch sets INFRA too, which would otherwise read as a scope failure.
+        self.assertEqual(self.verdict(0, GIT_FETCH_FAILED="Git identity fetch", INFRA="1"),
+                         ("failure", GIT_FETCH_DESCRIPTION))
+        self.assertEqual(self.verdict(0, SOURCE_FETCH_OUTCOME="failure"), ("failure", GIT_FETCH_DESCRIPTION))
+
+    def test_a_batch_keeps_its_terminal_git_fetch_failure(self):
+        self.assertEqual(self.verdict(0, GIT_FETCH_FAILED="Git identity fetch", INFRA="1", IS_BATCH="true"),
+                         ("failure", "build not run \u2014 see the scope check"))
+        self.assertEqual(self.verdict(0, SOURCE_FETCH_OUTCOME="failure", IS_BATCH="true"),
+                         ("failure", "build not run \u2014 complete source fetch failed; re-run pr-build"))
+
+    def test_a_rejected_identity_is_not_retried(self):
+        # ci_git.py exits 1 for a rejected identity, so the step sets INFRA without GIT_FETCH_FAILED.
+        self.assertEqual(self.verdict(0, INFRA="1"), ("failure", "build not run \u2014 see the scope check"))
+        resolver = shell_for("Resolve PR head")
+        self.assertIn('if [ "$identity_rc" = 75 ]; then echo \'GIT_FETCH_FAILED=Git identity fetch\'', resolver)
+
     def test_without_a_setup_failure_the_verdicts_are_unchanged(self):
         from tauceti_tools.self_tested import CUT_OFF_DESCRIPTION
         self.assertEqual(self.verdict(0), ("failure", CUT_OFF_DESCRIPTION))
