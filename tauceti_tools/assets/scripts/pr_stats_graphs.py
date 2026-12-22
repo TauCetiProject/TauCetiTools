@@ -279,6 +279,10 @@ UPDATED_PR_PAGE_QUERY = PR_PAGE_QUERY.replace(
     "orderBy:{field:CREATED_AT, direction:ASC}", "orderBy:{field:UPDATED_AT, direction:DESC}")
 # Read again this far behind the previous listing's start, for an update GitHub indexed late.
 PR_LISTING_OVERLAP = timedelta(hours=1)
+# A new PR updated during one walk is missed by it, so while PRs are missing walk again, back to the
+# start of the last walk and a little further. Each is far shorter than the one before.
+PR_LISTING_PASSES = 5
+PR_PASS_OVERLAP = timedelta(minutes=5)
 # `updatedAt` misses a few changes, such as an author's new login, so list everything this often.
 PR_FULL_LISTING_DAYS = 7
 # A snapshot from before `prs_listed_at` was recorded says only when it was finished. Its listing began
@@ -490,8 +494,8 @@ def fetch_pr_pages(repo: str) -> list[dict]:
 def fetch_updated_prs(repo: str, since: datetime) -> tuple[list[dict], int | None]:
     """The PRs updated at or after `since`, and how many the repository has in all.
 
-    A PR updated during the walk moves to the front, past the pages already read. It was updated
-    after the walk began, which is where the next listing starts, so that one reads it.
+    A PR updated during the walk moves to the front, past the pages already read, and is missed.
+    It was updated after the walk began, so a walk back to there reads it.
     """
     owner, name = split_repo(repo)
     cursor = total = None
@@ -519,7 +523,7 @@ def list_prs(repo: str, previous: dict | None = None,
     at 64,000. The rest come from the snapshot as it recorded them, landings included, so
     it must have been made under the same MERGE_EVIDENCE. Everything is listed when there is
     no such snapshot, when the last full listing is PR_FULL_LISTING_DAYS old, and when
-    the result does not have as many PRs as GitHub counts.
+    after PR_LISTING_PASSES the result still does not have as many PRs as GitHub counts.
 
     Returns the PRs by number, and what the snapshot records for the next listing.
     """
@@ -531,14 +535,18 @@ def list_prs(repo: str, previous: dict | None = None,
         listed = full = parse_dt(previous["fetched_at"]) - PR_LISTING_MAX_AGE
     if (listed and full and now - full < timedelta(days=PR_FULL_LISTING_DAYS)
             and previous.get("merge_evidence") == MERGE_EVIDENCE):
-        updated, total = fetch_updated_prs(repo, listed - PR_LISTING_OVERLAP)
         prs = {entry["number"]: dict(entry) for entry in previous["prs"]}
-        prs.update((pr["number"], pr) for pr in updated)
-        if len(prs) == total:
-            print(f"listed {len(updated):,} PRs updated since {iso_z(listed)}, of {total:,}",
-                  file=sys.stderr)
-            return ([prs[number] for number in sorted(prs)],
-                    {"prs_listed_at": iso_z(now), "prs_fully_listed_at": iso_z(full)})
+        since = listed - PR_LISTING_OVERLAP
+        for _ in range(PR_LISTING_PASSES):
+            began = datetime.now(timezone.utc)
+            updated, total = fetch_updated_prs(repo, since)
+            prs.update((pr["number"], pr) for pr in updated)
+            print(f"listed {len(updated):,} PRs updated since {iso_z(since)}: "
+                  f"{len(prs):,} known, of {total:,}", file=sys.stderr)
+            if len(prs) == total:
+                return ([prs[number] for number in sorted(prs)],
+                        {"prs_listed_at": iso_z(now), "prs_fully_listed_at": iso_z(full)})
+            since = began - PR_PASS_OVERLAP
         print(f"{len(prs):,} PRs are known and GitHub counts {total}; listing them all",
               file=sys.stderr)
     prs = fetch_pr_pages(repo)

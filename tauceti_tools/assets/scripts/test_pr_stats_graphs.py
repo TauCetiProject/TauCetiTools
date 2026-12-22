@@ -342,6 +342,16 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual((full, prs[0]["updated_at"]), (0, timestamp(10, 14)))
         self.assertEqual(state, {"prs_listed_at": timestamp(12), "prs_fully_listed_at": timestamp(10, 12)})
 
+    def test_a_new_pull_request_missed_by_one_walk_is_found_by_the_next(self):
+        previous = self.listed([self.node(1, 2), self.node(2, 2)])
+        # Number 3 is updated during the first walk, which so misses it although GitHub counts it.
+        moved = {**self.node(3, 11), "updatedAt": datetime.now(UTC).isoformat()}
+        replies = (self.pages([self.node(2, 11), self.node(1, 2)], 3)
+                   + self.pages([moved, self.node(2, 11), self.node(1, 2)], 3))
+        prs, state, _, full = self.list_with(previous, replies)
+        self.assertEqual(([pr["number"] for pr in prs], full), ([1, 2, 3], 0))
+        self.assertEqual(state["prs_listed_at"], timestamp(12))
+
     def test_an_update_just_before_the_last_listing_is_read_again(self):
         previous = self.listed([self.node(1, 2), self.node(2, 2)])
         prs, *_ = self.list_with(previous, self.pages([self.node(1, 9, hour=23), self.node(2, 2)], 2))
@@ -366,7 +376,8 @@ class MetricsTest(unittest.TestCase):
         ]:
             with self.subTest(name):
                 prs, state, _, full = self.list_with(
-                    previous, self.pages([self.node(1, 2), self.node(2, 2)], total), everything)
+                    previous, self.pages([self.node(1, 2), self.node(2, 2)], total) * stats.PR_LISTING_PASSES,
+                    everything)
                 self.assertEqual((full, len(prs)), (1, 2))
                 self.assertEqual(state["prs_fully_listed_at"], timestamp(12))
 
