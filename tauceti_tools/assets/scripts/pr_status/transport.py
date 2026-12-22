@@ -14,6 +14,10 @@ import time
 
 from github_api import APIError, GitHub, QuotaState
 
+# Pull requests past the one being assessed whose commits are fetched along with its own. Another
+# hundred add about a second to a fetch; a batch that stops early has fetched at most these in vain.
+PREFETCH = 100
+
 
 class ReconciliationAPI:
     def __init__(self, holds=(), *, decisions=None, comparisons=None):
@@ -33,6 +37,8 @@ class ReconciliationAPI:
         self.known_labels = set()
         self.shared_evidence = None
         self.git_cache = None
+        self.upcoming = []  # open PRs the batch will assess, in order, whose commits are not fetched yet
+        self.prefetch_lock = threading.Lock()
         if os.environ.get('TAUCETI_PR_STATUS_SHARED_EVIDENCE') == 'true':
             from shared import Evidence
             self.shared_evidence = Evidence(os.environ.get('GH_REPO', 'TauCetiProject/TauCeti'))
@@ -56,6 +62,7 @@ class ReconciliationAPI:
                     self.git_stats['fetches'] += 1
             return git_inputs._git(directory, args, *a, **kw)
         started = time.monotonic()
+        self.prefetch('https://github.com/'+repository, number, run_git)
         value = git_inputs.merge_base('https://github.com/'+repository, base, head,
                                      cache_dir=self.git_cache, run_git=run_git)
         with self.decision_lock:
@@ -67,6 +74,24 @@ class ReconciliationAPI:
                 record['paths'] = cached['paths']
             self.comparisons[str(number)] = record
         return value
+
+    def prefetch(self, remote, number, run_git):
+        """Fetch this PR's commits together with those of the PRs due next, once for each PR.
+
+        `refs/pull/N/head` outlives a deleted branch or fork, and a head that has moved since the
+        shared evidence was read does not fail the others: `merge_base` fetches that one by its SHA.
+        """
+        from tauceti_tools import git_inputs
+        with self.prefetch_lock:  # PRs of a fetch under way wait here instead of fetching their own
+            if number not in self.upcoming:
+                return
+            end = self.upcoming.index(number) + 1 + PREFETCH
+            chunk, self.upcoming = self.upcoming[:end], self.upcoming[end:]
+            try:
+                git_inputs.prefetch_ancestry(remote, ['refs/heads/main', *(f'refs/pull/{n}/head' for n in chunk)],
+                                             cache_dir=self.git_cache, run_git=run_git)
+            except (RuntimeError, OSError) as exc:
+                print(f'could not fetch {len(chunk)} PRs together, fetching each alone: {exc}', flush=True)
 
     def changed_paths(self, repository, number, merge_base, head):
         from readiness import diff_engine

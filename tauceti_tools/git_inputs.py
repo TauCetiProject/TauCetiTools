@@ -25,6 +25,7 @@ MAX_BYTES = 64 << 20
 # about 6 MB; TauCeti's trees are about 0.4 MB and its largest tracked file under 0.3 MB.
 MAX_FETCH_BYTES = 256 << 20
 FETCH_TIMEOUT = 300  # seconds, per git call
+PREFETCH_TIMEOUT = 120  # seconds; a prefetch only saves later fetches, so it gives up sooner
 DIFF_TIMEOUT = 300
 # The only variables git sees. Everything else (GH_TOKEN, GITHUB_TOKEN, provider API keys,
 # GIT_ASKPASS, SSH_ASKPASS, GIT_SSH*, GIT_CONFIG_*, GIT_DIR, ...) is dropped.
@@ -256,6 +257,56 @@ def _git(d, args, env, timeout, sink=None, limit=MAX_BYTES, stdin=b"", disk_cap=
 
 
 @contextlib.contextmanager
+def _locked_cache(cache_dir):
+    """Hold `cache_dir`, created if missing, against every other writer."""
+    os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+    with open(os.fspath(cache_dir) + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        held = _HELD_LOCKS.set((*_HELD_LOCKS.get(), lock.fileno()))
+        try:
+            yield os.fspath(cache_dir)
+        finally:
+            _HELD_LOCKS.reset(held)
+
+
+def _remove_partial_fetch(directory):
+    """Delete what a killed fetch left in a cache. Call only while holding its lock."""
+    # A fetch killed at its timeout, disk cap or interruption leaves its shallow.lock here,
+    # where it would fail every later fetch. Our flock excludes any live fetch: every git
+    # inherits the flock (_HELD_LOCKS), so it outlives a killed owner until _GIT_OWNER has
+    # killed that owner's git too. The lock is therefore stale.
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(os.path.join(directory, "shallow.lock"))
+    # So is its partial pack, which no longer counts towards the next fetch's disk cap.
+    for partial in glob.glob("objects/pack/tmp_pack_*", root_dir=directory):
+        os.unlink(os.path.join(directory, partial))
+
+
+def _is_shallow(directory):
+    path = os.path.join(directory, "shallow")
+    return os.path.isfile(path) and os.path.getsize(path) > 0
+
+
+def _local_ancestry_env(env):
+    """Read commit ancestry from the cache alone: no lazy fetch, no enclosing repository, and no
+    shallow boundary, so history that is not all here is an error instead of a wrong answer."""
+    return {**env, "GIT_NO_LAZY_FETCH": "1", "GIT_DIR": ".", "GIT_SHALLOW_FILE": ""}
+
+
+def _has_ancestry(run_git, directory, env, *shas):
+    """Whether a cache holds these exact commits. Git adds a `--filter` fetch as one finished pack,
+    however small, so a commit seen while another thread fetches has its ancestors."""
+    if _is_shallow(directory):
+        return False
+    try:
+        objects = run_git(directory, ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                          _local_ancestry_env(env), DIFF_TIMEOUT, stdin="".join(f"{sha}\n" for sha in shas).encode())
+    except RuntimeError:
+        return False  # Not initialised yet: the caller fetches under the lock.
+    return objects.decode().splitlines() == [f"{sha} commit" for sha in shas]
+
+
+@contextlib.contextmanager
 def snapshot(
     remote,
     base,
@@ -272,16 +323,17 @@ def snapshot(
     """Fetch both endpoints together; keep protocol/credential policy with the caller."""
     run_git = _git if run_git is None else run_git
     env = _git_env() if environment is None else environment
+    if ancestry and not all(re.fullmatch('[0-9a-f]{40}', sha) for sha in (base, head)):
+        raise ValueError('Ancestry snapshots require exact commit identities')
     with contextlib.ExitStack() as lifetime:
         if cache_dir is None:
             directory = lifetime.enter_context(tempfile.TemporaryDirectory(prefix="pr-diff-", dir=parent))
         else:
-            os.makedirs(cache_dir, mode=0o700, exist_ok=True)
-            lock = lifetime.enter_context(open(os.fspath(cache_dir) + ".lock", "a"))
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            held = _HELD_LOCKS.set((*_HELD_LOCKS.get(), lock.fileno()))
-            lifetime.callback(_HELD_LOCKS.reset, held)
             directory = os.fspath(cache_dir)
+            if ancestry and _has_ancestry(run_git, directory, env, base, head):
+                yield directory, env  # Nothing to write, so no lock.
+                return
+            lifetime.enter_context(_locked_cache(cache_dir))
         run_git(directory, ["init", "-q", "--bare"], env, FETCH_TIMEOUT)
         run_git(directory, ["config", "remote.origin.url", remote], env, FETCH_TIMEOUT)
         refs = (
@@ -289,26 +341,11 @@ def snapshot(
             if cache_dir is None
             else [f"+{base}:refs/tauceti/review/base", f"+{head}:refs/tauceti/review/head"]
         )
-        if ancestry and not all(re.fullmatch('[0-9a-f]{40}', sha) for sha in (base, head)):
-            raise ValueError('Ancestry snapshots require exact commit identities')
-        shallow = os.path.isfile(os.path.join(directory, 'shallow')) and os.path.getsize(os.path.join(directory, 'shallow')) > 0
-        known = False
-        if ancestry and cache_dir is not None and not shallow:
-            objects = run_git(directory, ['cat-file', '--batch-check=%(objectname) %(objecttype)'],
-                              {**env, 'GIT_NO_LAZY_FETCH': '1'},
-                              DIFF_TIMEOUT, stdin=(base+'\n'+head+'\n').encode())
-            known = objects.decode().splitlines() == [base+' commit', head+' commit']
-        if not known:
+        shallow = _is_shallow(directory)
+        # Another thread may have fetched them while this one waited for the lock.
+        if not (ancestry and cache_dir is not None and _has_ancestry(run_git, directory, env, base, head)):
             if cache_dir is not None:
-                # A fetch killed at its timeout, disk cap or interruption leaves its shallow.lock here,
-                # where it would fail every later fetch. Our flock excludes any live fetch: every git
-                # inherits the flock (_HELD_LOCKS), so it outlives a killed owner until _GIT_OWNER has
-                # killed that owner's git too. The lock is therefore stale.
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(os.path.join(directory, "shallow.lock"))
-                # So is its partial pack, which no longer counts towards the next fetch's disk cap.
-                for partial in glob.glob("objects/pack/tmp_pack_*", root_dir=directory):
-                    os.unlink(os.path.join(directory, partial))
+                _remove_partial_fetch(directory)
             run_git(
                 directory,
                 [
@@ -330,7 +367,27 @@ def snapshot(
                 disk_held=_du(directory) if cache_dir is not None and fetch_limit is not None else 0,
                 config=("http.lowSpeedLimit=1", f"http.lowSpeedTime={FETCH_TIMEOUT}") if complete else (),
             )
+        if ancestry and cache_dir is not None:
+            lifetime.close()  # Release the lock: the caller only reads, and no fetch deletes a pack.
         yield directory, env
+
+
+def prefetch_ancestry(remote, refs, *, cache_dir, run_git=None):
+    """Fetch the commit ancestry of many refs into a `merge_base` cache with one request.
+
+    This only saves `merge_base` its own fetches: that still checks for the exact commits it is
+    asked about and fetches any that did not arrive. Every ref must exist, or git fetches none.
+    """
+    run_git = _git if run_git is None else run_git
+    env = _git_env()
+    with _locked_cache(cache_dir) as directory:
+        run_git(directory, ["init", "-q", "--bare"], env, FETCH_TIMEOUT)
+        run_git(directory, ["config", "remote.origin.url", remote], env, FETCH_TIMEOUT)
+        _remove_partial_fetch(directory)
+        # Kept refs tell the next fetch what is already here.
+        run_git(directory, ["fetch", "-q", "--no-tags", "--no-auto-maintenance", "--filter=tree:0", "origin",
+                            *(f"+{ref}:refs/tauceti/prefetch/{ref.removeprefix('refs/')}" for ref in refs)],
+                env, PREFETCH_TIMEOUT, disk_cap=MAX_FETCH_BYTES, disk_held=_du(directory))
 
 
 def merge_base(remote, base, head, *, cache_dir=None, run_git=None):
@@ -343,7 +400,7 @@ def merge_base(remote, base, head, *, cache_dir=None, run_git=None):
     run_git = _git if run_git is None else run_git
     with snapshot(remote, base, head, cache_dir=cache_dir, ancestry=True, run_git=run_git) as (directory, env):
         value = run_git(directory, ['merge-base', '--all', base, head],
-                     {**env, 'GIT_NO_LAZY_FETCH': '1'}, DIFF_TIMEOUT).decode().splitlines()
+                     _local_ancestry_env(env), DIFF_TIMEOUT).decode().splitlines()
     if len(value) != 1 or not re.fullmatch('[0-9a-f]{40}', value[0]):
         raise PreparationUnavailable('No unique merge base from verified commit ancestry')
     return value[0]
