@@ -134,7 +134,7 @@ class LocalChecks(unittest.TestCase):
         outside = self.root / "outside.txt"
         outside.write_text("not ours\n")
         outside.chmod(0o400)
-        with patch.object(checks.tempfile, "tempdir", str(scratch_root)):
+        with patch.object(tempfile, "tempdir", str(scratch_root)):
             with self.assertRaises(RuntimeError):
                 with checks.scratch("local-dot-notation-") as directory:
                     self.assertEqual(directory.parent, scratch_root)  # TMPDIR, through tempfile
@@ -163,7 +163,7 @@ class LocalChecks(unittest.TestCase):
             return block()
 
         with (
-            patch.object(checks.tempfile, "tempdir", str(scratch_root)),
+            patch.object(tempfile, "tempdir", str(scratch_root)),
             patch.object(checks, "_block_termination", side_effect=interrupted),
         ):
             with self.assertRaises(checks.Terminated):
@@ -183,7 +183,7 @@ class LocalChecks(unittest.TestCase):
             self.assertEqual((base / "A.lean").read_text(), "module\n")
 
         selected = checks.scope(self.root, self.base, "ordinary")
-        with patch.object(checks.tempfile, "tempdir", str(scratch_root)):
+        with patch.object(tempfile, "tempdir", str(scratch_root)):
             with patch.object(checks, "run", side_effect=record):
                 checks.dot_notation(self.root, selected, self.root / "modules.txt")
             self.assertEqual(seen, [["TauCeti"]])  # no base.tar beside the tree

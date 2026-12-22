@@ -17,6 +17,7 @@ import threading
 from functools import lru_cache
 from pathlib import Path
 
+from . import owned_scratch
 from .project import CANONICAL, ConfigError, Project, bootstrap, bootstrap_qualified, checkout_root
 
 HERE = Path(__file__).resolve().parent
@@ -344,6 +345,7 @@ def run_script(name: str, args: list[str], project: Project | None = None) -> in
     if project is None:
         project = (bootstrap_qualified if name in LOCAL_SCRIPTS else bootstrap)([])
     with ForwardedSignals() as signals:
+        owned_scratch.sweep()  # rendered scripts and check trees of runs killed with SIGKILL
         destination = None
         try:
             if project is None:
@@ -351,7 +353,7 @@ def run_script(name: str, args: list[str], project: Project | None = None) -> in
                 executable = source
             else:
                 root = checkout_root()
-                destination = Path(tempfile.mkdtemp(prefix="tauceti-scripts-"))
+                destination = owned_scratch.mkdtemp("tauceti-scripts-")
                 materialize(project, destination, policy_dir=root / "scripts", qualified=name in LOCAL_SCRIPTS)
                 executable = destination / name
             # Resolve bash through PATH: on Windows a bare "bash" finds System32's WSL launcher first.
@@ -421,7 +423,7 @@ def shared_import_directory(*, qualified=False) -> Path:
     project = (bootstrap_qualified if qualified else bootstrap)([])
     if project is None:
         return ASSETS / "scripts"
-    directory = Path(tempfile.mkdtemp(prefix="tauceti-imports-"))
+    directory = owned_scratch.mkdtemp("tauceti-imports-")
     atexit.register(shutil.rmtree, directory, True)
     materialize(project, directory, policy_dir=checkout_root() / "scripts", qualified=qualified)
     return directory
