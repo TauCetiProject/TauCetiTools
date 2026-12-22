@@ -4,6 +4,8 @@
 import base64
 import copy
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -55,33 +57,55 @@ def content(target):
 
 
 OLD_HEAD, NEW_HEAD = (c * 40 for c in "ef")
+MAIN, MERGED = (c * 40 for c in "45")
+
+
+def statuses(*rows, total=None):
+    """A combined commit status response with `(context, state[, description])` rows."""
+    found = [dict(context=r[0], state=r[1], description=(r[2] if len(r) > 2 else "")) for r in rows]
+    return {"statuses": found, "total_count": len(found) if total is None else total}
+
+
+GREEN = statuses(("build", "success"), ("bump-guard", "success"))
 
 
 class FakeGitHub:
     """Routes the GitHub reads a retarget makes. The old bump #7 targets NEW."""
 
-    def __init__(self, age_hours=bl.BUMP_RETARGET_HOURS + 1, labels=(), existing=(), carried="ahead"):
+    def __init__(self, age_hours=bl.BUMP_RETARGET_HOURS + 1, labels=(), existing=(), carried="ahead",
+                 statuses=GREEN, title=f"chore: bump Mathlib to {NEW[:8]}"):
         self.old = pr(
             number=7,
             state="open",
+            title=title,
             head={"sha": OLD_HEAD, "ref": f"bump-mathlib/{NEW}", "repo": {"full_name": bl.REPO}},
             labels=[{"name": name} for name in labels],
         )
         self.new = pr(
             number=8,
             state="open",
+            title=f"chore: bump Mathlib to {TIP[:8]}",
             head={"sha": NEW_HEAD, "ref": f"bump-mathlib/{TIP}", "repo": {"full_name": bl.REPO}},
             body="Bump\n\n<!-- tauceti-retarget-from: #7 -->\n",
         )
         self.age_hours = age_hours
         self.existing = list(existing)
         self.carried = carried
+        self.statuses = statuses
         self.calls = []
 
     def api(self, path):
         self.calls.append(path)
         if path == f"repos/{bl.REPO}/pulls/7":
             return self.old
+        if path == f"repos/{bl.REPO}/pulls/8":
+            return self.new
+        if path.startswith(f"repos/{bl.REPO}/commits/{OLD_HEAD}/status"):
+            if isinstance(self.statuses, Exception):
+                raise self.statuses
+            return self.statuses
+        if path.startswith(f"repos/{bl.MATHLIB}/actions/workflows/build.yml/runs?head_sha="):
+            return {"workflow_runs": [run(path.split("head_sha=")[1].split("&")[0])]}
         if path.startswith(f"repos/{bl.REPO}/contents/lake-manifest.json?ref="):
             ref = path.split("ref=")[1]
             return content(NEW if ref == OLD_HEAD else TIP)
@@ -416,16 +440,18 @@ class BumpTests(unittest.TestCase):
 
 
 class RetargetTests(unittest.TestCase):
-    def publish(self, github, *, waiting=(), queue_error=None):
-        """Publish TIP with the stale (or fresh) active bump #7 open; return the commands."""
+    def publish(self, github, *, waiting=(), queue_error=None, target=TIP, merge_error=None):
+        """Publish `target` with the active bump #7 open; return the commands."""
         fixtures = Path(__file__).with_name("bump_manifest_fixtures")
         base, upstream = (
             json.loads((fixtures / name).read_text()) for name in ["base.json", "mathlib.json"]
         )
 
         def cmd(args, **kwargs):
+            if args[:2] == ["git", "merge"] and args[2] != "--abort" and merge_error:
+                raise RuntimeError(merge_error)
             if args[:3] == ["git", "rev-parse", "HEAD"]:
-                return OLD
+                return MAIN if "cwd" not in kwargs else MERGED
             if args[:3] == ["git", "rev-parse", "FETCH_HEAD"]:
                 return OLD_HEAD
             return ""
@@ -447,8 +473,13 @@ class RetargetTests(unittest.TestCase):
                 bl, "queue_waiting", side_effect=queue_error, return_value=set(waiting)
             ),
         ):
-            bl.publish(TIP, 42)
-        return [c.args[0] for c in commands.call_args_list]
+            bl.publish(target, 42)
+        self.commands = [c.args[0] for c in commands.call_args_list]
+        self.kwargs = [c.kwargs for c in commands.call_args_list]
+        return self.commands
+
+    def bodies(self):
+        return [c.args[1] for c in self.writes.call_args_list if c.args[0].name == "body.md"]
 
     @staticmethod
     def pushed(commands):
@@ -458,55 +489,183 @@ class RetargetTests(unittest.TestCase):
     def closed(commands):
         return [c for c in commands if c[:3] == ["gh", "pr", "close"]]
 
-    def test_a_stale_active_bump_is_retargeted_from_its_head(self):
+    @staticmethod
+    def edited(commands):
+        return [c for c in commands if c[:3] == ["gh", "pr", "edit"]]
+
+    @staticmethod
+    def created(commands):
+        return [c for c in commands if c[:3] == ["gh", "pr", "create"]]
+
+    def assert_untouched(self, commands, github):
+        self.assertEqual(self.pushed(commands), [])
+        self.assertEqual(self.closed(commands), [])
+        self.assertEqual(self.edited(commands), [])
+        self.assertEqual(self.created(commands), [])
+        self.assertFalse(any(c[:2] == ["git", "merge"] for c in commands))
+        self.assertFalse(any("actions/runs/" in path for path in github.calls))
+
+    def test_a_green_stale_bump_moves_in_place_after_merging_main(self):
         commands = self.publish(github := FakeGitHub())
-        self.assertIn(["git", "fetch", "--no-tags", "origin", f"refs/heads/bump-mathlib/{NEW}"], commands)
+        branch = f"bump-mathlib/{NEW}"
+        self.assertIn(["git", "fetch", "--no-tags", "origin", f"refs/heads/{branch}"], commands)
         worktrees = [c for c in commands if c[:3] == ["git", "worktree", "add"]]
-        self.assertTrue(worktrees and all(c[-1] == OLD_HEAD for c in worktrees))
-        self.assertEqual(len(worktrees), 2)
+        # The candidate starts at the old head; the trusted base is the head with main merged in.
+        self.assertEqual([c[-1] for c in worktrees], [OLD_HEAD, MERGED])
+        merge = next(c for c in commands if c[:2] == ["git", "merge"])
+        self.assertEqual(merge[-1], MAIN)
+        merge_kwargs = self.kwargs[commands.index(merge)]
+        self.assertTrue(str(merge_kwargs["cwd"]).endswith("/candidate"))
+        self.assertEqual(merge_kwargs["env"]["GIT_AUTHOR_NAME"], bl.BOT)
         check = next(c for c in commands if c[0] == "bash")
         self.assertEqual(check[2], check[3])
         self.assertTrue(check[2].endswith("/base"))
+        self.assertTrue(check[4].endswith("/candidate"))
+        # The same branch moves forward, leased on the exact head read: no new branch or PR.
         self.assertEqual(
             self.pushed(commands),
-            [["git", "push", f"--force-with-lease=refs/heads/bump-mathlib/{TIP}:", "origin",
-              f"HEAD:refs/heads/bump-mathlib/{TIP}"]],
+            [["git", "push", f"--force-with-lease=refs/heads/{branch}:{OLD_HEAD}", "origin",
+              f"HEAD:refs/heads/{branch}"]],
         )
-        created = [c for c in commands if c[:3] == ["gh", "pr", "create"]]
-        self.assertEqual(len(created), 1)
-        self.assertEqual(created[0][created[0].index("--title") + 1], f"chore: bump Mathlib to {TIP[:8]}")
-        self.assertEqual(
-            self.closed(commands),
-            [["gh", "pr", "close", "7", "--repo", bl.REPO, "--comment",
-              "Retargeted to #8; the adaptation commits carry over."]],
-        )
-        self.assertTrue(any(f"compare/{OLD_HEAD}...{NEW_HEAD}" in p for p in github.calls))
-
-    def test_retarget_body_names_and_marks_its_predecessor(self):
-        self.publish(FakeGitHub())
-        bodies = [c.args[1] for c in self.writes.call_args_list if c.args[0].name == "body.md"]
-        self.assertEqual(len(bodies), 1)
-        self.assertIn("This bump continues #7", bodies[0])
-        self.assertIn("carries its source repairs", bodies[0])
-        self.assertEqual(bl.continuations([pr(number=7), pr(number=8, body=bodies[0])])[0][0], 7)
-
-    def test_a_fresh_active_bump_is_preserved(self):
-        commands = self.publish(FakeGitHub(age_hours=bl.BUMP_RETARGET_HOURS - 1))
-        self.assertEqual(self.pushed(commands), [])
+        self.assertEqual(self.created(commands), [])
         self.assertEqual(self.closed(commands), [])
+        edits = self.edited(commands)
+        self.assertEqual(len(edits), 1)
+        self.assertEqual(edits[0][3], "7")
+        self.assertEqual(edits[0][edits[0].index("--title") + 1], f"chore: bump Mathlib to {TIP[:8]}")
+        # Labels are never touched: the PR keeps whatever it carries.
+        self.assertFalse(any("label" in arg for c in commands for arg in c))
+        self.assertTrue(any("actions/runs/42" in path for path in github.calls))
 
-    def test_a_bump_held_by_the_merge_queue_is_not_retargeted(self):
+    def test_the_moved_pr_describes_its_new_target_and_keeps_no_successor_marker(self):
+        self.publish(FakeGitHub())
+        bodies = self.bodies()
+        self.assertEqual(len(bodies), 1)
+        self.assertIn(f"commit/{TIP}", bodies[0])
+        self.assertIn(f"Retargeted in place from Mathlib {NEW[:8]}", bodies[0])
+        self.assertIn(f"`bump-mathlib/{NEW}` keeps this bump's first target", bodies[0])
+        self.assertIn("Roadmap: none", bodies[0])
+        self.assertEqual(bl.continuations([pr(number=7), pr(number=8, body=bodies[0])]), [])
+
+    def test_a_red_bump_is_never_retargeted(self):
+        cut_off = "build cut off: the job was cancelled or timed out before the build finished"
+        for name, rows in [
+            ("failed", statuses(("build", "failure", "lake build failed"))),
+            ("cut off", statuses(("build", "failure", cut_off))),
+            ("errored", statuses(("build", "error"))),
+            ("running", statuses(("build", "pending"))),
+            ("not yet run", statuses(("bump-guard", "success"))),
+            ("no statuses", statuses()),
+            ("other check pending", statuses(("build", "success"), ("bump-guard", "pending"))),
+            ("other check failing", statuses(("build", "success"), ("main-integration", "failure"))),
+            ("truncated", statuses(("build", "success"), total=150)),
+            ("unreadable", RuntimeError("gh api failed")),
+        ]:
+            with self.subTest(name):
+                github = FakeGitHub(age_hours=bl.BUMP_RETARGET_HOURS * 10, statuses=rows)
+                commands = self.publish(github)
+                self.assert_untouched(commands, github)
+                self.assertTrue(any("/status" in path for path in github.calls))
+
+    def test_red_reason_names_the_state(self):
+        github = FakeGitHub(statuses=statuses(("build", "failure", "lake build failed")))
+        with patch.object(bl, "api", side_effect=github.api):
+            self.assertIn("failure (lake build failed)", bl.red_reason(github.old))
+        github = FakeGitHub()
+        with patch.object(bl, "api", side_effect=github.api):
+            self.assertIsNone(bl.red_reason(github.old))
+
+    def test_a_fresh_green_bump_is_preserved(self):
+        github = FakeGitHub(age_hours=bl.BUMP_RETARGET_HOURS - 1)
+        self.assert_untouched(self.publish(github), github)
+
+    def test_a_merge_conflict_with_main_leaves_the_bump_alone(self):
+        github = FakeGitHub()
+        commands = self.publish(github, merge_error="CONFLICT (content): Merge conflict in X.lean")
+        self.assertIn(["git", "merge", "--abort"], commands)
+        self.assertEqual(self.pushed(commands), [])
+        self.assertEqual(self.edited(commands) + self.created(commands) + self.closed(commands), [])
+        self.assertFalse(any(c[0] == "bash" for c in commands))
+        # The candidate worktree is still removed.
+        self.assertTrue(any(c[:3] == ["git", "worktree", "remove"] for c in commands))
+
+    def test_a_push_refused_for_workflow_changes_leaves_the_bump_alone(self):
+        github = FakeGitHub()
+        refusal = ("git failed: ! [remote rejected] HEAD -> bump (refusing to allow a GitHub App to "
+                   "create or update workflow `.github/workflows/ci.yml` without `workflows` permission)")
+        with patch.object(bl, "edit_description") as edit:
+            commands = []
+
+            def wrapped(args, **kwargs):
+                commands.append(args)
+                if args[:2] == ["git", "push"]:
+                    raise RuntimeError(refusal)
+                if args[:3] == ["git", "rev-parse", "HEAD"]:
+                    return MAIN if "cwd" not in kwargs else MERGED
+                if args[:3] == ["git", "rev-parse", "FETCH_HEAD"]:
+                    return OLD_HEAD
+                return ""
+
+            fixtures = Path(__file__).with_name("bump_manifest_fixtures")
+            base, upstream = (
+                (fixtures / name).read_text() for name in ["base.json", "mathlib.json"]
+            )
+            with (
+                patch.object(bl, "command", side_effect=wrapped),
+                patch.object(bl.Path, "read_text", return_value=base),
+                patch.object(bl.Path, "write_text"),
+                patch.object(bl, "api", side_effect=github.api),
+                patch.object(bl, "relationship", return_value="ahead"),
+                patch.object(bl, "upstream_file", side_effect=[upstream, "leanprover/lean4:v4.35.0\n"]),
+                patch.object(bl, "release_tags", return_value={}),
+                patch.object(bl, "queue_waiting", return_value=set()),
+            ):
+                bl.retarget(7, TIP, 42, MAIN)
+            edit.assert_not_called()
+            self.assertTrue(any(c[:3] == ["git", "worktree", "remove"] for c in commands))
+            # Any other push failure still fails the run.
+            refusal = "git failed: ! [rejected] (stale info)"
+            with (
+                patch.object(bl, "command", side_effect=wrapped),
+                patch.object(bl.Path, "read_text", return_value=base),
+                patch.object(bl.Path, "write_text"),
+                patch.object(bl, "api", side_effect=github.api),
+                patch.object(bl, "relationship", return_value="ahead"),
+                patch.object(bl, "upstream_file", side_effect=[upstream, "leanprover/lean4:v4.35.0\n"]),
+                patch.object(bl, "release_tags", return_value={}),
+                patch.object(bl, "queue_waiting", return_value=set()),
+                self.assertRaises(RuntimeError),
+            ):
+                bl.retarget(7, TIP, 42, MAIN)
+            edit.assert_not_called()
+
+    def test_a_moved_head_is_not_retargeted(self):
+        github = FakeGitHub()
+        with (
+            patch.object(
+                bl, "command", side_effect=lambda args, **kw: NEW_HEAD if args[1] == "rev-parse" else ""
+            ) as commands,
+            patch.object(bl, "api", side_effect=github.api),
+            patch.object(bl, "queue_waiting", return_value=set()),
+            patch.object(bl, "relationship", return_value="ahead"),
+            patch.object(bl, "release_tags", return_value={}),
+        ):
+            bl.retarget(7, TIP, 42, MAIN)
+        self.assertEqual([c.args[0][:2] for c in commands.call_args_list],
+                         [["git", "fetch"], ["git", "rev-parse"]])
+
+    def test_a_held_or_queued_bump_is_not_retargeted(self):
         for name, github, kwargs in [
             ("inserted", FakeGitHub(labels=["bors-staging"]), {}),
             ("waiting", FakeGitHub(), {"waiting": [7]}),
             ("unreadable", FakeGitHub(), {"queue_error": OSError("connection refused")}),
             ("held", FakeGitHub(labels=["hold"]), {}),
+            ("on-hold", FakeGitHub(labels=["on-hold"]), {}),
+            ("on-hold, stale title", FakeGitHub(labels=["on-hold"], title="chore: bump Mathlib to x"), {}),
         ]:
             with self.subTest(name):
                 commands = self.publish(github, **kwargs)
-                self.assertEqual(self.pushed(commands), [])
-                self.assertEqual(self.closed(commands), [])
-                self.assertFalse(any("runs/" in path for path in github.calls))
+                self.assert_untouched(commands, github)
 
     def test_a_target_not_ahead_of_the_old_one_is_not_retargeted(self):
         github = FakeGitHub()
@@ -517,11 +676,29 @@ class RetargetTests(unittest.TestCase):
             patch.object(bl, "queue_waiting", return_value=set()),
             patch.object(bl, "relationship", return_value="behind"),
         ):
-            bl.retarget(7, OLD, 42)
+            bl.retarget(7, OLD, 42, MAIN)
         self.assertEqual(commands, [])
-        self.assertFalse(any("runs/" in path for path in github.calls))
+        self.assertFalse(any("actions/runs/" in path for path in github.calls))
 
-    def test_an_interrupted_retarget_only_closes_the_old_bump(self):
+    def test_an_interrupted_retitle_is_repaired(self):
+        # The push landed but the retitle did not: the title still names an earlier target.
+        github = FakeGitHub(age_hours=1, title=f"chore: bump Mathlib to {OLD[:8]}")
+        with (
+            patch.object(bl, "api", side_effect=github.api),
+            patch.object(bl, "select_target", side_effect=AssertionError("no selection")),
+        ):
+            self.assertEqual(bl.selection(OLD, [github.old], []), (None, True))
+        commands = self.publish(github, target="")
+        edits = self.edited(commands)
+        self.assertEqual(len(edits), 1)
+        self.assertEqual(edits[0][edits[0].index("--title") + 1], f"chore: bump Mathlib to {NEW[:8]}")
+        self.assertEqual(self.pushed(commands), [])
+        self.assertNotIn("Retargeted in place", self.bodies()[0])
+        # A title naming the head's target is left alone.
+        github = FakeGitHub(age_hours=1)
+        self.assertEqual(self.edited(self.publish(github, target="")), [])
+
+    def test_a_legacy_successor_pair_still_closes_the_old_bump(self):
         github = FakeGitHub()
         commands = []
         with (
@@ -542,37 +719,42 @@ class RetargetTests(unittest.TestCase):
             [["gh", "pr", "close", "7", "--repo", bl.REPO, "--comment",
               "Retargeted to #8; the adaptation commits carry over."]],
         )
+        github = FakeGitHub(carried="diverged")
+        commands.clear()
+        with (
+            patch.object(bl, "command", side_effect=lambda args, **kw: commands.append(args) or OLD),
+            patch.object(
+                bl.Path,
+                "read_text",
+                return_value=json.dumps({"packages": [{"name": "mathlib", "rev": OLD}]}),
+            ),
+            patch.object(bl, "open_bumps", return_value=[github.old, github.new]),
+            patch.object(bl, "bump_state", return_value=([github.old, github.new], [])),
+            patch.object(bl, "api", side_effect=github.api),
+            patch.object(bl, "queue_waiting", return_value=set()),
+        ):
+            bl.publish("", 0)
+        self.assertEqual(self.closed(commands), [])
 
-    def test_an_existing_successor_pr_is_reused(self):
-        github = FakeGitHub(existing=[{"number": 8, "state": "open", "head": {"sha": NEW_HEAD}}])
-        commands = self.publish(github)
-        self.assertEqual(self.pushed(commands), [])
-        self.assertFalse(any(c[:3] == ["gh", "pr", "create"] for c in commands))
-        self.assertEqual(len(self.closed(commands)), 1)
-        github = FakeGitHub(existing=[{"number": 8, "state": "closed", "head": {"sha": NEW_HEAD}}])
-        commands = self.publish(github)
-        self.assertEqual(self.pushed(commands) + self.closed(commands), [])
-
-    def test_old_commits_missing_from_the_successor_keep_it_open(self):
-        github = FakeGitHub(existing=[{"number": 8, "state": "open", "head": {"sha": NEW_HEAD}}],
-                            carried="diverged")
-        self.assertEqual(self.closed(self.publish(github)), [])
-
-    def test_selection_outputs_a_target_only_for_a_retargetable_bump(self):
-        for age, chosen, expected in [
-            (bl.BUMP_RETARGET_HOURS + 1, run(TIP), (run(TIP), True)),
-            (bl.BUMP_RETARGET_HOURS - 1, run(TIP), (None, False)),
-            (bl.BUMP_RETARGET_HOURS + 1, run(NEW), (None, False)),
+    def test_selection_outputs_a_target_only_for_a_green_retargetable_bump(self):
+        red = statuses(("build", "failure"))
+        for age, chosen, rows, expected in [
+            (bl.BUMP_RETARGET_HOURS + 1, run(TIP), GREEN, (run(TIP), True)),
+            (bl.BUMP_RETARGET_HOURS - 1, run(TIP), GREEN, (None, False)),
+            (bl.BUMP_RETARGET_HOURS + 1, run(NEW), GREEN, (None, False)),
+            (bl.BUMP_RETARGET_HOURS + 1, run(TIP), red, (None, False)),
         ]:
-            github = FakeGitHub(age_hours=age)
+            github = FakeGitHub(age_hours=age, statuses=rows)
             with (
-                self.subTest(age=age, chosen=chosen["head_sha"]),
+                self.subTest(age=age, chosen=chosen["head_sha"], green=rows is GREEN),
                 patch.object(bl, "api", side_effect=github.api),
                 patch.object(bl, "queue_waiting", return_value=set()),
-                patch.object(bl, "select_target", return_value=chosen),
+                patch.object(bl, "select_target", return_value=chosen) as select,
                 patch.object(bl, "relationship", side_effect=lambda a, b: "ahead" if a != b else "identical"),
             ):
                 self.assertEqual(bl.selection(OLD, [github.old], []), expected)
+                if rows is red:
+                    select.assert_not_called()
         github = FakeGitHub()
         with patch.object(bl, "select_target", side_effect=AssertionError("no selection")):
             self.assertEqual(bl.selection(OLD, [github.old, github.new], []), (None, True))
@@ -605,6 +787,163 @@ class RetargetTests(unittest.TestCase):
         with patch.object(bl.urllib.request, "urlopen", return_value=listed):
             self.assertIn("waiting", bl.hold_reason(pr(number=7)))
             self.assertIsNone(bl.hold_reason(pr(number=9)))
+
+
+class GitRetargetTests(unittest.TestCase):
+    """An in-place retarget against real Git repositories; only GitHub and upstream are faked."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="bump-retarget-test-")
+        root = Path(self.tmp.name)
+        fixtures = Path(__file__).with_name("bump_manifest_fixtures")
+        self.base = (fixtures / "base.json").read_text()
+        self.upstream = (fixtures / "mathlib.json").read_text()
+        self.origin, self.repo = root / "origin.git", root / "repo"
+        self.git(root, "init", "--quiet", "--bare", "--initial-branch=main", str(self.origin))
+        self.git(root, "clone", "--quiet", str(self.origin), str(self.repo))
+        self.git(self.repo, "config", "user.name", "Test")
+        self.git(self.repo, "config", "user.email", "test@example.org")
+        self.write("lake-manifest.json", self.base)
+        self.write("lean-toolchain", "leanprover/lean4:v4.34.0\n")
+        self.write("lakefile.toml", "name = \"TauCeti\"\n")
+        self.write("TauCeti/A.lean", "theorem a : True := trivial\n")
+        self.commit("main")
+        self.git(self.repo, "push", "--quiet", "origin", "HEAD:refs/heads/main")
+        self.branch = f"bump-mathlib/{NEW}"
+        self.git(self.repo, "checkout", "--quiet", "-b", "bump")
+        self.write("TauCeti/A.lean", "theorem a : True := by trivial\n")
+        self.commit("repair")
+        self.head = self.git(self.repo, "rev-parse", "HEAD")
+        self.git(self.repo, "push", "--quiet", "origin", f"HEAD:refs/heads/{self.branch}")
+        self.git(self.repo, "checkout", "--quiet", "main")
+        self.gh = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    @staticmethod
+    def git(cwd, *args):
+        return subprocess.run(["git", *args], cwd=cwd, check=True, text=True,
+                              capture_output=True).stdout.strip()
+
+    def write(self, name, text):
+        path = self.repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def commit(self, message):
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "--quiet", "-m", message)
+
+    def api(self, path):
+        if path == f"repos/{bl.REPO}/pulls/7":
+            return pr(number=7, state="open", title=f"chore: bump Mathlib to {NEW[:8]}",
+                      head={"sha": self.head, "ref": self.branch, "repo": {"full_name": bl.REPO}})
+        if path.startswith(f"repos/{bl.REPO}/contents/lake-manifest.json?ref="):
+            return content(NEW)
+        if path.startswith(f"repos/{bl.REPO}/commits/{self.head}/status"):
+            return GREEN
+        if path.startswith(f"repos/{bl.MATHLIB}/git/commits/"):
+            stamp = bl.time.time() - 100 * 3600
+            return {"committer": {"date": datetime.fromtimestamp(stamp, timezone.utc).isoformat()}}
+        if path.startswith(f"repos/{bl.MATHLIB}/actions/runs/"):
+            return run(TIP)
+        raise AssertionError(f"unexpected read {path}")
+
+    def retarget(self):
+        real = bl.command
+
+        def command(args, **kwargs):
+            if args[0] == "gh":
+                self.gh.append(args)
+                return ""
+            if args[0] == "bash":  # check-bump.sh reads upstream over the network
+                return ""
+            return real(args, **kwargs)
+
+        main = self.git(self.repo, "rev-parse", "HEAD")
+        cwd = os.getcwd()
+        os.chdir(self.repo)
+        try:
+            with (
+                patch.object(bl, "command", side_effect=command),
+                patch.object(bl, "api", side_effect=self.api),
+                patch.object(bl, "upstream_file",
+                             side_effect=[self.upstream, "leanprover/lean4:v4.35.0\n"]),
+                patch.object(bl, "release_tags", return_value={}),
+                patch.object(bl, "queue_waiting", return_value=set()),
+                patch.object(bl, "relationship", return_value="ahead"),
+            ):
+                bl.retarget(7, TIP, 42, main)
+        finally:
+            os.chdir(cwd)
+        return main
+
+    def remote_head(self):
+        return self.git(self.origin, "rev-parse", f"refs/heads/{self.branch}")
+
+    def test_the_branch_moves_forward_with_main_merged_and_the_pins_moved(self):
+        self.write("TauCeti/B.lean", "theorem b : True := trivial\n")
+        self.commit("main moves")
+        self.git(self.repo, "push", "--quiet", "origin", "HEAD:refs/heads/main")
+        main = self.retarget()
+        tip = self.remote_head()
+        self.assertNotEqual(tip, self.head)
+        merge = self.git(self.origin, "rev-parse", f"{tip}^")
+        self.assertEqual(self.git(self.origin, "rev-parse", f"{merge}^1"), self.head)
+        self.assertEqual(self.git(self.origin, "rev-parse", f"{merge}^2"), main)
+        self.assertEqual(self.git(self.origin, "show", "-s", "--format=%an", tip), bl.BOT)
+        self.assertEqual(self.git(self.origin, "show", "-s", "--format=%an", merge), bl.BOT)
+        self.assertEqual(
+            self.git(self.origin, "diff", "--name-only", merge, tip).split(),
+            ["lake-manifest.json", "lean-toolchain"],
+        )
+        self.assertEqual(bl.pin(json.loads(self.git(self.origin, "show", f"{tip}:lake-manifest.json"))), TIP)
+        self.assertEqual(self.git(self.origin, "show", f"{tip}:lean-toolchain"), "leanprover/lean4:v4.35.0")
+        self.assertEqual(self.git(self.origin, "show", f"{tip}:TauCeti/A.lean"), "theorem a : True := by trivial")
+        self.assertEqual(self.git(self.origin, "show", f"{tip}:TauCeti/B.lean"), "theorem b : True := trivial")
+        self.assertEqual([c[:4] for c in self.gh], [["gh", "pr", "edit", "7"]])
+        self.assertEqual(len(self.git(self.repo, "worktree", "list").splitlines()), 1)
+
+    def test_a_branch_already_containing_main_gets_only_the_pin_commit(self):
+        self.retarget()
+        tip = self.remote_head()
+        self.assertEqual(self.git(self.origin, "rev-parse", f"{tip}^"), self.head)
+
+    def test_a_conflict_with_main_changes_nothing(self):
+        self.write("TauCeti/A.lean", "theorem a : True := by exact trivial\n")
+        self.commit("main conflicts")
+        self.git(self.repo, "push", "--quiet", "origin", "HEAD:refs/heads/main")
+        self.retarget()
+        self.assertEqual(self.remote_head(), self.head)
+        self.assertEqual(self.gh, [])
+        self.assertEqual(len(self.git(self.repo, "worktree", "list").splitlines()), 1)
+
+    def test_a_push_racing_the_retarget_is_refused(self):
+        other = Path(self.tmp.name) / "other"
+        self.git(Path(self.tmp.name), "clone", "--quiet", "--branch", self.branch, str(self.origin), str(other))
+        self.git(other, "-c", "user.name=W", "-c", "user.email=w@example.org", "commit", "--quiet",
+                 "--allow-empty", "-m", "worker repair")
+        self.git(other, "push", "--quiet", "origin", f"HEAD:refs/heads/{self.branch}")
+        raced = self.remote_head()
+        # The PR read and the fetch still report the old head, as if the worker pushed just
+        # after them: only the push's lease stops the retarget.
+        with self.assertRaisesRegex(RuntimeError, r"(?s)git failed: .*stale info"):
+            self.retarget_with_stale_fetch()
+        self.assertEqual(self.remote_head(), raced)
+        self.assertEqual(self.gh, [])
+
+    def retarget_with_stale_fetch(self):
+        """Run the retarget as if the fetch saw the old head, so only the lease can stop it."""
+        real = bl.command
+
+        def command(args, **kwargs):
+            if args[:3] == ["git", "rev-parse", "FETCH_HEAD"]:
+                return self.head
+            return real(args, **kwargs)
+
+        with patch.object(bl, "command", side_effect=command):
+            return self.retarget()
 
 
 if __name__ == "__main__":

@@ -21,14 +21,22 @@ upstream release cannot stall freshness for longer than that. A release whose bu
 closed without merging is stepped over at once.
 
 Only one bump is open at a time, and its target stays fixed while workers repair TauCeti
-against it. A fixed target still ages, so once the active bump's target Mathlib commit is
-older than `BUMP_RETARGET_HOURS` (by upstream committer date) the bump is retargeted: a new
-`bump-mathlib/<target>` branch starts from the old bump's head, so every source repair
-carries over, and adds one commit moving the manifest and toolchain to the newest target
-chosen as for a fresh bump but counted from the old target, so release commits already
-behind the old target are passed. The new PR is opened and the old one closed. A bump in
-the merge queue is never retargeted: an approved PR waiting for insertion would be
-cancelled, and an inserted one lands regardless. Drafts and held PRs are left alone too.
+against it. A red bump is never retargeted: moving the target while repairs are still under
+way only adds new breakage on top of the old. Once the active bump's head is green (its
+`build` status succeeded on that exact head and no other commit status on it is failing or
+pending) and its target Mathlib commit is older than `BUMP_RETARGET_HOURS` (by upstream
+committer date), the bump is retargeted in place: the same branch and PR move forward, so
+the PR number, labels and every source repair are kept. The run merges current `main` into
+the bump's head, so its base is never stale, then adds one commit moving the manifest and
+toolchain to the newest target chosen as for a fresh bump but counted from the old target, so
+release commits already behind the old target are passed, and retitles the PR. A merge
+conflict with `main` leaves the bump alone for repair workers. The branch keeps the name of
+the bump's first target. A bump in the merge queue is never retargeted: an approved PR
+waiting for insertion would be cancelled, and an inserted one lands regardless. Drafts and
+held PRs are left alone too.
+
+Retargets made before the in-place rule opened a successor PR marked `tauceti-retarget-from`;
+such a pair is still reconciled by closing the predecessor once the successor carries it.
 
 `--select` runs without credentials and also selects a target for a stale, retargetable
 bump. `--publish` repeats every staleness and queue check with fresh reads before acting.
@@ -57,9 +65,13 @@ TOOLCHAIN_PREFIX = "leanprover/lean4:"
 RELEASE_RE = re.compile(r"\Av\d+\.\d+\.\d+(?:-rc\d+)?\Z")
 # How long a release tag commit may stay unselectable before the bump steps over it.
 RELEASE_GRACE_SECONDS = 24 * 3600
-# Once the active bump's target is this old, retarget it rather than keep repairing a pin
-# that will already be stale when it lands.
+# Once a green active bump's target is this old, retarget it rather than land a pin that is
+# already stale. A red bump is never retargeted, whatever its age.
 BUMP_RETARGET_HOURS = 48
+# The required PR build's commit status context.
+BUILD_CONTEXT = "build"
+# GitHub's refusal of an App push whose commits change `.github/workflows/` files.
+WORKFLOW_REFUSAL = "without `workflows` permission"
 QUEUE_STATUS = "https://queue.taucetiproject.org/status"
 # Added when the merge queue inserts a PR into a batch; from then on it lands regardless.
 QUEUE_INSERTED_LABEL = "bors-staging"
@@ -388,8 +400,36 @@ def hold_reason(pr, *, queue=True):
     return None
 
 
+def red_reason(pr):
+    """Why this bump's head is red, or None when it is green. Fails closed.
+
+    Green means the latest `build` status on the exact head succeeded and no other commit
+    status on that head is failing or pending. A build that failed, was cut off or cancelled
+    (PR CI posts those as `failure`), is still running, or has not run on this head yet is red:
+    a retarget would move the target before the repairs for it are known to be complete."""
+    head = sha(pr["head"]["sha"])
+    try:
+        combined = api(f"repos/{REPO}/commits/{head}/status?per_page=100")
+        rows = combined["statuses"]
+        if not isinstance(rows, list) or combined.get("total_count", len(rows)) > len(rows):
+            return "its commit statuses are truncated"
+    except Exception as error:  # an unreadable status is never taken for green
+        return f"its commit statuses are unreadable ({error})"
+    build = [row for row in rows if row.get("context") == BUILD_CONTEXT]
+    if not build:
+        return f"its {BUILD_CONTEXT} has not run on head {head[:12]}"
+    state = build[0].get("state")
+    if state != "success":
+        description = build[0].get("description") or ""
+        return f"its {BUILD_CONTEXT} on head {head[:12]} is {state}" + (f" ({description})" if description else "")
+    others = sorted(f"{row.get('context')} is {row.get('state')}" for row in rows if row.get("state") != "success")
+    if others:
+        return f"on head {head[:12]} {', '.join(others)}"
+    return None
+
+
 def retargetable(number):
-    """(fresh PR, its target) when this open bump is stale and free to retarget, else None."""
+    """(fresh PR, its target) when this open bump is green, stale and free to retarget, else None."""
     pr = api(f"repos/{REPO}/pulls/{int(number)}")
     if pr["state"] != "open" or not pr["head"]["ref"].startswith("bump-mathlib/"):
         return None
@@ -401,6 +441,10 @@ def retargetable(number):
     age = target_age_hours(old)
     if age < BUMP_RETARGET_HOURS:
         print(f"Preserving active bump #{number}: its target {old} is {age:.0f}h old.")
+        return None
+    reason = red_reason(pr)
+    if reason:
+        print(f"Not retargeting red bump #{number} (target {old}, {age:.0f}h old): {reason}.")
         return None
     reason = hold_reason(pr)
     if reason:
@@ -457,60 +501,90 @@ def verified_run(target, run_id):
     return run
 
 
-def open_bump(start, base, target, run, continues=None):
-    """Commit `target`'s manifest and toolchain on top of `start`, push, and open the PR.
+def bot_env():
+    return dict(
+        os.environ,
+        GIT_AUTHOR_NAME=BOT,
+        GIT_COMMITTER_NAME=BOT,
+        GIT_AUTHOR_EMAIL=BOT_EMAIL,
+        GIT_COMMITTER_EMAIL=BOT_EMAIL,
+    )
 
-    `base` holds the trusted files the manifest is derived from and checked against:
-    the main checkout for a fresh bump, or the old bump's head when retargeting."""
-    branch = f"bump-mathlib/{target}"
+
+def bump_subject(target):
     releases = release_tags().get(target, [])
     subject = f"chore: bump Mathlib to {' / '.join(releases)} ({target[:8]})" if releases else (
         f"chore: bump Mathlib to {target[:8]}"
     )
+    return subject, releases
+
+
+def bump_body(target, run, releases, branch, retargeted=None):
+    """The PR description. `retargeted` is (old target, hours old) for an in-place retarget."""
     release_note = (
         f"This target is Mathlib's {' / '.join(releases)} release commit, so the first TauCeti "
         "commit on this toolchain pins the same Mathlib revision as Mathlib's release tag.\n\n"
         if releases
         else ""
     )
-    continuation = (
-        f"This bump continues #{continues[0]} (Mathlib {continues[1][:8]}) and carries its "
-        "source repairs: its branch starts from that PR's head.\n\n"
-        f"<!-- tauceti-retarget-from: #{continues[0]} -->\n\n"
-        if continues
-        else ""
+    moved = ""
+    if retargeted:
+        moved = (
+            f"Retargeted in place from Mathlib {retargeted[0][:8]}: that target was "
+            f"{retargeted[1]:.0f}h old and this bump's build was green. Current `main` was merged "
+            "in first, and the source repairs, PR number and labels carry over.\n\n"
+        )
+    if branch != f"bump-mathlib/{target}":
+        moved += (
+            f"The branch name `{branch}` keeps this bump's first target; "
+            "the manifest is the authority.\n\n"
+        )
+    return (
+        f"Bump Mathlib to [{target[:8]}](https://github.com/{MATHLIB}/commit/{target}), "
+        f"with its matching Lean toolchain and dependency manifest.\n\n"
+        f"The full canonical Mathlib cache was verified before selecting this target. "
+        f"Upstream build: {run['html_url']}.\n\n"
+        f"{release_note}"
+        f"{moved}"
+        "Workers repair TauCeti against this fixed target and may checkpoint partial "
+        "source repairs. Full CI, audits, and current-head review are required to merge.\n\n"
+        "Roadmap: none\n"
     )
+
+
+def commit_pins(candidate, base, target, subject):
+    """Commit `target`'s manifest and toolchain in the worktree `candidate`.
+
+    `base` holds the trusted files the manifest is derived from and checked against."""
     upstream = json.loads(upstream_file(target, "lake-manifest.json"))
     manifest = derive_manifest(json.loads((base / "lake-manifest.json").read_text()), upstream, target)
     toolchain = upstream_file(target, "lean-toolchain")
+    (candidate / "lake-manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
+    (candidate / "lean-toolchain").write_text(toolchain)
+    command(
+        [
+            "bash",
+            str(Path("scripts/check-bump.sh").resolve()),
+            str(base),
+            str(base),
+            str(candidate),
+        ]
+    )
+    command(["git", "add", "lake-manifest.json", "lean-toolchain"], cwd=candidate)
+    command(["git", "commit", "-m", subject], cwd=candidate, env=bot_env())
+
+
+def open_bump(start, base, target, run):
+    """Commit `target`'s manifest and toolchain on top of `start`, push, and open the PR.
+
+    `base` holds the trusted files the manifest is derived from and checked against."""
+    branch = f"bump-mathlib/{target}"
+    subject, releases = bump_subject(target)
     with tempfile.TemporaryDirectory(prefix="tauceti-publish-") as tmp:
         candidate = Path(tmp) / "candidate"
         command(["git", "worktree", "add", "--detach", str(candidate), start])
         try:
-            (candidate / "lake-manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
-            (candidate / "lean-toolchain").write_text(toolchain)
-            command(
-                [
-                    "bash",
-                    str(Path("scripts/check-bump.sh").resolve()),
-                    str(base),
-                    str(base),
-                    str(candidate),
-                ]
-            )
-            command(["git", "add", "lake-manifest.json", "lean-toolchain"], cwd=candidate)
-            git_env = dict(
-                os.environ,
-                GIT_AUTHOR_NAME=BOT,
-                GIT_COMMITTER_NAME=BOT,
-                GIT_AUTHOR_EMAIL=BOT_EMAIL,
-                GIT_COMMITTER_EMAIL=BOT_EMAIL,
-            )
-            command(
-                ["git", "commit", "-m", subject],
-                cwd=candidate,
-                env=git_env,
-            )
+            commit_pins(candidate, base, target, subject)
             remote = command(["git", "ls-remote", "--refs", "origin", f"refs/heads/{branch}"])
             if not remote:
                 command(
@@ -530,17 +604,7 @@ def open_bump(start, base, target, run, continues=None):
                 if pin(json.loads(base64.b64decode(data["content"]))) != target:
                     raise ValueError("Existing bump branch has a different dependency target")
             body = Path(tmp) / "body.md"
-            body.write_text(
-                f"Bump Mathlib to [{target[:8]}](https://github.com/{MATHLIB}/commit/{target}), "
-                f"with its matching Lean toolchain and dependency manifest.\n\n"
-                f"The full canonical Mathlib cache was verified before selecting this target. "
-                f"Upstream build: {run['html_url']}.\n\n"
-                f"{release_note}"
-                f"{continuation}"
-                "Workers repair TauCeti against this fixed target and may checkpoint partial "
-                "source repairs. Full CI, audits, and current-head review are required to merge.\n\n"
-                "Roadmap: none\n"
-            )
+            body.write_text(bump_body(target, run, releases, branch))
             command(
                 [
                     "gh",
@@ -562,9 +626,38 @@ def open_bump(start, base, target, run, continues=None):
             command(["git", "worktree", "remove", "--force", str(candidate)])
 
 
-def retarget(number, target, run_id):
-    """Move a stale active bump to `target`, keeping its repairs. Every check is repeated
-    here with fresh reads, since the selection job's view may be an hour old."""
+def edit_description(number, subject, body_text):
+    with tempfile.TemporaryDirectory(prefix="tauceti-describe-") as tmp:
+        body = Path(tmp) / "body.md"
+        body.write_text(body_text)
+        command(
+            ["gh", "pr", "edit", str(int(number)), "--repo", REPO, "--title", subject,
+             "--body-file", str(body)]
+        )
+
+
+def merge_main(worktree, main):
+    """Merge `main` into the detached worktree; False, with the merge undone, on a conflict."""
+    try:
+        command(
+            ["git", "merge", "--no-edit", "-m", "Merge main into the Mathlib bump", sha(main)],
+            cwd=worktree,
+            env=bot_env(),
+        )
+    except RuntimeError as error:
+        print(f"Merging main failed: {error}")
+        try:
+            command(["git", "merge", "--abort"], cwd=worktree)
+        except RuntimeError:
+            pass
+        return False
+    return True
+
+
+def retarget(number, target, run_id, main):
+    """Move a green, stale active bump to `target` in place, keeping its PR, labels and
+    repairs, after merging `main` into it. Every check is repeated here with fresh reads,
+    since the selection job's view may be an hour old."""
     found = retargetable(number)
     if not found:
         return
@@ -573,30 +666,83 @@ def retarget(number, target, run_id):
         print(f"Not retargeting #{number}: {target} is not ahead of its target {old}.")
         return
     run = verified_run(target, run_id)
-    branch = f"bump-mathlib/{target}"
-    previous = api(f"repos/{REPO}/pulls?state=all&head=TauCetiProject:{branch}&per_page=100")
-    if previous:
-        live = [p for p in previous if p["state"] == "open"]
-        if live:
-            close_predecessor(number, live[0])
-        else:
-            print(f"Leaving existing PR #{previous[0]['number']} in its current state.")
-        return
+    branch = pr["head"]["ref"]
     start = sha(pr["head"]["sha"])
-    command(["git", "fetch", "--no-tags", "origin", f"refs/heads/{pr['head']['ref']}"])
+    command(["git", "fetch", "--no-tags", "origin", f"refs/heads/{branch}"])
     if command(["git", "rev-parse", "FETCH_HEAD"]) != start:
         print(f"Not retargeting #{number}: its head moved while this run read it.")
         return
+    age = target_age_hours(old)
+    subject, releases = bump_subject(target)
     with tempfile.TemporaryDirectory(prefix="tauceti-retarget-") as tmp:
-        base = Path(tmp) / "base"
-        command(["git", "worktree", "add", "--detach", str(base), start])
+        candidate, base = Path(tmp) / "candidate", Path(tmp) / "base"
+        command(["git", "worktree", "add", "--detach", str(candidate), start])
         try:
-            open_bump(start, base, target, run, continues=(number, old))
+            if not merge_main(candidate, main):
+                print(f"Not retargeting #{number}: its head does not merge cleanly with main; "
+                      "repair workers resolve that first.")
+                return
+            merged = command(["git", "rev-parse", "HEAD"], cwd=candidate)
+            command(["git", "worktree", "add", "--detach", str(base), merged])
+            try:
+                commit_pins(candidate, base, target, subject)
+            finally:
+                command(["git", "worktree", "remove", "--force", str(base)])
+            # A fast-forward of the exact head read above: a push by anyone since then fails.
+            try:
+                command(
+                    ["git", "push", f"--force-with-lease=refs/heads/{branch}:{start}", "origin",
+                     f"HEAD:refs/heads/{branch}"],
+                    cwd=candidate,
+                )
+            except RuntimeError as error:
+                if WORKFLOW_REFUSAL not in str(error):
+                    raise
+                # The merge brings main's workflow changes, which an App token may push only
+                # with the `workflows` permission. The green bump keeps its target meanwhile.
+                print(f"::warning::Not retargeting #{number}: merging main changes workflow "
+                      "files, and this token lacks the `workflows` permission to push that.")
+                return
         finally:
-            command(["git", "worktree", "remove", "--force", str(base)])
-    created = api(f"repos/{REPO}/pulls?state=open&head=TauCetiProject:{branch}&per_page=100")
-    if created:
-        close_predecessor(number, created[0])
+            command(["git", "worktree", "remove", "--force", str(candidate)])
+    print(f"Retargeted bump #{number} in place from {old} to {target}.")
+    edit_description(number, subject, bump_body(target, run, releases, branch, retargeted=(old, age)))
+
+
+def upstream_run(target):
+    """The successful canonical master push build of `target`, or None."""
+    runs = api(
+        f"repos/{MATHLIB}/actions/workflows/build.yml/runs"
+        f"?head_sha={sha(target)}&branch=master&event=push&status=success&per_page=100"
+    )["workflow_runs"]
+    found = ordered_runs(runs, [target])
+    return found[0] if found else None
+
+
+def stale_description(pr):
+    """The head's target when this unheld bump's title does not name it, else None. An in-place
+    retarget interrupted between its push and its retitle leaves exactly that."""
+    if hold_reason(pr, queue=False):
+        return None
+    target = head_target(pr)
+    return None if target[:8] in (pr.get("title") or "") else target
+
+
+def sync_description(number):
+    """Retitle a bump whose title names an earlier target than its head's manifest."""
+    pr = api(f"repos/{REPO}/pulls/{int(number)}")
+    if pr["state"] != "open":
+        return
+    target = stale_description(pr)
+    if not target:
+        return
+    run = upstream_run(target)
+    if not run:
+        print(f"Leaving #{number}'s description: no upstream build found for {target}.")
+        return
+    subject, releases = bump_subject(target)
+    print(f"Retitling #{number} for its head's target {target}.")
+    edit_description(number, subject, bump_body(target, run, releases, pr["head"]["ref"]))
 
 
 def publish(target, run_id):
@@ -610,8 +756,10 @@ def publish(target, run_id):
             close_predecessor(number, new)
         return
     if active:
-        if target and len(active) == 1:
-            retarget(active[0]["number"], target, run_id)
+        if len(active) == 1:
+            if target:
+                retarget(active[0]["number"], target, run_id, base_sha)
+            sync_description(active[0]["number"])
         else:
             print(f"Preserving active bump #{active[0]['number']} and its fixed target.")
         return
@@ -654,18 +802,20 @@ def selection(current, active, obsolete):
     if not active:
         selected = select_target(current)
         return selected, bool(selected or obsolete)
-    stale = retargetable(active[0]["number"]) if len(active) == 1 else None
-    if not stale:
-        if len(active) > 1:
-            print(f"Preserving active bumps {[p['number'] for p in active]}.")
+    if len(active) > 1:
+        print(f"Preserving active bumps {[p['number'] for p in active]}.")
         return None, False
+    retitle = bool(stale_description(active[0]))
+    stale = retargetable(active[0]["number"])
+    if not stale:
+        return None, retitle
     # Select after the old target, not main's pin: a stale bump stuck on a release commit would
     # otherwise select that same release again, and release stops behind it are already passed.
     selected = select_target(stale[1])
     if selected and relationship(stale[1], selected["head_sha"]) != "ahead":
         print(f"Not retargeting: {selected['head_sha']} is not ahead of {stale[1]}.")
         selected = None
-    return selected, bool(selected)
+    return selected, bool(selected) or retitle
 
 
 def main():
