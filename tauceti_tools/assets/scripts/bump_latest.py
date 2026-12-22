@@ -23,17 +23,19 @@ closed without merging is stepped over at once.
 Only one bump is open at a time, and its target stays fixed while workers repair TauCeti
 against it. A red bump is never retargeted: moving the target while repairs are still under
 way only adds new breakage on top of the old. Once the active bump's head is green (its
-`build` status succeeded on that exact head and no other commit status on it is failing or
-pending) and its target Mathlib commit is older than `BUMP_RETARGET_HOURS` (by upstream
-committer date), the bump is retargeted in place: the same branch and PR move forward, so
+`build`, `bump-guard` and `scope` statuses succeeded on that exact head, no other commit
+status on it is failing or pending, and no PR build is running on it) and its target Mathlib
+commit is older than `BUMP_RETARGET_HOURS` (by upstream committer date), the bump is
+retargeted in place: the same branch and PR move forward, so
 the PR number, labels and every source repair are kept. The run merges current `main` into
 the bump's head, so its base is never stale, then adds one commit moving the manifest and
 toolchain to the newest target chosen as for a fresh bump but counted from the old target, so
 release commits already behind the old target are passed, and retitles the PR. A merge
 conflict with `main` leaves the bump alone for repair workers. The branch keeps the name of
 the bump's first target. A bump in the merge queue is never retargeted: an approved PR
-waiting for insertion would be cancelled, and an inserted one lands regardless. Drafts and
-held PRs are left alone too.
+waiting for insertion would be cancelled, and an inserted one lands regardless. Drafts,
+held PRs and `self-tested` heads are left alone too; every check is repeated just before the
+push.
 
 Retargets made before the in-place rule opened a successor PR marked `tauceti-retarget-from`;
 such a pair is still reconciled by closing the predecessor once the successor carries it.
@@ -68,8 +70,18 @@ RELEASE_GRACE_SECONDS = 24 * 3600
 # Once a green active bump's target is this old, retarget it rather than land a pin that is
 # already stale. A red bump is never retargeted, whatever its age.
 BUMP_RETARGET_HOURS = 48
-# The required PR build's commit status context.
-BUILD_CONTEXT = "build"
+# Commit statuses PR CI posts for a head, all required on `main`; a bump is green only when every
+# one of them succeeded on its exact head.
+REQUIRED_CONTEXTS = ("build", "bump-guard", "scope")
+# The PR build workflow's jobs; one still queued or running on the head means a rebuild is under way.
+BUILD_CHECK_PREFIX = "pr-build"
+# A head attested locally (`self-tested`) skips PR CI. The attestation names the head it verified,
+# so a bump carrying it is not retargeted: the new head would keep the label without a build.
+SELF_TESTED_LABEL = "self-tested"
+# Every automatic bump's title starts so; anything else was retitled by a person and is kept.
+BUMP_TITLE = "chore: bump Mathlib to "
+# Every automatic bump's description carries this line.
+BUMP_BODY_MARK = "Workers repair TauCeti against this fixed target"
 # GitHub's refusal of an App push whose commits change `.github/workflows/` files.
 WORKFLOW_REFUSAL = "without `workflows` permission"
 QUEUE_STATUS = "https://queue.taucetiproject.org/status"
@@ -235,9 +247,24 @@ def toolchain_entries(checkout, current):
 
 
 def declined(commit):
-    """Whether a bump PR to this exact target was closed without merging."""
+    """Whether a bump PR to this exact target was closed without merging. A PR retargeted in
+    place keeps its first target's branch name, so its title, which names its last target, is
+    searched too."""
     prs = api(f"repos/{REPO}/pulls?state=closed&head=TauCetiProject:bump-mathlib/{sha(commit)}&per_page=100")
-    return any(not pr.get("merged_at") for pr in prs)
+    if any(not pr.get("merged_at") for pr in prs):
+        return True
+    found = api(
+        f"search/issues?q=repo:{REPO}+is:pr+is:closed+is:unmerged"
+        f"+author:app/{BOT.removesuffix('[bot]')}+{sha(commit)[:8]}+in:title&per_page=100"
+    )
+    return any(names_target(item.get("title") or "", commit) for item in found.get("items", []))
+
+
+def names_target(title, target):
+    """Whether `title` is an automatic bump's title for `target`."""
+    return title == f"{BUMP_TITLE}{target[:8]}" or (
+        title.startswith(BUMP_TITLE) and title.endswith(f"({target[:8]})")
+    )
 
 
 def choose(runs, newer, releases, verify, age, refused=lambda commit: False):
@@ -403,8 +430,9 @@ def hold_reason(pr, *, queue=True):
 def red_reason(pr):
     """Why this bump's head is red, or None when it is green. Fails closed.
 
-    Green means the latest `build` status on the exact head succeeded and no other commit
-    status on that head is failing or pending. A build that failed, was cut off or cancelled
+    Green means the latest `build` status on the exact head succeeded, no other commit
+    status on that head is failing or pending, every status `main` requires is there, and no PR
+    build job is still queued or running on it. A build that failed, was cut off or cancelled
     (PR CI posts those as `failure`), is still running, or has not run on this head yet is red:
     a retarget would move the target before the repairs for it are known to be complete."""
     head = sha(pr["head"]["sha"])
@@ -415,16 +443,31 @@ def red_reason(pr):
             return "its commit statuses are truncated"
     except Exception as error:  # an unreadable status is never taken for green
         return f"its commit statuses are unreadable ({error})"
-    build = [row for row in rows if row.get("context") == BUILD_CONTEXT]
-    if not build:
-        return f"its {BUILD_CONTEXT} has not run on head {head[:12]}"
-    state = build[0].get("state")
-    if state != "success":
-        description = build[0].get("description") or ""
-        return f"its {BUILD_CONTEXT} on head {head[:12]} is {state}" + (f" ({description})" if description else "")
-    others = sorted(f"{row.get('context')} is {row.get('state')}" for row in rows if row.get("state") != "success")
+    latest = {}
+    for row in rows:  # newest first; the combined listing has one row per context anyway
+        latest.setdefault(row.get("context"), row)
+    for context in REQUIRED_CONTEXTS:
+        row = latest.get(context)
+        if not row:
+            return f"its {context} has not run on head {head[:12]}"
+        if row.get("state") != "success":
+            description = row.get("description") or ""
+            return f"its {context} on head {head[:12]} is {row.get('state')}" + (
+                f" ({description})" if description else "")
+    others = sorted(f"{c} is {row.get('state')}" for c, row in latest.items() if row.get("state") != "success")
     if others:
         return f"on head {head[:12]} {', '.join(others)}"
+    try:
+        checks = api(f"repos/{REPO}/commits/{head}/check-runs?per_page=100")
+        runs = checks["check_runs"]
+        if not isinstance(runs, list) or checks.get("total_count", len(runs)) > len(runs):
+            return "its check runs are truncated"
+    except Exception as error:
+        return f"its check runs are unreadable ({error})"
+    running = sorted({run.get("name") for run in runs
+                      if (run.get("name") or "").startswith(BUILD_CHECK_PREFIX) and run.get("status") != "completed"})
+    if running:
+        return f"a rebuild of head {head[:12]} is under way ({', '.join(running)})"
     return None
 
 
@@ -441,6 +484,10 @@ def retargetable(number):
     age = target_age_hours(old)
     if age < BUMP_RETARGET_HOURS:
         print(f"Preserving active bump #{number}: its target {old} is {age:.0f}h old.")
+        return None
+    if SELF_TESTED_LABEL in {label["name"].lower() for label in pr.get("labels", [])}:
+        print(f"Preserving active bump #{number}: its head is attested `{SELF_TESTED_LABEL}`, "
+              "and a retarget would carry that label to an unverified head.")
         return None
     reason = red_reason(pr)
     if reason:
@@ -513,8 +560,8 @@ def bot_env():
 
 def bump_subject(target):
     releases = release_tags().get(target, [])
-    subject = f"chore: bump Mathlib to {' / '.join(releases)} ({target[:8]})" if releases else (
-        f"chore: bump Mathlib to {target[:8]}"
+    subject = f"{BUMP_TITLE}{' / '.join(releases)} ({target[:8]})" if releases else (
+        f"{BUMP_TITLE}{target[:8]}"
     )
     return subject, releases
 
@@ -546,7 +593,7 @@ def bump_body(target, run, releases, branch, retargeted=None):
         f"Upstream build: {run['html_url']}.\n\n"
         f"{release_note}"
         f"{moved}"
-        "Workers repair TauCeti against this fixed target and may checkpoint partial "
+        f"{BUMP_BODY_MARK} and may checkpoint partial "
         "source repairs. Full CI, audits, and current-head review are required to merge.\n\n"
         "Roadmap: none\n"
     )
@@ -688,7 +735,13 @@ def retarget(number, target, run_id, main):
                 commit_pins(candidate, base, target, subject)
             finally:
                 command(["git", "worktree", "remove", "--force", str(base)])
-            # A fast-forward of the exact head read above: a push by anyone since then fails.
+            # Preparation takes minutes: the PR may have been held, queued or rebuilt since
+            # it was read. Check everything again, then push a fast-forward of the exact head
+            # read above, so a push by anyone since then fails.
+            fresh = retargetable(number)
+            if not fresh or fresh[0]["head"]["sha"] != start or fresh[1] != old:
+                print(f"Not retargeting #{number}: it changed while the retarget was prepared.")
+                return
             try:
                 command(
                     ["git", "push", f"--force-with-lease=refs/heads/{branch}:{start}", "origin",
@@ -720,12 +773,21 @@ def upstream_run(target):
 
 
 def stale_description(pr):
-    """The head's target when this unheld bump's title does not name it, else None. An in-place
-    retarget interrupted between its push and its retitle leaves exactly that."""
-    if hold_reason(pr, queue=False):
+    """The head's target when this unheld automatic Mathlib bump still carries the bot's own
+    title and description but the title names another target, else None. An in-place retarget
+    interrupted between its push and its retitle leaves exactly that. A title or description a
+    person wrote is never replaced."""
+    title = pr.get("title") or ""
+    if (
+        not pr["head"]["ref"].startswith("bump-mathlib/")
+        or not automatic_bump(pr, repo=REPO)
+        or not title.startswith(BUMP_TITLE)
+        or BUMP_BODY_MARK not in (pr.get("body") or "")
+        or hold_reason(pr, queue=False)
+    ):
         return None
     target = head_target(pr)
-    return None if target[:8] in (pr.get("title") or "") else target
+    return None if names_target(title, target) else target
 
 
 def sync_description(number):

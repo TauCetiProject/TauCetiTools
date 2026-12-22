@@ -66,18 +66,29 @@ def statuses(*rows, total=None):
     return {"statuses": found, "total_count": len(found) if total is None else total}
 
 
-GREEN = statuses(("build", "success"), ("bump-guard", "success"))
+GREEN_ROWS = (("build", "success"), ("bump-guard", "success"), ("scope", "success"))
+GREEN = statuses(*GREEN_ROWS)
+BODY = f"Bump\n\n{bl.BUMP_BODY_MARK} and may checkpoint partial source repairs.\n"
+
+
+def checks(*rows):
+    """A check-runs response with `(name, status)` rows."""
+    return {"check_runs": [dict(name=n, status=st) for n, st in rows], "total_count": len(rows)}
+
+
+IDLE = checks(("pr-build / sandboxed-build", "completed"), ("reconcile", "in_progress"))
 
 
 class FakeGitHub:
     """Routes the GitHub reads a retarget makes. The old bump #7 targets NEW."""
 
     def __init__(self, age_hours=bl.BUMP_RETARGET_HOURS + 1, labels=(), existing=(), carried="ahead",
-                 statuses=GREEN, title=f"chore: bump Mathlib to {NEW[:8]}"):
+                 statuses=GREEN, title=f"chore: bump Mathlib to {NEW[:8]}", check_runs=IDLE):
         self.old = pr(
             number=7,
             state="open",
             title=title,
+            body=BODY,
             head={"sha": OLD_HEAD, "ref": f"bump-mathlib/{NEW}", "repo": {"full_name": bl.REPO}},
             labels=[{"name": name} for name in labels],
         )
@@ -92,6 +103,7 @@ class FakeGitHub:
         self.existing = list(existing)
         self.carried = carried
         self.statuses = statuses
+        self.check_runs = check_runs
         self.calls = []
 
     def api(self, path):
@@ -104,6 +116,10 @@ class FakeGitHub:
             if isinstance(self.statuses, Exception):
                 raise self.statuses
             return self.statuses
+        if path.startswith(f"repos/{bl.REPO}/commits/{OLD_HEAD}/check-runs"):
+            if isinstance(self.check_runs, Exception):
+                raise self.check_runs
+            return self.check_runs
         if path.startswith(f"repos/{bl.MATHLIB}/actions/workflows/build.yml/runs?head_sha="):
             return {"workflow_runs": [run(path.split("head_sha=")[1].split("&")[0])]}
         if path.startswith(f"repos/{bl.REPO}/contents/lake-manifest.json?ref="):
@@ -314,9 +330,26 @@ class BumpTests(unittest.TestCase):
     def test_only_an_unmerged_closure_declines_a_release(self):
         for prs, expected in [([], False), ([{"merged_at": "2026-11-01T00:00:00Z"}], False),
                               ([{"merged_at": None}], True)]:
-            with self.subTest(prs=prs), patch.object(bl, "api", return_value=prs) as api:
+            with self.subTest(prs=prs), patch.object(bl, "api", side_effect=[prs, {"items": []}]) as api:
                 self.assertEqual(bl.declined(TAG1), expected)
-                self.assertIn(f"head=TauCetiProject:bump-mathlib/{TAG1}", api.call_args.args[0])
+                self.assertIn(f"head=TauCetiProject:bump-mathlib/{TAG1}", api.call_args_list[0].args[0])
+
+    def test_a_bump_retargeted_onto_a_release_and_closed_declines_it(self):
+        # Retargeted in place, the PR keeps its first target's branch name; its title names TAG1.
+        for title, expected in [
+            (f"chore: bump Mathlib to v4.36.0-rc1 ({TAG1[:8]})", True),
+            (f"chore: bump Mathlib to {TAG1[:8]}", True),
+            (f"chore: bump Mathlib to {NEW[:8]}", False),
+            (f"fix: something about {TAG1[:8]}", False),
+        ]:
+            with self.subTest(title=title), patch.object(
+                bl, "api", side_effect=[[], {"items": [{"title": title}]}]
+            ) as api:
+                self.assertEqual(bl.declined(TAG1), expected)
+                query = api.call_args_list[1].args[0]
+                self.assertIn("is:unmerged", query)
+                self.assertIn(f"{TAG1[:8]}+in:title", query)
+                self.assertIn("author:app/tauceti-review-bot+", query)
 
     def test_toolchain_entries_keep_the_first_commit_per_release(self):
         toolchains = {NEXT: "leanprover/lean4:nightly-2026-11-01", TAG1: "leanprover/lean4:v4.36.0-rc1",
@@ -440,7 +473,7 @@ class BumpTests(unittest.TestCase):
 
 
 class RetargetTests(unittest.TestCase):
-    def publish(self, github, *, waiting=(), queue_error=None, target=TIP, merge_error=None):
+    def publish(self, github, *, waiting=(), queue_error=None, target=TIP, merge_error=None, queue=None):
         """Publish `target` with the active bump #7 open; return the commands."""
         fixtures = Path(__file__).with_name("bump_manifest_fixtures")
         base, upstream = (
@@ -470,7 +503,7 @@ class RetargetTests(unittest.TestCase):
             ),
             patch.object(bl, "release_tags", return_value={}),
             patch.object(
-                bl, "queue_waiting", side_effect=queue_error, return_value=set(waiting)
+                bl, "queue_waiting", side_effect=queue or queue_error, return_value=set(waiting)
             ),
         ):
             bl.publish(target, 42)
@@ -556,16 +589,25 @@ class RetargetTests(unittest.TestCase):
             ("running", statuses(("build", "pending"))),
             ("not yet run", statuses(("bump-guard", "success"))),
             ("no statuses", statuses()),
-            ("other check pending", statuses(("build", "success"), ("bump-guard", "pending"))),
-            ("other check failing", statuses(("build", "success"), ("main-integration", "failure"))),
-            ("truncated", statuses(("build", "success"), total=150)),
+            ("required check pending", statuses(("build", "success"), ("bump-guard", "pending"), ("scope", "success"))),
+            ("required check missing", statuses(("build", "success"), ("bump-guard", "success"))),
+            ("other check failing", statuses(*GREEN_ROWS, ("main-integration", "failure"))),
+            ("truncated", statuses(*GREEN_ROWS, total=150)),
             ("unreadable", RuntimeError("gh api failed")),
+            ("rebuild running", (GREEN, checks(("pr-build / sandboxed-build", "in_progress")))),
+            ("rebuild queued", (GREEN, checks(("pr-build / pick-runner", "queued")))),
+            ("check runs truncated", (GREEN, dict(checks(), total_count=500))),
+            ("check runs unreadable", (GREEN, RuntimeError("gh api failed"))),
+            ("self-tested", (GREEN, IDLE, ["self-tested"])),
         ]:
             with self.subTest(name):
-                github = FakeGitHub(age_hours=bl.BUMP_RETARGET_HOURS * 10, statuses=rows)
+                rows, runs, labels = (rows + (IDLE, ()))[:3] if isinstance(rows, tuple) else (rows, IDLE, ())
+                github = FakeGitHub(age_hours=bl.BUMP_RETARGET_HOURS * 10, statuses=rows,
+                                    check_runs=runs, labels=labels)
                 commands = self.publish(github)
                 self.assert_untouched(commands, github)
-                self.assertTrue(any("/status" in path for path in github.calls))
+                if name != "self-tested":
+                    self.assertTrue(any("/status" in path for path in github.calls))
 
     def test_red_reason_names_the_state(self):
         github = FakeGitHub(statuses=statuses(("build", "failure", "lake build failed")))
@@ -574,6 +616,39 @@ class RetargetTests(unittest.TestCase):
         github = FakeGitHub()
         with patch.object(bl, "api", side_effect=github.api):
             self.assertIsNone(bl.red_reason(github.old))
+
+    def test_a_bump_queued_or_held_while_the_retarget_is_prepared_is_not_pushed(self):
+        github = FakeGitHub()
+        commands = self.publish(github, queue=[set(), {7}])
+        self.assertTrue(any(c[0] == "bash" for c in commands))  # it got as far as the pins
+        self.assertEqual(self.pushed(commands) + self.edited(commands), [])
+        self.assertTrue(any(c[:3] == ["git", "worktree", "remove"] for c in commands))
+        github = FakeGitHub()
+        prepare = bl.commit_pins
+
+        def held_during_preparation(*args):
+            prepare(*args)
+            github.old["labels"] = [{"name": "on-hold"}]
+
+        with patch.object(bl, "commit_pins", side_effect=held_during_preparation):
+            commands = self.publish(github)
+        self.assertTrue(any(c[0] == "bash" for c in commands))
+        self.assertEqual(self.pushed(commands) + self.edited(commands), [])
+
+    def test_a_person_written_title_or_description_is_never_replaced(self):
+        for name, changes in [
+            ("custom title", dict(title="Mathlib bump, held for the pilot")),
+            ("custom body", dict(body="Kim's notes")),
+            ("dependency bump", dict(head={"sha": OLD_HEAD, "ref": f"bump-dependencies/{NEW}",
+                                           "repo": {"full_name": bl.REPO}})),
+            ("human author", dict(user={"type": "User"})),
+        ]:
+            with self.subTest(name):
+                github = FakeGitHub(age_hours=1, title=f"chore: bump Mathlib to {OLD[:8]}")
+                github.old.update(changes)
+                with patch.object(bl, "api", side_effect=github.api):
+                    self.assertIsNone(bl.stale_description(github.old))
+                self.assertEqual(self.edited(self.publish(github, target="")), [])
 
     def test_a_fresh_green_bump_is_preserved(self):
         github = FakeGitHub(age_hours=bl.BUMP_RETARGET_HOURS - 1)
@@ -837,12 +912,14 @@ class GitRetargetTests(unittest.TestCase):
 
     def api(self, path):
         if path == f"repos/{bl.REPO}/pulls/7":
-            return pr(number=7, state="open", title=f"chore: bump Mathlib to {NEW[:8]}",
+            return pr(number=7, state="open", title=f"chore: bump Mathlib to {NEW[:8]}", body=BODY,
                       head={"sha": self.head, "ref": self.branch, "repo": {"full_name": bl.REPO}})
         if path.startswith(f"repos/{bl.REPO}/contents/lake-manifest.json?ref="):
             return content(NEW)
         if path.startswith(f"repos/{bl.REPO}/commits/{self.head}/status"):
             return GREEN
+        if path.startswith(f"repos/{bl.REPO}/commits/{self.head}/check-runs"):
+            return IDLE
         if path.startswith(f"repos/{bl.MATHLIB}/git/commits/"):
             stamp = bl.time.time() - 100 * 3600
             return {"committer": {"date": datetime.fromtimestamp(stamp, timezone.utc).isoformat()}}
