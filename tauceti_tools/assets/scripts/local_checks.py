@@ -319,6 +319,8 @@ def main(argv=None):
         help="module-system only: audit just the --modules list, for a build that restored only those modules' outputs",
     )
     args = parser.parse_args(argv)
+    if not os.environ.get(owned_scratch.SWEPT):
+        owned_scratch.sweep()  # what killed runs (SIGKILL runs no cleanup) left behind
     root = Path(os.environ.get("TAUCETI_PROJECT_ROOT", ".")).resolve()
     os.chdir(root)
     # Ambient CI filters must not accidentally narrow the local contract.
@@ -370,7 +372,6 @@ def main(argv=None):
 
 if __name__ == "__main__":
     handle_termination()
-    owned_scratch.sweep()  # what killed runs (SIGKILL runs no cleanup) left behind
     try:
         raise SystemExit(main())
     except Terminated as stop:

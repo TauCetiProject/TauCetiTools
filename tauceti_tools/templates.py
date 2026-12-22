@@ -358,7 +358,7 @@ def run_script(name: str, args: list[str], project: Project | None = None) -> in
                 executable = destination / name
             # Resolve bash through PATH: on Windows a bare "bash" finds System32's WSL launcher first.
             command = [sys.executable, str(executable)] if executable.suffix == ".py" else [shutil.which("bash") or "bash", str(executable)]
-            env = dict(os.environ)
+            env = dict(os.environ, **{owned_scratch.SWEPT: "1"})
             if project is not None:
                 env.update(TAUCETI_PROJECT_ROOT=str(root), TAUCETI_TRUSTED_SCRIPTS=str(executable.parent))
             if signals.pending:
