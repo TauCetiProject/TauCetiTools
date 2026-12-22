@@ -332,6 +332,16 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(prs[0]["merge_source"], "tau-ceti-bors")
         self.assertEqual(state, {"prs_listed_at": timestamp(12), "prs_fully_listed_at": timestamp(10)})
 
+    def test_a_snapshot_that_says_only_when_it_was_finished_is_built_on(self):
+        previous = self.listed([self.node(1, 2), self.node(2, 2)])
+        del previous["prs_listed_at"], previous["prs_fully_listed_at"]
+        previous["fetched_at"] = timestamp(11)
+        # Updated ten hours before the snapshot was finished, perhaps after its listing had passed.
+        now = [self.node(1, 10, hour=14), self.node(2, 2)]
+        prs, state, _, full = self.list_with(previous, self.pages(now, 2))
+        self.assertEqual((full, prs[0]["updated_at"]), (0, timestamp(10, 14)))
+        self.assertEqual(state, {"prs_listed_at": timestamp(12), "prs_fully_listed_at": timestamp(10, 12)})
+
     def test_an_update_just_before_the_last_listing_is_read_again(self):
         previous = self.listed([self.node(1, 2), self.node(2, 2)])
         prs, *_ = self.list_with(previous, self.pages([self.node(1, 9, hour=23), self.node(2, 2)], 2))
@@ -348,7 +358,7 @@ class MetricsTest(unittest.TestCase):
         everything = [stats.pr_from_node(node) for node in nodes]
         for name, previous, total in [
             ("no snapshot", None, 2),
-            ("a snapshot that does not say when it listed", {"prs": everything}, 2),
+            ("a snapshot that does not say when it was made", {"prs": everything}, 2),
             ("the last full listing is a week old", self.listed(nodes, full_day=5), 2),
             ("another rule for landings", self.listed(nodes, merge_evidence={"rule": "older"}), 2),
             ("a pull request is missing", self.listed(nodes[:1]), 2),

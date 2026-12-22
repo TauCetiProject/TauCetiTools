@@ -268,6 +268,9 @@ UPDATED_PR_PAGE_QUERY = PR_PAGE_QUERY.replace(
 PR_LISTING_OVERLAP = timedelta(hours=1)
 # `updatedAt` misses a few changes, such as an author's new login, so list everything this often.
 PR_FULL_LISTING_DAYS = 7
+# A snapshot from before `prs_listed_at` was recorded says only when it was finished. Its listing began
+# less than this long before: the jobs that made one could not run longer.
+PR_LISTING_MAX_AGE = timedelta(hours=12)
 
 MERGE_RECEIPT_QUERY = r"""
 query($owner:String!, $name:String!, $number:Int!, $cursor:String) {
@@ -501,8 +504,8 @@ def list_prs(repo: str, previous: dict | None = None,
 
     A full listing is a request for every hundred PRs the project has ever had: more than an hour
     at 64,000. The rest come from the snapshot as it recorded them, landings included, so
-    it must have been made under the same MERGE_EVIDENCE. Everything is listed when the snapshot
-    does not say when it listed, when the last full listing is PR_FULL_LISTING_DAYS old, and when
+    it must have been made under the same MERGE_EVIDENCE. Everything is listed when there is
+    no such snapshot, when the last full listing is PR_FULL_LISTING_DAYS old, and when
     the result does not have as many PRs as GitHub counts.
 
     Returns the PRs by number, and what the snapshot records for the next listing.
@@ -511,6 +514,8 @@ def list_prs(repo: str, previous: dict | None = None,
     previous = previous or {}
     listed = parse_dt(previous.get("prs_listed_at"))
     full = parse_dt(previous.get("prs_fully_listed_at"))
+    if not listed and previous.get("fetched_at"):
+        listed = full = parse_dt(previous["fetched_at"]) - PR_LISTING_MAX_AGE
     if (listed and full and now - full < timedelta(days=PR_FULL_LISTING_DAYS)
             and previous.get("merge_evidence") == MERGE_EVIDENCE):
         updated, total = fetch_updated_prs(repo, listed - PR_LISTING_OVERLAP)
