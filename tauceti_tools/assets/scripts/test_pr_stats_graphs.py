@@ -435,6 +435,31 @@ class MetricsTest(unittest.TestCase):
                     self.assertEqual(stats.run_gh(arguments), "done")
                 reset.assert_called_once_with(resource)
 
+    def test_a_refusal_with_budget_left_waits_a_minute_and_then_longer(self):
+        limited = SimpleNamespace(
+            returncode=1, stdout="", stderr="gh: You have exceeded a secondary rate limit")
+        budget = SimpleNamespace(returncode=0, stdout="4801\t1797949492\n", stderr="")
+        done = SimpleNamespace(returncode=0, stdout="done", stderr="")
+        with (patch.object(stats.subprocess, "run", side_effect=[limited, budget, limited, budget, done]),
+              patch.object(stats.time, "sleep") as sleep):
+            self.assertEqual(stats.run_gh(["api", "graphql"]), "done")
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [60, 120])
+
+    def test_refusals_with_budget_left_do_not_go_on_for_ever(self):
+        limited = SimpleNamespace(returncode=1, stdout="", stderr="secondary rate limit")
+        with (patch.object(stats.subprocess, "run", return_value=limited),
+              patch.object(stats, "rate_limit_reset_wait", return_value=0),
+              patch.object(stats.time, "sleep") as sleep):
+            with self.assertRaises(RuntimeError):
+                stats.run_gh(["api", "graphql"])
+        self.assertLessEqual(sum(call.args[0] for call in sleep.call_args_list), stats.MAX_RATE_LIMIT_WAIT)
+
+    def test_an_exhausted_budget_is_waited_for_until_it_refills(self):
+        reset = int(datetime.now(UTC).timestamp()) + 600
+        budget = SimpleNamespace(returncode=0, stdout=f"0\t{reset}\n", stderr="")
+        with patch.object(stats.subprocess, "run", return_value=budget):
+            self.assertAlmostEqual(stats.rate_limit_reset_wait(), 605, delta=5)
+
     def test_run_gh_gives_up_when_the_budget_will_not_refill(self):
         limited = SimpleNamespace(
             returncode=1, stdout="", stderr="gh: API rate limit already exceeded")

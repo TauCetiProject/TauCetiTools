@@ -181,20 +181,28 @@ RATE_LIMITED = re.compile(r"rate limit|secondary rate|was submitted too quickly"
 # that a misread reset time, or a limit that is not actually going to refill, fails the job
 # instead of holding a runner indefinitely.
 MAX_RATE_LIMIT_WAIT = 75 * 60
+# GitHub also refuses a burst of heavy requests, with most of the hourly budget left. Nothing says when
+# that ends; GitHub asks for a wait of at least a minute, longer each time it refuses again.
+SECONDARY_LIMIT_WAIT = 60
+# With no more than this left, a refusal is taken to be about the hourly budget.
+BUDGET_NEARLY_SPENT = 50
 
 
 def rate_limit_reset_wait(resource: str = "graphql") -> float | None:
-    """Seconds until the exhausted API budget refills, or None if unknown."""
+    """Seconds until the exhausted API budget refills, 0 if it is not exhausted, or None if unknown."""
     probe = subprocess.run(
-        ["gh", "api", "rate_limit", "--jq", f".resources.{resource}.reset"],
+        ["gh", "api", "rate_limit", "--jq", f".resources.{resource} | [.remaining, .reset] | @tsv"],
         text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
     if probe.returncode != 0:
         return None
     try:
-        reset = datetime.fromtimestamp(int(probe.stdout.strip()), tz=timezone.utc)
+        remaining, reset = map(int, probe.stdout.split())
     except ValueError:
         return None
+    if remaining > BUDGET_NEARLY_SPENT:
+        return 0
+    reset = datetime.fromtimestamp(reset, tz=timezone.utc)
     # A small margin past the reset, so a request does not land on the boundary and fail again.
     return max(0.0, (reset - datetime.now(timezone.utc)).total_seconds()) + 5
 
@@ -203,6 +211,7 @@ def run_gh(arguments: list[str], attempts: int = 3) -> str:
     """Run gh, with short retries for transient failures and a long one for a depleted budget."""
     last_error = None
     waited = 0.0
+    pause = SECONDARY_LIMIT_WAIT
     attempt = 0
     while attempt < attempts:
         result = subprocess.run(
@@ -215,14 +224,18 @@ def run_gh(arguments: list[str], attempts: int = 3) -> str:
         if RATE_LIMITED.search(last_error):
             resource = "graphql" if arguments[:2] == ["api", "graphql"] else "core"
             wait = rate_limit_reset_wait(resource)
+            refilling = wait != 0
+            if not refilling:
+                wait, pause = pause, 2 * pause
             if wait is None or waited + wait > MAX_RATE_LIMIT_WAIT:
                 raise RuntimeError(
                     f"GitHub rate limit exhausted and not waitable: {last_error}. "
                     f"Already waited {waited / 60:.0f} min of a {MAX_RATE_LIMIT_WAIT / 60:.0f} "
                     "min budget. Pass a recent snapshot with --since-data so that unchanged "
                     "pull requests do not have to be walked again.")
-            print(f"rate limit reached; waiting {wait / 60:.1f} min for the budget to refill",
-                  file=sys.stderr)
+            print(f"rate limit reached; waiting {wait / 60:.1f} min "
+                  + ("for the budget to refill" if refilling
+                     else f"with budget left, after: {last_error[:300]}"), file=sys.stderr)
             time.sleep(wait)
             waited += wait
             # Waiting is not one of the three attempts: the request never really ran.
