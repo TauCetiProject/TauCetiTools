@@ -291,6 +291,97 @@ class MetricsTest(unittest.TestCase):
             {"number": 42, "updated_at": timestamp(3), "merged_at": None, "closed_at": None,
              "state": "OPEN", "is_draft": False, "labels": []}]), {})
 
+    # --- listing only what was updated -----------------------------------------------------
+
+    @staticmethod
+    def node(number, updated_day, *, state="OPEN", closed_day=None, hour=0):
+        return {"number": number, "createdAt": timestamp(1), "updatedAt": timestamp(updated_day, hour),
+                "mergedAt": None, "closedAt": timestamp(closed_day) if closed_day else None,
+                "state": state, "isDraft": False, "author": {"login": "alice"}, "labels": {"nodes": []}}
+
+    @staticmethod
+    def pages(nodes, total, size=2):
+        """The replies to an UPDATED_AT walk, whose order the caller gives."""
+        chunks = [nodes[i:i + size] for i in range(0, len(nodes), size)]
+        return [{"repository": {"pullRequests": {
+            "totalCount": total, "nodes": chunk,
+            "pageInfo": {"hasNextPage": i + 1 < len(chunks), "endCursor": f"page-{i}"}}}}
+            for i, chunk in enumerate(chunks)]
+
+    def listed(self, nodes, listed_day=10, full_day=10, **changes):
+        return {"prs": [stats.pr_from_node(node) for node in nodes],
+                "prs_listed_at": timestamp(listed_day), "prs_fully_listed_at": timestamp(full_day),
+                "merge_evidence": stats.MERGE_EVIDENCE, **changes}
+
+    def list_with(self, previous, replies, everything=(), day=12):
+        now = datetime.fromisoformat(timestamp(day).replace("Z", "+00:00"))
+        with (patch.object(stats, "graphql", side_effect=replies) as graphql,
+              patch.object(stats, "fetch_pr_pages", return_value=list(everything)) as full):
+            prs, state = stats.list_prs("example/project", previous, now)
+        return prs, state, graphql.call_count, full.call_count
+
+    def test_only_updated_pull_requests_are_listed(self):
+        old = [self.node(n, 2) for n in range(1, 7)]
+        previous = self.listed(old)
+        previous["prs"][0].update(merged_at=timestamp(2), merge_source="tau-ceti-bors", state="MERGED")
+        now = [self.node(7, 11), self.node(3, 11), *(self.node(n, 2) for n in (6, 5, 4, 2, 1))]
+        prs, state, calls, full = self.list_with(previous, self.pages(now, 7))
+        self.assertEqual([pr["number"] for pr in prs], [1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual((calls, full), (2, 0))
+        self.assertEqual(prs[2]["updated_at"], timestamp(11))
+        self.assertEqual(prs[0]["merge_source"], "tau-ceti-bors")
+        self.assertEqual(state, {"prs_listed_at": timestamp(12), "prs_fully_listed_at": timestamp(10)})
+
+    def test_an_update_just_before_the_last_listing_is_read_again(self):
+        previous = self.listed([self.node(1, 2), self.node(2, 2)])
+        prs, *_ = self.list_with(previous, self.pages([self.node(1, 9, hour=23), self.node(2, 2)], 2))
+        self.assertEqual(prs[0]["updated_at"], timestamp(9, 23))
+
+    def test_a_pull_request_pushed_onto_the_next_page_counts_once(self):
+        previous = self.listed([self.node(n, 2) for n in (1, 2, 3)])
+        now = [self.node(3, 11), self.node(2, 11), self.node(2, 11), self.node(1, 2)]
+        prs, _, _, full = self.list_with(previous, self.pages(now, 3))
+        self.assertEqual(([pr["number"] for pr in prs], full), ([1, 2, 3], 0))
+
+    def test_everything_is_listed_when_the_snapshot_cannot_be_built_on(self):
+        nodes = [self.node(1, 2), self.node(2, 2)]
+        everything = [stats.pr_from_node(node) for node in nodes]
+        for name, previous, total in [
+            ("no snapshot", None, 2),
+            ("a snapshot that does not say when it listed", {"prs": everything}, 2),
+            ("the last full listing is a week old", self.listed(nodes, full_day=5), 2),
+            ("another rule for landings", self.listed(nodes, merge_evidence={"rule": "older"}), 2),
+            ("a pull request is missing", self.listed(nodes[:1]), 2),
+            ("one too many", self.listed(nodes + [self.node(3, 2)]), 2),
+        ]:
+            with self.subTest(name):
+                prs, state, _, full = self.list_with(
+                    previous, self.pages([self.node(1, 2), self.node(2, 2)], total), everything)
+                self.assertEqual((full, len(prs)), (1, 2))
+                self.assertEqual(state["prs_fully_listed_at"], timestamp(12))
+
+    def test_a_listing_built_on_the_last_one_gives_the_same_landings(self):
+        """An incremental run and a full one agree after the merge-app landings are applied."""
+        def fetch(previous, replies):
+            with (patch.object(stats, "graphql", side_effect=replies),
+                  patch.object(stats, "fetch_merge_receipt", return_value=None) as receipts):
+                listing = {}
+                prs = stats.fetch_prs("example/project", previous, listing)
+                stats.apply_app_merges("example/project", prs, previous)
+            return {"prs": prs, "merge_evidence": stats.MERGE_EVIDENCE, **listing}, receipts.call_count
+
+        landed = {**self.node(1, 3, state="CLOSED", closed_day=3), "mergeRenames": {"nodes": [{
+            "createdAt": timestamp(3), "currentTitle": "[Merged by Bors] - feat: x",
+            "actor": {"__typename": "Bot", "login": "tau-ceti-bors"}}]}}
+        rejected = self.node(2, 3, state="CLOSED", closed_day=3)
+        with patch.object(stats, "LIFECYCLE_EPOCH", datetime(2027, 1, 1, tzinfo=UTC)):
+            first, checked = fetch(None, self.pages([landed, rejected], 2))
+            self.assertEqual(checked, 1)
+            second, checked = fetch(first, self.pages([landed, rejected], 2))
+        self.assertEqual(checked, 0)
+        self.assertEqual(second["prs"], first["prs"])
+        self.assertEqual(second["prs"][0]["state"], "MERGED")
+
     def test_snapshot_from_another_repository_is_ignored(self):
         previous = self.snapshot_with(timestamp(3), [])
         with tempfile.TemporaryDirectory() as directory:
@@ -571,7 +662,7 @@ class MetricsTest(unittest.TestCase):
         with (patch.object(stats, "COMMENT_PAGE_SIZE", 2),
               patch.object(stats, "SCOREBOARD_PAGES_PER_RUN", 3),
               patch.object(stats, "fetch_comment_page", side_effect=self.Listing(rows)),
-              patch.object(stats, "fetch_prs", side_effect=lambda repo, previous: [dict(p) for p in prs]),
+              patch.object(stats, "fetch_prs", side_effect=lambda repo, previous, listing: [dict(p) for p in prs]),
               patch("sys.argv", argv)):
             return stats.main()
 

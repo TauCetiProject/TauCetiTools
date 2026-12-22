@@ -246,6 +246,7 @@ query($owner:String!, $name:String!, $cursor:String) {
   repository(owner:$owner, name:$name) {
     pullRequests(first:100, after:$cursor,
                  orderBy:{field:CREATED_AT, direction:ASC}) {
+      totalCount
       pageInfo { hasNextPage endCursor }
       nodes {
         number title additions deletions createdAt updatedAt mergedAt closedAt state isDraft
@@ -259,6 +260,14 @@ query($owner:String!, $name:String!, $cursor:String) {
   }
 }
 """
+
+# The same page, the most recently updated pull requests first; `list_prs` stops where nothing is new.
+UPDATED_PR_PAGE_QUERY = PR_PAGE_QUERY.replace(
+    "orderBy:{field:CREATED_AT, direction:ASC}", "orderBy:{field:UPDATED_AT, direction:DESC}")
+# Read again this far behind the previous listing's start, for an update GitHub indexed late.
+PR_LISTING_OVERLAP = timedelta(hours=1)
+# `updatedAt` misses a few changes, such as an author's new login, so list everything this often.
+PR_FULL_LISTING_DAYS = 7
 
 MERGE_RECEIPT_QUERY = r"""
 query($owner:String!, $name:String!, $number:Int!, $cursor:String) {
@@ -428,45 +437,108 @@ def reusable_timelines(previous: dict | None, prs: list[dict]) -> dict[int, dict
     return reusable
 
 
+def pr_from_node(raw: dict) -> dict:
+    """One PR as the page query reads it: no label timeline, merge-app landing not yet applied."""
+    return {
+        "number": raw["number"],
+        "title": raw.get("title", ""),
+        "additions": raw.get("additions", 0),
+        "deletions": raw.get("deletions", 0),
+        "created_at": raw["createdAt"],
+        "updated_at": raw["updatedAt"],
+        "merged_at": raw["mergedAt"],
+        "closed_at": raw["closedAt"],
+        "state": raw["state"],
+        "is_draft": raw["isDraft"],
+        "author": (raw.get("author") or {}).get("login") or "unknown",
+        "labels": [item["name"] for item in raw["labels"]["nodes"]],
+        "labeled_events": [],
+        "merge_rename": merge_app_rename(raw),
+    }
+
+
 def fetch_pr_pages(repo: str) -> list[dict]:
-    """Every PR as the page query reads it: no label timeline, merge-app landings not yet applied."""
+    """Every PR, as `pr_from_node` reads it."""
     owner, name = split_repo(repo)
     cursor = None
     prs = []
     while True:
         data = graphql(PR_PAGE_QUERY, owner=owner, name=name, cursor=cursor)
         connection = data["repository"]["pullRequests"]
-        for raw in connection["nodes"]:
-            labels = [item["name"] for item in raw["labels"]["nodes"]]
-            prs.append({
-                "number": raw["number"],
-                "title": raw.get("title", ""),
-                "additions": raw.get("additions", 0),
-                "deletions": raw.get("deletions", 0),
-                "created_at": raw["createdAt"],
-                "updated_at": raw["updatedAt"],
-                "merged_at": raw["mergedAt"],
-                "closed_at": raw["closedAt"],
-                "state": raw["state"],
-                "is_draft": raw["isDraft"],
-                "author": (raw.get("author") or {}).get("login") or "unknown",
-                "labels": labels,
-                "labeled_events": [],
-                "merge_rename": merge_app_rename(raw),
-            })
+        prs.extend(pr_from_node(raw) for raw in connection["nodes"])
         if not connection["pageInfo"]["hasNextPage"]:
             return prs
         cursor = connection["pageInfo"]["endCursor"]
 
 
-def fetch_prs(repo: str, previous: dict | None = None) -> list[dict]:
+def fetch_updated_prs(repo: str, since: datetime) -> tuple[list[dict], int | None]:
+    """The PRs updated at or after `since`, and how many the repository has in all.
+
+    A PR updated during the walk moves to the front, past the pages already read. It was updated
+    after the walk began, which is where the next listing starts, so that one reads it.
+    """
+    owner, name = split_repo(repo)
+    cursor = total = None
+    prs = {}
+    while True:
+        connection = graphql(
+            UPDATED_PR_PAGE_QUERY, owner=owner, name=name, cursor=cursor)["repository"]["pullRequests"]
+        if cursor is None:
+            total = connection.get("totalCount")
+        for raw in connection["nodes"]:
+            if parse_dt(raw["updatedAt"]) < since:
+                return list(prs.values()), total
+            # A PR pushed down onto the next page by another's update is the same one again.
+            prs.setdefault(raw["number"], pr_from_node(raw))
+        if not connection["pageInfo"]["hasNextPage"]:
+            return list(prs.values()), total
+        cursor = connection["pageInfo"]["endCursor"]
+
+
+def list_prs(repo: str, previous: dict | None = None,
+             now: datetime | None = None) -> tuple[list[dict], dict]:
+    """Every PR, reading only those updated since the previous snapshot's listing when it can.
+
+    A full listing is a request for every hundred PRs the project has ever had: more than an hour
+    at 64,000. The rest come from the snapshot as it recorded them, landings included, so
+    it must have been made under the same MERGE_EVIDENCE. Everything is listed when the snapshot
+    does not say when it listed, when the last full listing is PR_FULL_LISTING_DAYS old, and when
+    the result does not have as many PRs as GitHub counts.
+
+    Returns the PRs by number, and what the snapshot records for the next listing.
+    """
+    now = now or datetime.now(timezone.utc)
+    previous = previous or {}
+    listed = parse_dt(previous.get("prs_listed_at"))
+    full = parse_dt(previous.get("prs_fully_listed_at"))
+    if (listed and full and now - full < timedelta(days=PR_FULL_LISTING_DAYS)
+            and previous.get("merge_evidence") == MERGE_EVIDENCE):
+        updated, total = fetch_updated_prs(repo, listed - PR_LISTING_OVERLAP)
+        prs = {entry["number"]: dict(entry) for entry in previous["prs"]}
+        prs.update((pr["number"], pr) for pr in updated)
+        if len(prs) == total:
+            print(f"listed {len(updated):,} PRs updated since {iso_z(listed)}, of {total:,}",
+                  file=sys.stderr)
+            return ([prs[number] for number in sorted(prs)],
+                    {"prs_listed_at": iso_z(now), "prs_fully_listed_at": iso_z(full)})
+        print(f"{len(prs):,} PRs are known and GitHub counts {total}; listing them all",
+              file=sys.stderr)
+    prs = fetch_pr_pages(repo)
+    print(f"listed all {len(prs):,} PRs", file=sys.stderr)
+    return prs, {"prs_listed_at": iso_z(now), "prs_fully_listed_at": iso_z(now)}
+
+
+def fetch_prs(repo: str, previous: dict | None = None, listing: dict | None = None) -> list[dict]:
     """Fetch every PR and its authoritative, directly queried label timeline.
 
     `previous` is an earlier snapshot from this same repository, used only to skip refetching
-    the timeline of a pull request that has not been touched since. See `reusable_timelines`.
+    a pull request that has not been touched since. See `list_prs` and `reusable_timelines`.
+    What the next listing needs to know about this one is put in `listing`.
     """
     owner, name = split_repo(repo)
-    prs = fetch_pr_pages(repo)
+    prs, state = list_prs(repo, previous)
+    if listing is not None:
+        listing.update(state)
     timeline_numbers = [
         pr["number"] for pr in prs
         if pr["closed_at"] is None or parse_dt(pr["closed_at"]) >= LIFECYCLE_EPOCH
@@ -861,7 +933,8 @@ def fetch_snapshot(repo: str, previous: dict | None = None,
                if forgejo_repo else None)
     landings = (fetch_queue_landings(queue_landings, (previous or {}).get("queue_landings"))
                 if queue_landings else None)
-    prs = fetch_prs(repo, previous)
+    listing: dict = {}
+    prs = fetch_prs(repo, previous, listing)
     complete = apply_app_merges(repo, prs, previous, receipt_checks)
     # The review posting App posts scoreboards but never authors a merged PR.
     trusted_logins = {
@@ -880,6 +953,7 @@ def fetch_snapshot(repo: str, previous: dict | None = None,
         "repo": repo,
         "fetched_at": iso_z(datetime.now(timezone.utc)),
         "prs": prs,
+        **listing,
         "merge_evidence": MERGE_EVIDENCE,
         "merge_evidence_complete": complete,
         "scoreboards": scoreboards,
