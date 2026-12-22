@@ -13,11 +13,11 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from tauceti_tools import owned_scratch
 from tauceti_tools.assets.scripts import ci_git
 from tauceti_tools.local_scope import LEAN_ROOT, POLICIES, git, local_main, scope, untracked
 
@@ -67,35 +67,18 @@ def _restore_mask(mask):
 
 def remove_tree(path):
     """Remove a scratch tree, making unreadable or read-only entries writable when removal is refused."""
-    retried = set()
-
-    def retry(_function, name, error):
-        if name in retried:
-            raise error if isinstance(error, BaseException) else error[1]  # onexc, or onerror's exc_info
-        retried.add(name)
-        for target in (os.path.dirname(name), name):
-            if target != name or not os.path.islink(name):  # never chmod through a symlink
-                try:
-                    os.chmod(target, 0o700)
-                except OSError:
-                    pass
-        if os.path.isdir(name) and not os.path.islink(name):
-            shutil.rmtree(name, **{HANDLER: retry})
-        elif os.path.lexists(name):
-            os.unlink(name)
-
     try:
-        shutil.rmtree(path, **{HANDLER: retry})
+        owned_scratch.remove_tree(path)
     except OSError as error:
         print(f"local-checks: could not remove {path}: {error}", file=sys.stderr)
-
-
-HANDLER = "onexc" if sys.version_info >= (3, 12) else "onerror"
 
 
 @contextmanager
 def scratch(prefix):
     """A fresh directory under TMPDIR (via `tempfile`), removed on every exit, including termination.
+
+    SIGKILL cannot be handled, so the directory's name records this process as its owner and
+    a later run's `owned_scratch.sweep` removes it once that owner is gone.
 
     Termination signals are held while the directory is created and while it is removed, so a
     signal can neither orphan it between `mkdtemp` and `try` nor cut its removal short; a signal
@@ -104,7 +87,7 @@ def scratch(prefix):
     path = None
     mask = _block_termination()
     try:
-        path = Path(tempfile.mkdtemp(prefix=prefix))
+        path = owned_scratch.mkdtemp(prefix)
         _restore_mask(mask)
         yield path
     finally:
@@ -336,6 +319,8 @@ def main(argv=None):
         help="module-system only: audit just the --modules list, for a build that restored only those modules' outputs",
     )
     args = parser.parse_args(argv)
+    if not os.environ.get(owned_scratch.SWEPT):
+        owned_scratch.sweep()  # what killed runs (SIGKILL runs no cleanup) left behind
     root = Path(os.environ.get("TAUCETI_PROJECT_ROOT", ".")).resolve()
     os.chdir(root)
     # Ambient CI filters must not accidentally narrow the local contract.
