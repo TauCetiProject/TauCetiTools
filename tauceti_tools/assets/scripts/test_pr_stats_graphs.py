@@ -332,6 +332,26 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(prs[0]["merge_source"], "tau-ceti-bors")
         self.assertEqual(state, {"prs_listed_at": timestamp(12), "prs_fully_listed_at": timestamp(10)})
 
+    def test_a_snapshot_that_says_only_when_it_was_finished_is_built_on(self):
+        previous = self.listed([self.node(1, 2), self.node(2, 2)])
+        del previous["prs_listed_at"], previous["prs_fully_listed_at"]
+        previous["fetched_at"] = timestamp(11)
+        # Updated ten hours before the snapshot was finished, perhaps after its listing had passed.
+        now = [self.node(1, 10, hour=14), self.node(2, 2)]
+        prs, state, _, full = self.list_with(previous, self.pages(now, 2))
+        self.assertEqual((full, prs[0]["updated_at"]), (0, timestamp(10, 14)))
+        self.assertEqual(state, {"prs_listed_at": timestamp(12), "prs_fully_listed_at": timestamp(10, 12)})
+
+    def test_a_new_pull_request_missed_by_one_walk_is_found_by_the_next(self):
+        previous = self.listed([self.node(1, 2), self.node(2, 2)])
+        # Number 3 is updated during the first walk, which so misses it although GitHub counts it.
+        moved = {**self.node(3, 11), "updatedAt": datetime.now(UTC).isoformat()}
+        replies = (self.pages([self.node(2, 11), self.node(1, 2)], 3)
+                   + self.pages([moved, self.node(2, 11), self.node(1, 2)], 3))
+        prs, state, _, full = self.list_with(previous, replies)
+        self.assertEqual(([pr["number"] for pr in prs], full), ([1, 2, 3], 0))
+        self.assertEqual(state["prs_listed_at"], timestamp(12))
+
     def test_an_update_just_before_the_last_listing_is_read_again(self):
         previous = self.listed([self.node(1, 2), self.node(2, 2)])
         prs, *_ = self.list_with(previous, self.pages([self.node(1, 9, hour=23), self.node(2, 2)], 2))
@@ -348,7 +368,7 @@ class MetricsTest(unittest.TestCase):
         everything = [stats.pr_from_node(node) for node in nodes]
         for name, previous, total in [
             ("no snapshot", None, 2),
-            ("a snapshot that does not say when it listed", {"prs": everything}, 2),
+            ("a snapshot that does not say when it was made", {"prs": everything}, 2),
             ("the last full listing is a week old", self.listed(nodes, full_day=5), 2),
             ("another rule for landings", self.listed(nodes, merge_evidence={"rule": "older"}), 2),
             ("a pull request is missing", self.listed(nodes[:1]), 2),
@@ -356,7 +376,8 @@ class MetricsTest(unittest.TestCase):
         ]:
             with self.subTest(name):
                 prs, state, _, full = self.list_with(
-                    previous, self.pages([self.node(1, 2), self.node(2, 2)], total), everything)
+                    previous, self.pages([self.node(1, 2), self.node(2, 2)], total) * stats.PR_LISTING_PASSES,
+                    everything)
                 self.assertEqual((full, len(prs)), (1, 2))
                 self.assertEqual(state["prs_fully_listed_at"], timestamp(12))
 
@@ -424,6 +445,31 @@ class MetricsTest(unittest.TestCase):
                       patch.object(stats.time, "sleep")):
                     self.assertEqual(stats.run_gh(arguments), "done")
                 reset.assert_called_once_with(resource)
+
+    def test_a_refusal_with_budget_left_waits_a_minute_and_then_longer(self):
+        limited = SimpleNamespace(
+            returncode=1, stdout="", stderr="gh: You have exceeded a secondary rate limit")
+        budget = SimpleNamespace(returncode=0, stdout="4801\t1797949492\n", stderr="")
+        done = SimpleNamespace(returncode=0, stdout="done", stderr="")
+        with (patch.object(stats.subprocess, "run", side_effect=[limited, budget, limited, budget, done]),
+              patch.object(stats.time, "sleep") as sleep):
+            self.assertEqual(stats.run_gh(["api", "graphql"]), "done")
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [60, 120])
+
+    def test_refusals_with_budget_left_do_not_go_on_for_ever(self):
+        limited = SimpleNamespace(returncode=1, stdout="", stderr="secondary rate limit")
+        with (patch.object(stats.subprocess, "run", return_value=limited),
+              patch.object(stats, "rate_limit_reset_wait", return_value=0),
+              patch.object(stats.time, "sleep") as sleep):
+            with self.assertRaises(RuntimeError):
+                stats.run_gh(["api", "graphql"])
+        self.assertLessEqual(sum(call.args[0] for call in sleep.call_args_list), stats.MAX_RATE_LIMIT_WAIT)
+
+    def test_an_exhausted_budget_is_waited_for_until_it_refills(self):
+        reset = int(datetime.now(UTC).timestamp()) + 600
+        budget = SimpleNamespace(returncode=0, stdout=f"0\t{reset}\n", stderr="")
+        with patch.object(stats.subprocess, "run", return_value=budget):
+            self.assertAlmostEqual(stats.rate_limit_reset_wait(), 605, delta=5)
 
     def test_run_gh_gives_up_when_the_budget_will_not_refill(self):
         limited = SimpleNamespace(

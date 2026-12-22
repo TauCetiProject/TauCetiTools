@@ -181,20 +181,28 @@ RATE_LIMITED = re.compile(r"rate limit|secondary rate|was submitted too quickly"
 # that a misread reset time, or a limit that is not actually going to refill, fails the job
 # instead of holding a runner indefinitely.
 MAX_RATE_LIMIT_WAIT = 75 * 60
+# GitHub also refuses a burst of heavy requests, with most of the hourly budget left. Nothing says when
+# that ends; GitHub asks for a wait of at least a minute, longer each time it refuses again.
+SECONDARY_LIMIT_WAIT = 60
+# With no more than this left, a refusal is taken to be about the hourly budget.
+BUDGET_NEARLY_SPENT = 50
 
 
 def rate_limit_reset_wait(resource: str = "graphql") -> float | None:
-    """Seconds until the exhausted API budget refills, or None if unknown."""
+    """Seconds until the exhausted API budget refills, 0 if it is not exhausted, or None if unknown."""
     probe = subprocess.run(
-        ["gh", "api", "rate_limit", "--jq", f".resources.{resource}.reset"],
+        ["gh", "api", "rate_limit", "--jq", f".resources.{resource} | [.remaining, .reset] | @tsv"],
         text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
     if probe.returncode != 0:
         return None
     try:
-        reset = datetime.fromtimestamp(int(probe.stdout.strip()), tz=timezone.utc)
+        remaining, reset = map(int, probe.stdout.split())
     except ValueError:
         return None
+    if remaining > BUDGET_NEARLY_SPENT:
+        return 0
+    reset = datetime.fromtimestamp(reset, tz=timezone.utc)
     # A small margin past the reset, so a request does not land on the boundary and fail again.
     return max(0.0, (reset - datetime.now(timezone.utc)).total_seconds()) + 5
 
@@ -203,6 +211,7 @@ def run_gh(arguments: list[str], attempts: int = 3) -> str:
     """Run gh, with short retries for transient failures and a long one for a depleted budget."""
     last_error = None
     waited = 0.0
+    pause = SECONDARY_LIMIT_WAIT
     attempt = 0
     while attempt < attempts:
         result = subprocess.run(
@@ -215,14 +224,18 @@ def run_gh(arguments: list[str], attempts: int = 3) -> str:
         if RATE_LIMITED.search(last_error):
             resource = "graphql" if arguments[:2] == ["api", "graphql"] else "core"
             wait = rate_limit_reset_wait(resource)
+            refilling = wait != 0
+            if not refilling:
+                wait, pause = pause, 2 * pause
             if wait is None or waited + wait > MAX_RATE_LIMIT_WAIT:
                 raise RuntimeError(
                     f"GitHub rate limit exhausted and not waitable: {last_error}. "
                     f"Already waited {waited / 60:.0f} min of a {MAX_RATE_LIMIT_WAIT / 60:.0f} "
                     "min budget. Pass a recent snapshot with --since-data so that unchanged "
                     "pull requests do not have to be walked again.")
-            print(f"rate limit reached; waiting {wait / 60:.1f} min for the budget to refill",
-                  file=sys.stderr)
+            print(f"rate limit reached; waiting {wait / 60:.1f} min "
+                  + ("for the budget to refill" if refilling
+                     else f"with budget left, after: {last_error[:300]}"), file=sys.stderr)
             time.sleep(wait)
             waited += wait
             # Waiting is not one of the three attempts: the request never really ran.
@@ -266,8 +279,15 @@ UPDATED_PR_PAGE_QUERY = PR_PAGE_QUERY.replace(
     "orderBy:{field:CREATED_AT, direction:ASC}", "orderBy:{field:UPDATED_AT, direction:DESC}")
 # Read again this far behind the previous listing's start, for an update GitHub indexed late.
 PR_LISTING_OVERLAP = timedelta(hours=1)
+# A new PR updated during one walk is missed by it, so while PRs are missing walk again, back to the
+# start of the last walk and a little further. Each is far shorter than the one before.
+PR_LISTING_PASSES = 5
+PR_PASS_OVERLAP = timedelta(minutes=5)
 # `updatedAt` misses a few changes, such as an author's new login, so list everything this often.
 PR_FULL_LISTING_DAYS = 7
+# A snapshot from before `prs_listed_at` was recorded says only when it was finished. Its listing began
+# less than this long before: the jobs that made one could not run longer.
+PR_LISTING_MAX_AGE = timedelta(hours=12)
 
 MERGE_RECEIPT_QUERY = r"""
 query($owner:String!, $name:String!, $number:Int!, $cursor:String) {
@@ -474,8 +494,8 @@ def fetch_pr_pages(repo: str) -> list[dict]:
 def fetch_updated_prs(repo: str, since: datetime) -> tuple[list[dict], int | None]:
     """The PRs updated at or after `since`, and how many the repository has in all.
 
-    A PR updated during the walk moves to the front, past the pages already read. It was updated
-    after the walk began, which is where the next listing starts, so that one reads it.
+    A PR updated during the walk moves to the front, past the pages already read, and is missed.
+    It was updated after the walk began, so a walk back to there reads it.
     """
     owner, name = split_repo(repo)
     cursor = total = None
@@ -501,9 +521,9 @@ def list_prs(repo: str, previous: dict | None = None,
 
     A full listing is a request for every hundred PRs the project has ever had: more than an hour
     at 64,000. The rest come from the snapshot as it recorded them, landings included, so
-    it must have been made under the same MERGE_EVIDENCE. Everything is listed when the snapshot
-    does not say when it listed, when the last full listing is PR_FULL_LISTING_DAYS old, and when
-    the result does not have as many PRs as GitHub counts.
+    it must have been made under the same MERGE_EVIDENCE. Everything is listed when there is
+    no such snapshot, when the last full listing is PR_FULL_LISTING_DAYS old, and when
+    after PR_LISTING_PASSES the result still does not have as many PRs as GitHub counts.
 
     Returns the PRs by number, and what the snapshot records for the next listing.
     """
@@ -511,16 +531,22 @@ def list_prs(repo: str, previous: dict | None = None,
     previous = previous or {}
     listed = parse_dt(previous.get("prs_listed_at"))
     full = parse_dt(previous.get("prs_fully_listed_at"))
+    if not listed and previous.get("fetched_at"):
+        listed = full = parse_dt(previous["fetched_at"]) - PR_LISTING_MAX_AGE
     if (listed and full and now - full < timedelta(days=PR_FULL_LISTING_DAYS)
             and previous.get("merge_evidence") == MERGE_EVIDENCE):
-        updated, total = fetch_updated_prs(repo, listed - PR_LISTING_OVERLAP)
         prs = {entry["number"]: dict(entry) for entry in previous["prs"]}
-        prs.update((pr["number"], pr) for pr in updated)
-        if len(prs) == total:
-            print(f"listed {len(updated):,} PRs updated since {iso_z(listed)}, of {total:,}",
-                  file=sys.stderr)
-            return ([prs[number] for number in sorted(prs)],
-                    {"prs_listed_at": iso_z(now), "prs_fully_listed_at": iso_z(full)})
+        since = listed - PR_LISTING_OVERLAP
+        for _ in range(PR_LISTING_PASSES):
+            began = datetime.now(timezone.utc)
+            updated, total = fetch_updated_prs(repo, since)
+            prs.update((pr["number"], pr) for pr in updated)
+            print(f"listed {len(updated):,} PRs updated since {iso_z(since)}: "
+                  f"{len(prs):,} known, of {total:,}", file=sys.stderr)
+            if len(prs) == total:
+                return ([prs[number] for number in sorted(prs)],
+                        {"prs_listed_at": iso_z(now), "prs_fully_listed_at": iso_z(full)})
+            since = began - PR_PASS_OVERLAP
         print(f"{len(prs):,} PRs are known and GitHub counts {total}; listing them all",
               file=sys.stderr)
     prs = fetch_pr_pages(repo)
