@@ -211,10 +211,23 @@ class GateContract(unittest.TestCase):
     def test_explicit_merge_conflict_is_not_ready(self):
         self.check("awaiting-author", pr=dict(PR, mergeable=False))
 
+    def test_unknown_mergeability_keeps_the_last_known_conflict(self):
+        import conflicts
+        self.assertEqual(readiness.CONFLICT_LABEL, conflicts.LABEL)
+        labelled = dict(PR, labels=[{"name": conflicts.LABEL}])
+        self.check("awaiting-author", pr=dict(labelled, mergeable=None))
+        self.check("ready-to-merge", pr=dict(PR, mergeable=None))
+        # GitHub's own answer outranks the label, which the conflicts job clears later.
+        self.check("ready-to-merge", pr=dict(labelled, mergeable=True))
+
     def test_a_merge_queue_members_conflict_is_the_queues_not_the_authors(self):
         member = dict(PR, mergeable=False, labels=[{"name": "bors-staging"}])
         self.assertIsNone(readiness.preliminary(member))
         self.check("ready-to-merge", pr=member)
+        # Unknown mergeability read as the last known conflict (the label) exempts a member alike.
+        held = dict(member, mergeable=None, labels=[*member["labels"], {"name": readiness.CONFLICT_LABEL}])
+        self.assertIsNone(readiness.preliminary(held))
+        self.check("ready-to-merge", pr=held)
 
 
 class ReadEvidence(unittest.TestCase):

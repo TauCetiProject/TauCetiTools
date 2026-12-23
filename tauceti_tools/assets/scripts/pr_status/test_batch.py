@@ -282,6 +282,28 @@ class ResumeTests(unittest.TestCase):
             dict(revision=100, data=[dict(ref='refs/heads/main', object={'sha': 'b'*40})]))
         return service
 
+    def test_shared_main_ref_coverage_miss_is_retried_before_the_batch_gives_up(self):
+        from tauceti_tools.github_state import Unavailable
+        shared = SimpleNamespace(main_ref=Mock(side_effect=[Unavailable('coverage_refs'), 'main']))
+        with patch.object(batch.time, 'sleep') as sleep:
+            self.assertEqual(batch.read_main_ref(shared, batch.time.monotonic() + 600), 'main')
+        sleep.assert_called_once_with(batch.MAIN_REF_RETRY_DELAYS[0])
+
+    def test_shared_main_ref_retries_are_bounded_and_leave_other_failures_alone(self):
+        from tauceti_tools.github_state import Unavailable
+        with patch.object(batch.time, 'sleep') as sleep:
+            shared = SimpleNamespace(main_ref=Mock(side_effect=Unavailable('coverage_refs')))
+            with self.assertRaises(Unavailable):
+                batch.read_main_ref(shared, batch.time.monotonic() + 600)
+            self.assertEqual(shared.main_ref.call_count, len(batch.MAIN_REF_RETRY_DELAYS) + 1)
+            sleep.reset_mock()
+            for reason, deadline in (('transport_hold', 600), ('coverage_refs', 1)):
+                shared = SimpleNamespace(main_ref=Mock(side_effect=Unavailable(reason)))
+                with self.assertRaises(Unavailable):
+                    batch.read_main_ref(shared, batch.time.monotonic() + deadline)
+                shared.main_ref.assert_called_once_with()
+            sleep.assert_not_called()
+
     def test_shared_transport_hold_pauses_the_batch_instead_of_deferring_every_pr(self):
         from tauceti_tools.github_state import Unavailable
         service, failed = self.shared_service((1, 2, 3)), []
