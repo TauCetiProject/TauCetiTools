@@ -116,8 +116,28 @@ class Evidence:
             self.main = result
         return self.main
 
+    def _request(self, operation, **args):
+        """Read a second resource so that, if it is missing too, this batch requests both.
+
+        The caller reports its own missing resource; any other failure here propagates.
+        """
+        if not self.state.can_demand:
+            return
+        try:
+            self.state.query(operation, **args)
+        except Unavailable as error:
+            if error.reason != 'coverage_' + operation:
+                raise
+
     def read(self, number, *, comments=True, preliminary=None):
-        header = self.state.query('pr', number=number)
+        # A PR often misses several resources at once. Request them in the same batch,
+        # so that they can all arrive before the next one.
+        try:
+            header = self.state.query('pr', number=number)
+        except Unavailable as error:
+            if comments and error.reason == 'coverage_pr':
+                self._request('issue_comments', number=number)
+            raise
         pr = normalized_pr(header['data'])
         if pr['number'] != number:
             raise Unavailable('wrong_pr_identity')
@@ -131,7 +151,12 @@ class Evidence:
             revisions['refs'] = main.get('checked_revision', main['revision'])
         history, status = {'data': []}, {'data': []}
         if comments:
-            history = self.state.query('issue_comments', number=number)
+            try:
+                history = self.state.query('issue_comments', number=number)
+            except Unavailable as error:
+                if error.reason == 'coverage_issue_comments':
+                    self._request('statuses', sha=pr['head']['sha'])
+                raise
             status = self.state.query('statuses', sha=pr['head']['sha'])
             if not isinstance(history['data'], list) or not isinstance(status['data'], list):
                 raise Unavailable('invalid_readiness_histories')

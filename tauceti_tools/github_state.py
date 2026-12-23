@@ -60,7 +60,7 @@ class State:
         self.stats = {'requests': 0, 'complete': 0, 'unavailable': 0}
         self.transport_hold = 0
         self.repair_demands = set()
-        self.repair_budget = 5
+        self.repair_budget = 150
 
     def _get(self, endpoint, *, _observe_only=False, **params):
         with self.lock:
@@ -164,6 +164,11 @@ class State:
             self.stats['complete'] += 1
         value['checked_revision'] = checked
         return value
+
+    @property
+    def can_demand(self):
+        """Whether a missing resource can still be requested; another worker may use up the rest."""
+        return bool(self.token) and len(self.repair_demands) < self.repair_budget
 
     def _demand(self, operation, args):
         """Only cold resources request repair; bound and coalesce the whole batch."""

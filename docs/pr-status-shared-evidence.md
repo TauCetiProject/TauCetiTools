@@ -9,8 +9,10 @@ Reads send `X-TauCeti-Observe-Only: true`. The service retains authentication an
 repository scope, while using its existing observation-only query path: warm
 reads do not revive verification jobs or create repair demand. A genuinely cold
 resource can request repair through the normal authenticated query path. Each
-batch coalesces those requests and permits at most five distinct resource
-demands. A request for repair is not complete evidence.
+batch coalesces those requests and permits at most 150 distinct resource
+demands. A PR whose header is missing also requests its comments, and one whose
+comments are missing also requests its statuses, so that they can arrive before
+the next batch. A request for repair is not complete evidence.
 
 The service's `X-TauCeti-Checked-Revision` header records the boundary through
 which an unchanged selected resource was revalidated. It leaves the cached JSON
