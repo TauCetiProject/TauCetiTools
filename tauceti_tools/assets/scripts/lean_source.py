@@ -14,6 +14,7 @@ with ``--write-baseline``.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import hashlib
 import io
@@ -22,9 +23,12 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unicodedata
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
@@ -633,15 +637,55 @@ def _own_declaration_paths_of(texts: list[str]) -> set[tuple[str, ...]]:
 
 
 def own_declaration_paths_parallel(
-    sources: dict[pathlib.Path, str], context: ParsingContext | None = None,
+    texts: Iterable[str], context: ParsingContext | None = None,
 ) -> set[tuple[str, ...]]:
-    """`own_declaration_paths` over all sources, split across worker processes."""
+    """`own_declaration_paths` over all source texts, split across worker processes.
+
+    `texts` is consumed lazily, a bounded batch at a time, so a caller streaming sources from
+    disk or Git never holds the whole tree in memory.
+    """
     if context is not None:
-        return context.collect("ownership", sources.values())
+        return context.collect("ownership", texts)
     owned: set[tuple[str, ...]] = set()
-    for part in _parallel(_own_declaration_paths_of, _chunks(list(sources.values()))):
-        owned |= part
+    for batch in _bounded_batches(texts, lambda text: text):
+        chunks = _chunks(batch)
+        del batch  # the next batch is read while this name would still hold the last one
+        for part in _parallel(_own_declaration_paths_of, chunks):
+            owned |= part
+        del chunks
     return owned
+
+
+# Python stores a Lean source using up to four bytes per character (most Tau Ceti files contain
+# characters outside the Basic Multilingual Plane), so a whole source tree read into memory takes
+# about three times its size on disk: 2.5 GB for Tau Ceti in December 2026. Batches of parsing
+# work hold at most this many characters' worth of source at once.
+BATCH_BYTES = 256 * 1024 * 1024
+
+
+def _bounded_batches(items: Iterable, text_of: Callable, limit: int | None = None):
+    """Group `items` into consecutive lists whose texts total at most about `limit` bytes."""
+    limit = BATCH_BYTES if limit is None else limit
+    batch: list = []
+    size = 0
+    for item in items:
+        batch.append(item)
+        size += sys.getsizeof(text_of(item))
+        if size >= limit:
+            yield batch
+            batch, size = [], 0
+    if batch:
+        yield batch
+
+
+def read_source(path: pathlib.Path) -> str:
+    """A Lean source as the lint reads it."""
+    return path.read_text(errors="ignore")
+
+
+def lean_source_paths(root: pathlib.Path) -> list[pathlib.Path]:
+    """The ``*.lean`` files under `root`, in the order the lint has always visited them."""
+    return list(root.rglob("*.lean"))
 
 
 def _top_level_notation_receiver(binder_type: str) -> str | None:
@@ -891,15 +935,31 @@ def write_baseline(path: pathlib.Path, findings: list[Finding]) -> None:
         for source, names in grouped.items()))
 
 
+def find_violations_in_files(paths: Iterable[pathlib.Path], namespace_names: set[str],
+                             owned: set[tuple[str, ...]]) -> list[Finding]:
+    """`find_violations` over these files, reading one at a time, in the order it reports them.
+
+    A file's findings depend only on its own text once `owned` is known, and the stable sort
+    keeps each file's own order, so this equals one `find_violations` call over all of them.
+    """
+    found: list[Finding] = []
+    for path in sorted(paths):
+        found.extend(find_violations({path: read_source(path)}, namespace_names, owned=owned))
+    return sorted(found, key=lambda finding: (str(finding.path), finding.line, finding.declaration))
+
+
 def _find_violations_chunk(args) -> list[Finding]:
-    sources, namespace_names, owned, paths = args
-    return find_violations(sources, namespace_names, only=set(paths), owned=owned)
+    namespace_names, owned, paths = args
+    return find_violations_in_files(paths, namespace_names, owned)
 
 
-def _find_violations_parallel(sources, namespace_names, owned) -> list[Finding]:
-    """`find_violations` over every source, split across worker processes, in the same order."""
-    paths = sorted(sources)
-    jobs = [({p: sources[p] for p in chunk}, namespace_names, owned, chunk) for chunk in _chunks(paths)]
+def _find_violations_parallel(paths, namespace_names, owned) -> list[Finding]:
+    """`find_violations` over every source file, split across worker processes, in the same order.
+
+    Each job reads its own files, so no process holds the whole tree.
+    """
+    paths = sorted(paths)
+    jobs = [(namespace_names, owned, chunk) for chunk in _chunks(paths)]
     found: list[Finding] = []
     for part in _parallel(_find_violations_chunk, jobs):
         found.extend(part)
@@ -955,20 +1015,35 @@ class ParsingContext:
             pass
 
     def collect(self, kind: str, texts: Iterable[str]) -> set:
-        missing = {}
+        """Parse results for every text, consuming `texts` lazily.
+
+        Only texts missing from the cache are kept, and only until a bounded batch of them has
+        been parsed, so a cold cache does not hold the whole tree in memory either.
+        """
+        missing: dict[str, str] = {}
+        size = 0
         selected = {}
+
+        def parse_missing():
+            jobs = [(kind, chunk) for chunk in _chunks(list(missing.items()))]
+            for part in _parallel(_parse_context_chunk, jobs):
+                selected.update(part)
+                self.entries[kind].update(part)
+            self.parsed[kind] += len(missing)
+            missing.clear()
+
         for text in texts:
             digest = hashlib.sha256(text.encode()).hexdigest()
             if digest in self.entries[kind]:
                 selected[digest] = self.entries[kind][digest]
-            else:
+            elif digest not in missing:
                 missing[digest] = text
+                size += sys.getsizeof(text)
+                if size >= BATCH_BYTES:
+                    parse_missing()
+                    size = 0
         if missing:
-            jobs = [(kind, chunk) for chunk in _chunks(list(missing.items()))]
-            for part in _parallel(_parse_context_chunk, jobs):
-                selected.update(part)
-            self.parsed[kind] += len(missing)
-            self.entries[kind].update(selected)
+            parse_missing()
         self.used[kind].update(selected)
         if kind == "ownership":
             return {tuple(parts) for values in selected.values() for parts in values}
@@ -999,61 +1074,160 @@ def git_lean_sources(checkout: pathlib.Path, directory: str) -> dict[pathlib.Pat
     files under ``directory``. Also None when ``directory`` is absent, as for a missing
     ``--base-source-root``.
     """
+    stream = git_lean_source_stream(checkout, directory)
+    return None if stream is None else dict(stream)
+
+
+def _git_environment(home: str) -> dict[str, str]:
+    return {"PATH": os.defpath, "HOME": home, "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"}
+
+
+def _git_command(checkout: pathlib.Path) -> list[str]:
     git = shutil.which("git")
     if git is None:
         raise OSError("Git is unavailable")
+    return [git, "--no-replace-objects", f"--git-dir={checkout / '.git'}",
+            "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null"]
+
+
+def git_lean_source_stream(checkout: pathlib.Path, directory: str):
+    """`git_lean_sources` as an iterator of ``(path, text)`` pairs, one file in memory at a time.
+
+    Decides up front, from the tree listing alone, whether to return None; the iterator then
+    reads the blobs from one ``git cat-file --batch``.
+    """
+    command = _git_command(checkout)
     with tempfile.TemporaryDirectory(prefix="lean-source-git-") as home:
-        env = {"PATH": os.defpath, "HOME": home, "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
-               "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"}
-        command = [git, "--no-replace-objects", f"--git-dir={checkout / '.git'}",
-                   "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null"]
         try:
-            listing = subprocess.run(command + ["ls-tree", "-r", "-z", "--full-tree", "HEAD"], env=env,
-                                     check=True, capture_output=True, timeout=300).stdout
+            listing = subprocess.run(command + ["ls-tree", "-r", "-z", "--full-tree", "HEAD"],
+                                     env=_git_environment(home), check=True, capture_output=True,
+                                     timeout=300).stdout
         except subprocess.SubprocessError as error:
             raise OSError(f"cannot list merge-base sources in {checkout}: {error}") from error
-        prefix = directory.rstrip("/") + "/"
-        wanted: list[tuple[str, str]] = []
-        present = False
-        for record in listing.split(b"\0"):
-            if not record:
-                continue
-            meta, _, raw_path = record.partition(b"\t")
-            mode, kind, object_id = meta.decode().split()
-            path = os.fsdecode(raw_path)
-            if path.rsplit("/", 1)[-1] == ".gitattributes":
-                return None
-            if not path.startswith(prefix):
-                continue
-            present = True
-            if kind != "blob" or mode not in ("100644", "100755"):
-                return None
-            if path.endswith(".lean"):
-                wanted.append((path, object_id))
-        if not present:
-            # A complete checkout would have no such directory either.
+    prefix = directory.rstrip("/") + "/"
+    wanted: list[tuple[str, str]] = []
+    present = False
+    for record in listing.split(b"\0"):
+        if not record:
+            continue
+        meta, _, raw_path = record.partition(b"\t")
+        mode, kind, object_id = meta.decode().split()
+        path = os.fsdecode(raw_path)
+        if path.rsplit("/", 1)[-1] == ".gitattributes":
             return None
-        if not wanted:
-            return {}
-        request = "".join(object_id + "\n" for _, object_id in wanted).encode()
+        if not path.startswith(prefix):
+            continue
+        present = True
+        if kind != "blob" or mode not in ("100644", "100755"):
+            return None
+        if path.endswith(".lean"):
+            wanted.append((path, object_id))
+    if not present:
+        # A complete checkout would have no such directory either.
+        return None
+    return _git_blob_texts(checkout, command, wanted)
+
+
+class _GitWatchdog:
+    """Kills `process` once the time spent waiting for its output exceeds `timeout` seconds.
+
+    Only reads count: the consumer may take as long as it likes between them, as when the
+    previous `subprocess.run(..., timeout=300)` collected Git's whole output before any parsing.
+    """
+
+    def __init__(self, process: subprocess.Popen, timeout: float, interval: float = 1.0):
+        self.process = process
+        self.timeout = timeout
+        self.spent = 0.0
+        self.since: float | None = None
+        self.expired = False
+        self.lock = threading.Lock()
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self._watch, args=(interval,), daemon=True)
+        self.thread.start()
+
+    def _watch(self, interval: float) -> None:
+        while not self.stopping.wait(interval):
+            with self.lock:
+                waiting = 0.0 if self.since is None else time.monotonic() - self.since
+                if self.spent + waiting > self.timeout:
+                    self.expired = True
+                    self.process.kill()
+                    return
+
+    @contextlib.contextmanager
+    def reading(self):
+        with self.lock:
+            self.since = time.monotonic()
         try:
-            batch = subprocess.run(command + ["cat-file", "--batch"], input=request, env=env,
-                                   check=True, capture_output=True, timeout=300).stdout
-        except subprocess.SubprocessError as error:
+            yield
+        finally:
+            with self.lock:
+                self.spent += time.monotonic() - self.since
+                self.since = None
+
+    def stop(self) -> None:
+        self.stopping.set()
+        self.thread.join()
+
+
+def _git_blob_texts(checkout: pathlib.Path, command: list[str], wanted: list[tuple[str, str]],
+                    timeout: float = 300):
+    """Stream ``wanted`` blobs from one ``git cat-file --batch``, failing as the eager read did."""
+    if not wanted:
+        return
+    cat_file = command + ["cat-file", "--batch"]
+    with tempfile.TemporaryDirectory(prefix="lean-source-git-") as home, \
+            tempfile.TemporaryFile() as request:
+        request.write("".join(object_id + "\n" for _, object_id in wanted).encode())
+        request.seek(0)
+        try:
+            batch = subprocess.Popen(cat_file, stdin=request, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, env=_git_environment(home))
+        except OSError as error:
             raise OSError(f"cannot read merge-base sources in {checkout}: {error}") from error
-    sources: dict[pathlib.Path, str] = {}
-    offset = 0
-    for path, object_id in wanted:
-        end = batch.index(b"\n", offset)
-        header = batch[offset:end].split()
-        if len(header) != 3 or header[0].decode() != object_id or header[1] != b"blob":
-            raise OSError(f"unexpected Git object for merge-base source {path}")
-        size = int(header[2])
-        data = batch[end + 1:end + 1 + size]
-        offset = end + 1 + size + 1
-        # The same decoding and newline translation as Path.read_text(errors="ignore").
-        sources[checkout / path] = io.TextIOWrapper(io.BytesIO(data), errors="ignore").read()
-    return sources
+        watchdog = _GitWatchdog(batch, timeout)
+
+        def git_failure() -> OSError | None:
+            """The error the eager read reported when Git itself timed out or failed."""
+            if watchdog.expired:
+                error = subprocess.TimeoutExpired(cat_file, timeout)
+            elif batch.returncode not in (None, 0, -signal.SIGKILL):
+                error = subprocess.CalledProcessError(batch.returncode, cat_file)
+            else:
+                return None
+            return OSError(f"cannot read merge-base sources in {checkout}: {error}")
+
+        def unexpected(path) -> OSError:
+            batch.kill()
+            batch.wait()
+            return git_failure() or OSError(f"unexpected Git object for merge-base source {path}")
+
+        try:
+            for path, object_id in wanted:
+                with watchdog.reading():
+                    header = batch.stdout.readline().split()
+                    if len(header) != 3 or header[0].decode() != object_id or header[1] != b"blob":
+                        raise unexpected(path)
+                    size = int(header[2])
+                    data = batch.stdout.read(size)
+                    if len(data) != size or batch.stdout.read(1) != b"\n":
+                        raise unexpected(path)
+                # The same decoding and newline translation as Path.read_text(errors="ignore").
+                yield checkout / path, io.TextIOWrapper(io.BytesIO(data), errors="ignore").read()
+            with watchdog.reading():
+                batch.stdout.close()
+                batch.wait()
+            if error := git_failure():
+                raise error
+        finally:
+            watchdog.stop()
+            if batch.poll() is None:
+                batch.kill()
+                batch.wait()
+            if not batch.stdout.closed:
+                batch.stdout.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1103,37 +1277,44 @@ def _main(argv: list[str] | None) -> int:
               file=sys.stderr)
         return 2
 
-    sources = {path: path.read_text(errors="ignore")
-               for path in args.source_root.rglob("*.lean")}
+    # Sources are read again wherever they are needed rather than kept: the whole Tau Ceti tree
+    # takes 2.5 GB as Python strings, and a scoped run would otherwise hold its base tree too.
+    paths = lean_source_paths(args.source_root)
     only = None
     if args.only_modules is not None:
         root = args.source_root.parent
         only = {root / (name.strip().replace(".", "/") + ".lean")
                 for name in args.only_modules.read_text().splitlines() if name.strip()}
         print(f"lint-dot-notation: checking the {len(only)} changed module(s) only")
-    owned = own_declaration_paths_parallel(sources, context)
+    owned = own_declaration_paths_parallel(map(read_source, paths), context)
     if only is not None:
         base = args.base_source_root
-        base_sources: dict[pathlib.Path, str] | None = None
+        base_sources: Iterable[str] | None = None
+        stream = None
         if args.base_source_git is not None:
-            base_sources = git_lean_sources(args.base_source_git, args.source_root.name)
+            stream = git_lean_source_stream(args.base_source_git, args.source_root.name)
+            if stream is not None:
+                base_sources = (text for _, text in stream)
         elif base is not None and base.is_dir():
-            base_sources = {path: path.read_text(errors="ignore") for path in base.rglob("*.lean")}
+            base_sources = map(read_source, lean_source_paths(base))
         if base_sources is None:
             print("lint-dot-notation: no merge-base sources to compare ownership against; "
                   "checking every file")
             only = None
         else:
-            if own_declaration_paths_parallel(base_sources, context) != owned:
+            # Closed on every exit, so a failure stops the stream's git process at once.
+            with contextlib.closing(stream) if stream is not None else contextlib.nullcontext():
+                base_owned = own_declaration_paths_parallel(base_sources, context)
+            if base_owned != owned:
                 print("lint-dot-notation: this change alters which namespaces Tau Ceti owns; "
                       "checking every file")
                 only = None
     if context is not None:
         context.save()
     if only is not None:
-        found = find_violations(sources, namespace_names, only=only, owned=owned)
+        found = find_violations_in_files([path for path in paths if path in only], namespace_names, owned)
     else:
-        found = _find_violations_parallel(sources, namespace_names, owned)
+        found = _find_violations_parallel(paths, namespace_names, owned)
 
     if args.write_baseline:
         write_baseline(args.baseline, found)

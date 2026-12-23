@@ -9,7 +9,9 @@ import json
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -657,6 +659,133 @@ class ParsingContextTests(unittest.TestCase):
         with contextlib.redirect_stdout(output):
             lint.main([*args, "--only-modules", str(modules), "--base-source-git", str(base)])
         self.assertIn("checking every file", output.getvalue())
+
+    def test_git_base_sources_stream_one_file_at_a_time(self):
+        files = {f"TauCeti/M{i}.lean": f"namespace TauCeti\ndef d{i} := {i}\nend TauCeti\n" for i in range(5)}
+        base = self._sparse_base(files)
+        stream = lint.git_lean_source_stream(base, "TauCeti")
+        first = next(stream)
+        self.assertEqual(first[1], files[str(first[0].relative_to(base))])
+        stream.close()  # an abandoned stream stops its git process
+        self.assertEqual(len(dict(lint.git_lean_source_stream(base, "TauCeti"))), 5)
+        self.assertEqual(dict(lint.git_lean_source_stream(base, "TauCeti")), lint.git_lean_sources(base, "TauCeti"))
+
+    def test_git_base_source_failure_is_an_os_error(self):
+        base = self._sparse_base({"TauCeti/A.lean": "namespace TauCeti\n"})
+        stream = lint.git_lean_source_stream(base, "TauCeti")
+        objects = base / ".git/objects"
+        for loose in objects.glob("??/*"):
+            loose.chmod(0o600)
+            loose.write_bytes(b"corrupt")
+        with self.assertRaises(OSError):
+            list(stream)
+
+
+    def test_git_deadline_counts_only_time_spent_waiting_for_git(self):
+        process = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        watchdog = lint._GitWatchdog(process, timeout=0.3, interval=0.05)
+        try:
+            time.sleep(0.6)  # the consumer parsing between reads: not charged
+            self.assertIsNone(process.poll())
+            with watchdog.reading():
+                process.wait(timeout=5)  # waiting on Git: charged, so the watchdog kills it
+            self.assertTrue(watchdog.expired)
+        finally:
+            watchdog.stop()
+
+
+class BoundedMemoryTests(unittest.TestCase):
+    """The lint reads sources a bounded batch at a time, with the same results as reading them all."""
+
+    TYPES = "namespace TauCeti\nstructure Foo where\n  x : Nat\nend TauCeti\n"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = pathlib.Path(temporary.name)
+
+    def test_batches_are_bounded_and_preserve_order(self):
+        texts = ["a" * 10, "b" * 10, "c" * 10, "d"]
+        batches = list(lint._bounded_batches(texts, lambda text: text, limit=2 * sys.getsizeof("a" * 10)))
+        self.assertEqual(batches, [texts[:2], texts[2:]])
+        self.assertEqual(list(lint._bounded_batches([], lambda text: text)), [])
+
+    def test_small_batches_give_the_same_ownership_and_context(self):
+        texts = [self.TYPES, "namespace TauCeti\nclass Bar : Prop\nend TauCeti\n", self.TYPES, "module\n"]
+        expected = lint.own_declaration_paths({pathlib.Path(str(i)): t for i, t in enumerate(texts)})
+        self.assertEqual(expected, {("TauCeti", "Foo"), ("TauCeti", "Bar")})
+        consumed = []
+
+        def lazily():
+            for text in texts:
+                consumed.append(text)
+                yield text
+
+        with patch.object(lint, "BATCH_BYTES", 1):
+            self.assertEqual(lint.own_declaration_paths_parallel(lazily()), expected)
+            context = lint.ParsingContext(self.root / "context.json")
+            self.assertEqual(context.collect("ownership", iter(texts)), expected)
+        self.assertEqual(consumed, texts)
+        self.assertEqual(context.parsed["ownership"], 3)  # the repeated text is parsed once
+        self.assertEqual(len(context.used["ownership"]), 3)
+
+    def _tree(self):
+        mathlib = self.root / "Mathlib"
+        mathlib.mkdir()
+        (mathlib / "Foo.lean").write_text("namespace Foo\nend Foo\n")
+        (mathlib / "Bar.lean").write_text("namespace Bar\nend Bar\n")
+        source = self.root / "TauCeti"
+        (source / "Deep").mkdir(parents=True)
+        for i in range(6):
+            (source / f"Use{i}.lean").write_text(
+                f"namespace TauCeti.Foo\ndef misplaced{i} (x : Foo) := x\nend TauCeti.Foo\n")
+        (source / "Deep/Bar.lean").write_text("namespace TauCeti.Bar\ndef wrong (x : Bar) := x\nend TauCeti.Bar\n")
+        return mathlib, source
+
+    def test_full_lint_reads_each_file_in_its_worker_with_the_same_findings(self):
+        mathlib, source = self._tree()
+        baseline = self.root / "baseline.txt"
+        args = ["--mathlib-root", str(mathlib), "--source-root", str(source), "--baseline", str(baseline)]
+        sources = {path: path.read_text() for path in source.rglob("*.lean")}
+        oracle = lint.find_violations(sources, lint.mathlib_namespaces(mathlib))
+        self.assertEqual(len(oracle), 7)
+        for batch in (1, lint.BATCH_BYTES):
+            with self.subTest(batch=batch), patch.object(lint, "BATCH_BYTES", batch), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(lint.main([*args, "--write-baseline",
+                                            "--context-cache", str(self.root / f"context{batch}.json")]), 0)
+                self.assertEqual(lint.read_baseline(baseline), [finding.declaration for finding in oracle])
+        self.assertEqual(lint._find_violations_parallel(list(sources), lint.mathlib_namespaces(mathlib),
+                                                        lint.own_declaration_paths(sources)), oracle)
+
+    def test_scoped_lint_reads_only_changed_modules_for_findings(self):
+        mathlib, source = self._tree()
+        base = self.root / "base/TauCeti"
+        shutil.copytree(source, base)
+        baseline = self.root / "baseline.txt"
+        baseline.write_text("")
+        modules = self.root / "modules.txt"
+        modules.write_text("TauCeti.Use3\nTauCeti.Gone\n")
+        read = []
+        original = lint.read_source
+
+        def recording(path):
+            read.append(path)
+            return original(path)
+
+        output = io.StringIO()
+        with patch.object(lint, "read_source", recording), contextlib.redirect_stdout(output):
+            self.assertEqual(lint.main(["--mathlib-root", str(mathlib), "--source-root", str(source),
+                                        "--baseline", str(baseline), "--only-modules", str(modules),
+                                        "--base-source-root", str(base)]), 1)
+        self.assertIn("1 new", output.getvalue())
+        self.assertIn("TauCeti/Use3.lean:2:0: error", output.getvalue())
+        # Ownership reads each head and base file once; findings re-read only the changed module.
+        self.assertEqual(read.count(source / "Use3.lean"), 2)
+        self.assertEqual(read.count(source / "Use0.lean"), 1)
+        self.assertEqual(read.count(base / "Use0.lean"), 1)
 
 
 if __name__ == "__main__":
