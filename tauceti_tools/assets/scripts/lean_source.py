@@ -14,6 +14,7 @@ with ``--write-baseline``.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import hashlib
 import io
@@ -27,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unicodedata
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
@@ -646,8 +648,11 @@ def own_declaration_paths_parallel(
         return context.collect("ownership", texts)
     owned: set[tuple[str, ...]] = set()
     for batch in _bounded_batches(texts, lambda text: text):
-        for part in _parallel(_own_declaration_paths_of, _chunks(batch)):
+        chunks = _chunks(batch)
+        del batch  # the next batch is read while this name would still hold the last one
+        for part in _parallel(_own_declaration_paths_of, chunks):
             owned |= part
+        del chunks
     return owned
 
 
@@ -930,10 +935,22 @@ def write_baseline(path: pathlib.Path, findings: list[Finding]) -> None:
         for source, names in grouped.items()))
 
 
+def find_violations_in_files(paths: Iterable[pathlib.Path], namespace_names: set[str],
+                             owned: set[tuple[str, ...]]) -> list[Finding]:
+    """`find_violations` over these files, reading one at a time, in the order it reports them.
+
+    A file's findings depend only on its own text once `owned` is known, and the stable sort
+    keeps each file's own order, so this equals one `find_violations` call over all of them.
+    """
+    found: list[Finding] = []
+    for path in sorted(paths):
+        found.extend(find_violations({path: read_source(path)}, namespace_names, owned=owned))
+    return sorted(found, key=lambda finding: (str(finding.path), finding.line, finding.declaration))
+
+
 def _find_violations_chunk(args) -> list[Finding]:
     namespace_names, owned, paths = args
-    sources = {path: read_source(path) for path in paths}
-    return find_violations(sources, namespace_names, only=set(paths), owned=owned)
+    return find_violations_in_files(paths, namespace_names, owned)
 
 
 def _find_violations_parallel(paths, namespace_names, owned) -> list[Finding]:
@@ -1112,56 +1129,100 @@ def git_lean_source_stream(checkout: pathlib.Path, directory: str):
     return _git_blob_texts(checkout, command, wanted)
 
 
+class _GitWatchdog:
+    """Kills `process` once the time spent waiting for its output exceeds `timeout` seconds.
+
+    Only reads count: the consumer may take as long as it likes between them, as when the
+    previous `subprocess.run(..., timeout=300)` collected Git's whole output before any parsing.
+    """
+
+    def __init__(self, process: subprocess.Popen, timeout: float, interval: float = 1.0):
+        self.process = process
+        self.timeout = timeout
+        self.spent = 0.0
+        self.since: float | None = None
+        self.expired = False
+        self.lock = threading.Lock()
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self._watch, args=(interval,), daemon=True)
+        self.thread.start()
+
+    def _watch(self, interval: float) -> None:
+        while not self.stopping.wait(interval):
+            with self.lock:
+                waiting = 0.0 if self.since is None else time.monotonic() - self.since
+                if self.spent + waiting > self.timeout:
+                    self.expired = True
+                    self.process.kill()
+                    return
+
+    @contextlib.contextmanager
+    def reading(self):
+        with self.lock:
+            self.since = time.monotonic()
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.spent += time.monotonic() - self.since
+                self.since = None
+
+    def stop(self) -> None:
+        self.stopping.set()
+        self.thread.join()
+
+
 def _git_blob_texts(checkout: pathlib.Path, command: list[str], wanted: list[tuple[str, str]],
                     timeout: float = 300):
+    """Stream ``wanted`` blobs from one ``git cat-file --batch``, failing as the eager read did."""
     if not wanted:
         return
+    cat_file = command + ["cat-file", "--batch"]
     with tempfile.TemporaryDirectory(prefix="lean-source-git-") as home, \
             tempfile.TemporaryFile() as request:
         request.write("".join(object_id + "\n" for _, object_id in wanted).encode())
         request.seek(0)
-        timer = None
         try:
-            batch = subprocess.Popen(command + ["cat-file", "--batch"], stdin=request,
-                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                     env=_git_environment(home))
+            batch = subprocess.Popen(cat_file, stdin=request, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, env=_git_environment(home))
         except OSError as error:
             raise OSError(f"cannot read merge-base sources in {checkout}: {error}") from error
-        timed_out = []
+        watchdog = _GitWatchdog(batch, timeout)
 
-        def expire():
-            timed_out.append(True)
-            batch.kill()
+        def git_failure() -> OSError | None:
+            """The error the eager read reported when Git itself timed out or failed."""
+            if watchdog.expired:
+                error = subprocess.TimeoutExpired(cat_file, timeout)
+            elif batch.returncode not in (None, 0, -signal.SIGKILL):
+                error = subprocess.CalledProcessError(batch.returncode, cat_file)
+            else:
+                return None
+            return OSError(f"cannot read merge-base sources in {checkout}: {error}")
 
-        def failure(problem):
+        def unexpected(path) -> OSError:
             batch.kill()
             batch.wait()
-            if timed_out:
-                problem = "git cat-file timed out"
-            elif batch.returncode not in (0, -signal.SIGKILL):
-                problem = f"git cat-file exited {batch.returncode}"
-            return OSError(f"cannot read merge-base sources in {checkout}: {problem}")
+            return git_failure() or OSError(f"unexpected Git object for merge-base source {path}")
 
         try:
-            timer = threading.Timer(timeout, expire)
-            timer.daemon = True
-            timer.start()
             for path, object_id in wanted:
-                header = batch.stdout.readline().split()
-                if len(header) != 3 or header[0].decode() != object_id or header[1] != b"blob":
-                    raise failure(f"unexpected Git object for merge-base source {path}")
-                size = int(header[2])
-                data = batch.stdout.read(size)
-                if len(data) != size or batch.stdout.read(1) != b"\n":
-                    raise failure(f"truncated Git object for merge-base source {path}")
+                with watchdog.reading():
+                    header = batch.stdout.readline().split()
+                    if len(header) != 3 or header[0].decode() != object_id or header[1] != b"blob":
+                        raise unexpected(path)
+                    size = int(header[2])
+                    data = batch.stdout.read(size)
+                    if len(data) != size or batch.stdout.read(1) != b"\n":
+                        raise unexpected(path)
                 # The same decoding and newline translation as Path.read_text(errors="ignore").
                 yield checkout / path, io.TextIOWrapper(io.BytesIO(data), errors="ignore").read()
-            batch.stdout.close()
-            if batch.wait() != 0:
-                raise failure(f"git cat-file exited {batch.returncode}")
+            with watchdog.reading():
+                batch.stdout.close()
+                batch.wait()
+            if error := git_failure():
+                raise error
         finally:
-            if timer is not None:
-                timer.cancel()
+            watchdog.stop()
             if batch.poll() is None:
                 batch.kill()
                 batch.wait()
@@ -1229,6 +1290,7 @@ def _main(argv: list[str] | None) -> int:
     if only is not None:
         base = args.base_source_root
         base_sources: Iterable[str] | None = None
+        stream = None
         if args.base_source_git is not None:
             stream = git_lean_source_stream(args.base_source_git, args.source_root.name)
             if stream is not None:
@@ -1240,15 +1302,17 @@ def _main(argv: list[str] | None) -> int:
                   "checking every file")
             only = None
         else:
-            if own_declaration_paths_parallel(base_sources, context) != owned:
+            # Closed on every exit, so a failure stops the stream's git process at once.
+            with contextlib.closing(stream) if stream is not None else contextlib.nullcontext():
+                base_owned = own_declaration_paths_parallel(base_sources, context)
+            if base_owned != owned:
                 print("lint-dot-notation: this change alters which namespaces Tau Ceti owns; "
                       "checking every file")
                 only = None
     if context is not None:
         context.save()
     if only is not None:
-        sources = {path: read_source(path) for path in paths if path in only}
-        found = find_violations(sources, namespace_names, only=only, owned=owned)
+        found = find_violations_in_files([path for path in paths if path in only], namespace_names, owned)
     else:
         found = _find_violations_parallel(paths, namespace_names, owned)
 

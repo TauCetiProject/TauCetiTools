@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -678,6 +679,21 @@ class ParsingContextTests(unittest.TestCase):
             loose.write_bytes(b"corrupt")
         with self.assertRaises(OSError):
             list(stream)
+
+
+    def test_git_deadline_counts_only_time_spent_waiting_for_git(self):
+        process = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        watchdog = lint._GitWatchdog(process, timeout=0.3, interval=0.05)
+        try:
+            time.sleep(0.6)  # the consumer parsing between reads: not charged
+            self.assertIsNone(process.poll())
+            with watchdog.reading():
+                process.wait(timeout=5)  # waiting on Git: charged, so the watchdog kills it
+            self.assertTrue(watchdog.expired)
+        finally:
+            watchdog.stop()
 
 
 class BoundedMemoryTests(unittest.TestCase):
