@@ -725,6 +725,16 @@ class SetupFailureTests(unittest.TestCase):
                 self.assertEqual(evaluate(expression, outcomes), label)
         self.assertEqual(evaluate(expression, {f"steps.{step}.outcome": "success" for step in SETUP_STEPS}), "")
 
+    def test_a_failed_candidate_checkout_reaches_the_classifier_unchanged(self):
+        # Every step between the checkout and the classifier keeps the implicit success() condition,
+        # so after a failed checkout none runs: none can set INFRA or record another verdict first.
+        checkout, classifier = self.index["head_checkout"], self.index[CLASSIFIER]
+        self.assertLess(checkout, classifier)
+        self.assertFalse(self.steps[checkout].get("continue-on-error"))
+        for step in self.steps[checkout + 1 : classifier]:
+            with self.subTest(step=step.get("id") or step["name"]):
+                self.assertIsNone(re.search(r"\b(always|failure|cancelled)\(", str(step.get("if", ""))))
+
     def test_the_shim_probe_is_skipped_after_a_setup_failure(self):
         # It runs `lake` under bwrap, so without them it exits 127 and reads as a probe failure.
         self.assertIn("&& !env.SETUP_FAILED }}", self.steps[self.index["shim_expiry"]]["if"])
