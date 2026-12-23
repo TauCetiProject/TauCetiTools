@@ -863,6 +863,18 @@ class ThreadExhaustionTests(unittest.TestCase):
         self.assertEqual(self.recover(api, apply=True), [])  # the retry is spent
         self.assertEqual(dispatches(api), ["1"])
 
+    def test_a_failed_candidate_checkout_on_a_dispatched_build_is_retried_once(self):
+        # A local checkout of the candidate head ran past its deadline on recovery's own replacement
+        # dispatch: the report names it a runner setup failure, owed one retry, and no more.
+        api = self.api(description=recovery.SETUP_DESCRIPTION, event="workflow_dispatch")
+        selected = self.recover(api, apply=True)
+        self.assertEqual([s["retry_of_interrupted"] for s in selected], [30])
+        self.assertEqual(dispatches(api), ["1"])
+        self.assertEqual(self.recover(api, apply=True), [])  # the retry is spent
+        self.assertEqual(self.recover(api, apply=True), [])
+        self.assertEqual(dispatches(api), ["1"])
+        self.assertEqual([h["reason"] for h in json.loads(self.report.read_text())["heads"]], ["retry-interrupted"])
+
     def test_a_git_fetch_failure_is_retried_once_like_a_thread_failure(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/pr-build.yml").read_text()
         self.assertIn(f'state=failure; desc="{recovery.GIT_FETCH_DESCRIPTION}"', workflow)
