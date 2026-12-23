@@ -863,6 +863,26 @@ class ThreadExhaustionTests(unittest.TestCase):
         self.assertEqual(self.recover(api, apply=True), [])  # the retry is spent
         self.assertEqual(dispatches(api), ["1"])
 
+    def test_a_failed_candidate_checkout_on_a_dispatched_build_is_retried_once(self):
+        # A local checkout of the candidate head ran past its deadline on recovery's own replacement
+        # dispatch: the report names it a runner setup failure, owed one retry, and no more.
+        api = self.api(description=recovery.SETUP_DESCRIPTION, event="workflow_dispatch")
+        selected = self.recover(api, apply=True)
+        self.assertEqual([s["retry_of_interrupted"] for s in selected], [30])
+        self.assertEqual(dispatches(api), ["1"])
+        self.assertEqual(self.recover(api, apply=True), [])  # the retry is spent
+        self.assertEqual(dispatches(api), ["1"])
+        self.assertEqual([h["reason"] for h in json.loads(self.report.read_text())["heads"]], ["retry-interrupted"])
+        # The retry, a dispatch too, posts its own checkout failure on the same head: not retried again.
+        again = self.api(description=recovery.SETUP_DESCRIPTION, event="workflow_dispatch", id=31)
+        again.pulls[0]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0].update(
+            targetUrl="https://github.com/owner/project/actions/runs/31", createdAt="2026-10-28T17:40:00Z")
+        original = again.request
+        again.request = lambda method, path, data=None: original(
+            method, path.replace("/runs/31", "/runs/30") if path.endswith("/runs/31") else path, data)
+        self.assertEqual(self.recover(again, apply=True), [])
+        self.assertEqual(again.writes, [])
+
     def test_a_git_fetch_failure_is_retried_once_like_a_thread_failure(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/pr-build.yml").read_text()
         self.assertIn(f'state=failure; desc="{recovery.GIT_FETCH_DESCRIPTION}"', workflow)

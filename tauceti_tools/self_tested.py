@@ -37,8 +37,9 @@ THREADS_DESCRIPTION = "infrastructure failure: the CI host ran out of threads; C
 # PR CI's `build` description for a build on a GitHub-hosted runner stopped at the hosted build time
 # limit (pr-build.yml): infrastructure, which ci_recovery retries once, like the thread failure.
 HOSTED_TIMEOUT_DESCRIPTION = "infrastructure failure: the build ran past the hosted runner time limit; CI recovery retries once"
-# PR CI's `build` description for a build never started because a runner setup step (elan,
-# bubblewrap, toolchain or cache download) failed (pr-build.yml): infrastructure, retried once.
+# PR CI's `build` description for a build never started because a runner setup step (the local
+# checkout of the fetched candidate head, elan, bubblewrap, toolchain or cache download) failed
+# (pr-build.yml): infrastructure, retried once.
 SETUP_DESCRIPTION = "infrastructure failure: a runner setup step failed; CI recovery retries once"
 # PR CI's `build` description for a build never started because Git could not fetch the candidate's
 # identity or source history from the forge on any attempt (pr-build.yml, ci_git.py, ci_checkout.py):

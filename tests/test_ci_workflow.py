@@ -688,6 +688,7 @@ class PickerJobKindTests(unittest.TestCase):
 
 # Each runner setup step's id, and the name the classifier gives it when it fails.
 SETUP_STEPS = {
+    "head_checkout": "candidate head checkout",
     "install_elan": "elan install",
     "install_bwrap": "bubblewrap install",
     "lean_toolchain": "Lean toolchain install",
@@ -724,6 +725,16 @@ class SetupFailureTests(unittest.TestCase):
                 self.assertEqual(evaluate(expression, outcomes), label)
         self.assertEqual(evaluate(expression, {f"steps.{step}.outcome": "success" for step in SETUP_STEPS}), "")
 
+    def test_a_failed_candidate_checkout_reaches_the_classifier_unchanged(self):
+        # Every step between the checkout and the classifier keeps the implicit success() condition,
+        # so after a failed checkout none runs: none can set INFRA or record another verdict first.
+        checkout, classifier = self.index["head_checkout"], self.index[CLASSIFIER]
+        self.assertLess(checkout, classifier)
+        self.assertFalse(self.steps[checkout].get("continue-on-error"))
+        for step in self.steps[checkout + 1 : classifier]:
+            with self.subTest(step=step.get("id") or step["name"]):
+                self.assertIsNone(re.search(r"\b(always|failure|cancelled)\(", str(step.get("if", ""))))
+
     def test_the_shim_probe_is_skipped_after_a_setup_failure(self):
         # It runs `lake` under bwrap, so without them it exits 127 and reads as a probe failure.
         self.assertIn("&& !env.SETUP_FAILED }}", self.steps[self.index["shim_expiry"]]["if"])
@@ -749,6 +760,16 @@ class SetupFailureTests(unittest.TestCase):
         for identity_ok, failed in ((0, "elan install"), (1, "Mathlib fetch")):
             with self.subTest(failed=failed):
                 self.assertEqual(self.verdict(identity_ok, SETUP_FAILED=failed), ("failure", SETUP_DESCRIPTION))
+
+    def test_a_failed_candidate_checkout_gets_the_failure_ci_recovery_retries_once(self):
+        # The checkout comes before the tested identity is recorded. Without it named, the report fell
+        # through to the cut-off description, which recovery retries only for a cancelled run.
+        from tauceti_tools.self_tested import CUT_OFF_DESCRIPTIONS, SETUP_DESCRIPTION, red_build
+        self.assertEqual(self.verdict(0, SETUP_FAILED="candidate head checkout"), ("failure", SETUP_DESCRIPTION))
+        state, desc = self.verdict(0, SETUP_FAILED="candidate head checkout", IS_BATCH="true")
+        self.assertEqual((state, desc), ("failure", "build not run \u2014 runner setup failed (candidate head checkout)"))
+        self.assertFalse(desc.startswith(CUT_OFF_DESCRIPTIONS))
+        self.assertFalse(red_build("failure", SETUP_DESCRIPTION))
 
     def test_a_batch_gets_a_terminal_failure_naming_the_step(self):
         from tauceti_tools.self_tested import INFRASTRUCTURE_DESCRIPTIONS

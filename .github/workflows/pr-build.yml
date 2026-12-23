@@ -693,7 +693,11 @@ jobs:
             --head "$SOURCE_HEAD" --base "$SOURCE_BASE" --mergebase "$SOURCE_MERGEBASE" \
             --github-env "$GITHUB_ENV"
 
+      # The objects are already fetched and verified, so a failure here (usually the local
+      # checkout running past its deadline on a busy host) says nothing about the candidate: it is
+      # named as a runner setup failure below, which CI recovery retries once.
       - name: Checkout the exact candidate head (untrusted contents, no credentials)
+        id: head_checkout
         if: ${{ env.INFRA != '1' }}
         env:
           SOURCE_COMMIT: ${{ steps.pr.outputs.sha }}
@@ -1804,13 +1808,14 @@ jobs:
           echo "LINT_DRIVER_DIR=$out" >> "$GITHUB_ENV"
           echo "LINT_ENV_INPUTS=$inputs" >> "$GITHUB_ENV"
 
-      # A failed install or download says nothing about the candidate. The report posts it as an
-      # infrastructure failure, and the shim probe, which needs elan and bwrap, is skipped.
+      # A failed candidate checkout, install or download says nothing about the candidate. The report
+      # posts it as an infrastructure failure, and the shim probe, which needs elan and bwrap, is skipped.
       - name: Name the runner setup step that failed, if any
         if: ${{ always() && env.INFRA != '1' }}
         env:
           FAILED_SETUP: >-
-            ${{ steps.install_elan.outcome == 'failure' && 'elan install'
+            ${{ steps.head_checkout.outcome == 'failure' && 'candidate head checkout'
+            || steps.install_elan.outcome == 'failure' && 'elan install'
             || steps.install_bwrap.outcome == 'failure' && 'bubblewrap install'
             || steps.lean_toolchain.outcome == 'failure' && 'Lean toolchain install'
             || steps.watchdog_toolchain.outcome == 'failure' && 'watchdog toolchain'
@@ -2465,8 +2470,9 @@ jobs:
             state=failure; desc="build not run — complete source fetch failed; re-run pr-build"
           elif [ -n "$setup_failed" ] && [ "${IS_BATCH:-}" != "true" ]; then
             # ci_recovery.py and self_tested.py match this description word for word, like the thread
-            # failure below. It precedes the identity check because elan and bwrap install before the
-            # tested identity is recorded, so the identity branch would report a cut-off build.
+            # failure below. It precedes the identity check because the candidate checkout, elan and
+            # bwrap come before the tested identity is recorded, so the identity branch would report a
+            # cut-off build, which CI recovery retries only when the run ended cancelled.
             state=failure; desc="infrastructure failure: a runner setup step failed; CI recovery retries once"
           elif [ -n "$setup_failed" ]; then
             state=failure; desc="build not run — runner setup failed ($setup_failed)"
