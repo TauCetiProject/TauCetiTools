@@ -51,10 +51,34 @@ class DiscoveryTests(unittest.TestCase):
         state, checkpoint = Mock(), self.checkpoint()
         state.changes.return_value = 11, [dict(kind='refs', id='refs/heads/main')]
         self.assertEqual(discovery.discover(state, checkpoint, 'pin', repair_limit=0), ([], [7, 8]))
+        state.changes.return_value = 11, []
+        self.assertEqual(discovery.discover(state, checkpoint, 'new-pin', repair_limit=0), ([], [7, 8]))
+        self.assertEqual(checkpoint['shared_discovery']['policy'], 'new-pin')
+
+    def test_a_policy_change_keeps_own_activity_direct(self):
+        state, checkpoint = Mock(), self.checkpoint()
+        checkpoint['shared_discovery']['repair_after'] = 7
+        state.changes.return_value = 14, [dict(kind='reviews', id='5', parent='8')]
+        self.assertEqual(discovery.discover(state, checkpoint, 'new-pin', repair_limit=0), ([8], [7]))
+        state.changes.assert_called_once_with(10)
+        state.query.assert_not_called()
+        self.assertEqual(checkpoint['shared_discovery'],
+                         dict(revision=14, heads={'7': 'a'*40, '8': 'b'*40}, policy='new-pin', repair_after=0))
+
+    def test_a_policy_change_over_a_lost_journal_still_reseeds(self):
+        state, checkpoint = Mock(), self.checkpoint()
+        state.changes.side_effect = Unavailable('change_log_gap')
+        state._get.return_value = dict(revision=100)
+        state.query.return_value = dict(data=[dict(number=9, headRefOid='c'*40)])
+        self.assertEqual(discovery.discover(state, checkpoint, 'new-pin'), ([], [9]))
+        self.assertEqual(checkpoint['shared_discovery']['policy'], 'new-pin')
+
+    def test_a_full_sweep_reseeds_under_an_unchanged_policy(self):
+        state, checkpoint = Mock(), self.checkpoint()
         state._get.return_value = dict(revision=20)
         state.query.return_value = dict(data=[dict(number=7, headRefOid='a'*40)])
-        self.assertEqual(discovery.discover(state, checkpoint, 'new-pin', repair_limit=0), ([], [7]))
-        self.assertEqual(checkpoint['shared_discovery']['policy'], 'new-pin')
+        self.assertEqual(discovery.discover(state, checkpoint, 'pin', full=True, repair_limit=0), ([], [7]))
+        state.changes.assert_not_called()
 
     def test_rotating_repairs_and_time_expiry_retain_coverage(self):
         state, checkpoint = Mock(), self.checkpoint()
