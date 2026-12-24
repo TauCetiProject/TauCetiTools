@@ -60,6 +60,7 @@ class State:
         self.stats = {'requests': 0, 'complete': 0, 'unavailable': 0}
         self.transport_hold = 0
         self.repair_demands = set()
+        self.lost_demands = set()
         self.repair_budget = 150
 
     def _get(self, endpoint, *, _observe_only=False, **params):
@@ -186,12 +187,18 @@ class State:
             # Demand is not verified coverage; keep the original work pending. A request
             # that the service answered, however badly, stays counted and is not repeated.
             # One that was not delivered is forgotten and reported as the transport failure
-            # it is, so the caller waits out the hold and asks again.
+            # it is, so the caller waits out the hold and asks again: once. If it is lost a
+            # second time it stays counted, so one request that can never be delivered
+            # cannot keep a worker waiting on holds for the rest of the batch.
             if error.reason.startswith('transport_'):
                 with self.lock:
-                    self.repair_demands.discard(key)
-                    self.stats['repair_demands'] = len(self.repair_demands)
-                raise
+                    again = key in self.lost_demands
+                    self.lost_demands.add(key)
+                    if not again:
+                        self.repair_demands.discard(key)
+                        self.stats['repair_demands'] = len(self.repair_demands)
+                if not again:
+                    raise
 
     def changes(self, after, *, through=None):
         """Finish one observed change boundary before exposing its watermark."""

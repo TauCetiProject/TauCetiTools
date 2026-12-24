@@ -166,6 +166,18 @@ class MissingEvidenceTests(unittest.TestCase):
                          ('coverage_pr', ['pr', 'issue_comments'], ['pr', 'issue_comments'], 4))
         self.assertEqual(state.stats['repair_demands'], 2)
 
+    def test_a_repair_request_lost_twice_is_not_sent_a_third_time(self):
+        everything, state = ['pr', 'issue_comments', 'statuses'], State('org/repo', token='client')
+        lost = dict(failing='pr', fail_demand=True, state=state)
+        self.assertEqual(self.read(everything, **lost), ('transport_OSError', ['pr'], ['pr'], 2))
+        state.transport_hold = 0
+        # The second loss is not raised; the paired read meets the hold that it set.
+        self.assertEqual(self.read(everything, **lost), ('transport_hold', ['pr'], ['pr'], 2))
+        state.transport_hold = 0
+        self.assertEqual(self.read(everything, **lost),
+                         ('coverage_pr', ['pr', 'issue_comments'], ['issue_comments'], 3))
+        self.assertEqual(state.stats['repair_demands'], 2)
+
     def test_a_repair_request_that_was_answered_badly_is_not_sent_again(self):
         everything, state = ['pr', 'issue_comments', 'statuses'], State('org/repo', token='client')
         first = self.read(everything, bad_demand='pr', state=state)
