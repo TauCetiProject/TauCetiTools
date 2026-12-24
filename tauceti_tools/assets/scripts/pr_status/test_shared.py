@@ -65,8 +65,8 @@ class EvidenceTests(unittest.TestCase):
 
 
 class MissingEvidenceTests(unittest.TestCase):
-    def read(self, missing=(), *, failing=None, fail_demand=False, token='client', budget=150, state=None,
-             **kwargs):
+    def read(self, missing=(), *, failing=None, fail_demand=False, bad_demand=None, token='client', budget=150,
+             state=None, **kwargs):
         """Read PR 7 without the ``missing`` resources, over a transport that breaks at ``failing``.
 
         Returns the reported reason (None for success), the reads and the repair requests,
@@ -82,6 +82,8 @@ class MissingEvidenceTests(unittest.TestCase):
             (reads if observing else demands).append(operation)
             if operation == failing and observing is not fail_demand:
                 raise OSError('down')
+            if operation == bad_demand and not observing:
+                return io.BytesIO(b'[]')  # Delivered, but not the object the client expects.
             row = dict(version=1, repository='org/repo', operation=operation, revision=10)
             row.update(dict(status='unavailable', complete=False) if operation in missing else
                        dict(status='ok', complete=True, coverage='complete', data=data[operation]))
@@ -141,15 +143,34 @@ class MissingEvidenceTests(unittest.TestCase):
                          ('transport_OSError', ['pr', 'refs', 'issue_comments', 'statuses'], ['issue_comments'], 5))
         # The hold set by a failed repair request stops the second read before it is sent.
         self.assertEqual(self.read(everything, failing='pr', fail_demand=True),
-                         ('transport_hold', ['pr'], ['pr'], 2))
+                         ('transport_OSError', ['pr'], ['pr'], 2))
+
+    def test_a_repair_request_lost_in_transport_is_reported_whichever_resource_it_was_for(self):
+        everything = ['pr', 'issue_comments', 'statuses']
+        self.assertEqual(self.read(everything, failing='issue_comments', fail_demand=True),
+                         ('transport_OSError', ['pr', 'issue_comments'], ['pr', 'issue_comments'], 4))
+        self.assertEqual(self.read(['issue_comments', 'statuses'], failing='statuses', fail_demand=True),
+                         ('transport_OSError', ['pr', 'refs', 'issue_comments', 'statuses'],
+                          ['issue_comments', 'statuses'], 6))
+        self.assertEqual(self.read(['statuses'], failing='statuses', fail_demand=True),
+                         ('transport_OSError', ['pr', 'refs', 'issue_comments', 'statuses'], ['statuses'], 5))
+        self.assertEqual(self.read(['pr'], failing='pr', fail_demand=True, comments=False),
+                         ('transport_OSError', ['pr'], ['pr'], 2))
 
     def test_a_repair_request_lost_in_transport_is_sent_again_after_the_hold(self):
         everything, state = ['pr', 'issue_comments', 'statuses'], State('org/repo', token='client')
         self.assertEqual(self.read(everything, failing='pr', fail_demand=True, state=state),
-                         ('transport_hold', ['pr'], ['pr'], 2))
+                         ('transport_OSError', ['pr'], ['pr'], 2))
         state.transport_hold = 0  # The batch waits out the hold and checks the PR again.
         self.assertEqual(self.read(everything, state=state),
                          ('coverage_pr', ['pr', 'issue_comments'], ['pr', 'issue_comments'], 4))
+        self.assertEqual(state.stats['repair_demands'], 2)
+
+    def test_a_repair_request_that_was_answered_badly_is_not_sent_again(self):
+        everything, state = ['pr', 'issue_comments', 'statuses'], State('org/repo', token='client')
+        first = self.read(everything, bad_demand='pr', state=state)
+        self.assertEqual(first, ('coverage_pr', ['pr', 'issue_comments'], ['pr', 'issue_comments'], 4))
+        self.assertEqual(self.read(everything, state=state), ('coverage_pr', ['pr', 'issue_comments'], [], 2))
         self.assertEqual(state.stats['repair_demands'], 2)
 
 

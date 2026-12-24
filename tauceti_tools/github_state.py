@@ -182,12 +182,16 @@ class State:
             self.stats['repair_demands'] = len(self.repair_demands)
         try:
             self._get('query', operation=operation, args=key[1])
-        except Unavailable:
+        except Unavailable as error:
             # Demand is not verified coverage; keep the original work pending. A request
-            # that was not delivered can be sent again when the PR is checked again.
-            with self.lock:
-                self.repair_demands.discard(key)
-                self.stats['repair_demands'] = len(self.repair_demands)
+            # that the service answered, however badly, stays counted and is not repeated.
+            # One that was not delivered is forgotten and reported as the transport failure
+            # it is, so the caller waits out the hold and asks again.
+            if error.reason.startswith('transport_'):
+                with self.lock:
+                    self.repair_demands.discard(key)
+                    self.stats['repair_demands'] = len(self.repair_demands)
+                raise
 
     def changes(self, after, *, through=None):
         """Finish one observed change boundary before exposing its watermark."""
