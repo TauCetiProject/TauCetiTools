@@ -464,11 +464,11 @@ def main(argv=None):
                                                full=args.all_open and state['active'] is None)
             log(f"discovered: {len(direct)} PRs with their own activity; {len(broad)} by broad invalidation")
             active = state['active'] or dict(started_at=discovered, pending=[], completed={})
-            # PRs with their own activity (a review, a build result, a push, a comment) move
-            # ahead of background work: after a main move the retained queue holds every
-            # open PR, and draining it takes several batches. Among them the longest waiting
-            # go first: those that earlier batches left keep their place, and further
-            # activity does not move them.
+            # PRs with their own new activity (a review, a build result, a push, a comment)
+            # move ahead of retained work: after a main move the retained queue holds every
+            # open PR, and draining it takes several batches. After the PR whose event started
+            # the run, the longest waiting go first: those that earlier batches left keep
+            # their place, and further activity does not move them.
             active['pending'] = list(dict.fromkeys(args.pr + active.get('fresh', []) + direct
                                                   + active['pending'] + broad
                                                   + sorted(map(int, state['retry']))))

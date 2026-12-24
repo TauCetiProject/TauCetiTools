@@ -80,10 +80,11 @@ background work resumes there. Scheduled sweeps use
 history or restarting the completed prefix. A resumed sweep finishes its captured
 inventory; the next fresh sweep also includes PRs opened in the meantime.
 
-With shared evidence, PRs with their own activity go before background rechecks,
-longest waiting first. A PR that earlier batches did not reach keeps its place, and
-further activity does not move it. One whose evidence is unavailable goes behind the
-others already waiting, ahead of activity discovered later.
+With shared evidence, PRs with their own activity go before background rechecks:
+after the PR whose event started the run, longest waiting first. A PR that earlier
+batches did not reach keeps its place, and further activity does not move it. One
+whose evidence is unavailable goes behind the others already waiting, ahead of
+activity discovered later.
 
 Restoration verifies the producing workflow and event through GitHub. A
 `pull_request_target` run executes trusted base code even when its recorded head
