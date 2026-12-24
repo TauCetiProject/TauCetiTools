@@ -272,7 +272,8 @@ class ResumeTests(unittest.TestCase):
             seen = []
             self.labels.side_effect = lambda n: seen.append((n, list(core.transport.upcoming)))
             self.assertEqual(batch.main(self.args), 0)
-        self.assertEqual(seen, [(n, [3, 1, 2]) for n in ('3', '9', '1', '2')])
+        # A PR leaves the queue of fetches once assessed, whether or not it needed its commits.
+        self.assertEqual(seen, [('3', [3, 1, 2]), ('9', [1, 2]), ('1', [1, 2]), ('2', [2])])
 
     def test_shared_batches_keep_retained_numbers_with_new_activity(self):
         from tauceti_tools.github_state import Unavailable

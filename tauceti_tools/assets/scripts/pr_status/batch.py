@@ -536,6 +536,7 @@ def main(argv=None):
             finally:
                 with lock:
                     fresh_done(number)
+                    core.transport.finished(number)
 
         def assess(number):
             while True:

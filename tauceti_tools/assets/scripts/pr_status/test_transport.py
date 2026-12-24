@@ -77,6 +77,16 @@ class PrefetchTests(unittest.TestCase):
         self.assertEqual(self.fetches, [self.chunk(1, 2, 3), self.chunk(4, 5, 6)])
         self.assertEqual(self.api.git_stats['fetches'], 2)
 
+    def test_prs_already_assessed_do_not_enlarge_a_fetch(self):
+        # Queued first, 1 to 3 needed no commits (recorded comparisons, drafts, held PRs).
+        for number in (1, 2, 3):
+            self.api.comparisons[str(number)] = dict(repository='o/r', base=self.main, head=self.heads[number],
+                                                    merge_base=self.base)
+            self.assertEqual(self.merge_base(number), self.base)
+            self.api.finished(number)
+        self.assertEqual(self.merge_base(4), self.base)
+        self.assertEqual(self.fetches, [self.chunk(4, 5, 6)])
+
     def test_parallel_workers_wait_for_the_fetch_that_covers_them(self):
         with patch.object(transport, 'PREFETCH', 100), ThreadPoolExecutor(max_workers=4) as pool:
             self.assertEqual(set(pool.map(self.merge_base, self.heads)), {self.base})

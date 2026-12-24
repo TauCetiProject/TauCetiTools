@@ -160,6 +160,30 @@ class GitInputs(unittest.TestCase):
             self.assertEqual(merge_base(root, base, base, cache_dir=root/'cache', run_git=record), base)
             self.assertIn('fetch', calls)
 
+    def test_merge_base_after_a_fetch_runs_without_the_cache_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, cache = root/'source', root/'cache'
+            source.mkdir()
+            def git(*args):
+                return subprocess.check_output(['git', '-C', str(source), *args],
+                                               stderr=subprocess.DEVNULL, text=True).strip()
+            git('init', '-q')
+            git('config', 'user.name', 'fixture')
+            git('config', 'user.email', 'fixture@example.org')
+            git('config', 'uploadpack.allowFilter', 'true')
+            git('commit', '-q', '--allow-empty', '-m', 'base')
+            base, calls = git('rev-parse', 'HEAD'), []
+            def check_unlocked(repo, args, *a, **kw):
+                calls.append(args[0])
+                if args[0] == 'merge-base':
+                    with open(f'{cache}.lock', 'a') as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # BlockingIOError while still held
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+                return _git(repo, args, *a, **kw)
+            self.assertEqual(merge_base(source, base, base, cache_dir=cache, run_git=check_unlocked), base)
+            self.assertIn('fetch', calls)
+
     def test_snapshots_are_shallow_reusable_and_keep_named_comparison_refs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

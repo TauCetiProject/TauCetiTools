@@ -16,6 +16,8 @@ from github_api import APIError, GitHub, QuotaState
 
 # Pull requests past the one being assessed whose commits are fetched along with its own. Another
 # hundred add about a second to a fetch; a batch that stops early has fetched at most these in vain.
+# A fetch also takes the queued PRs before this one that are still being assessed (fewer than the
+# batch's workers), since they may yet need their commits.
 PREFETCH = 100
 
 
@@ -37,7 +39,8 @@ class ReconciliationAPI:
         self.known_labels = set()
         self.shared_evidence = None
         self.git_cache = None
-        self.upcoming = []  # open PRs the batch will assess, in order, whose commits are not fetched yet
+        # Open PRs the batch will assess or is assessing, in order, whose commits are not fetched yet.
+        self.upcoming = []
         self.prefetch_lock = threading.Lock()
         if os.environ.get('TAUCETI_PR_STATUS_SHARED_EVIDENCE') == 'true':
             from shared import Evidence
@@ -83,15 +86,22 @@ class ReconciliationAPI:
         """
         from tauceti_tools import git_inputs
         with self.prefetch_lock:  # PRs of a fetch under way wait here instead of fetching their own
-            if number not in self.upcoming:
-                return
-            end = self.upcoming.index(number) + 1 + PREFETCH
-            chunk, self.upcoming = self.upcoming[:end], self.upcoming[end:]
+            with self.decision_lock:
+                if number not in self.upcoming:
+                    return
+                end = self.upcoming.index(number) + 1 + PREFETCH
+                chunk, self.upcoming = self.upcoming[:end], self.upcoming[end:]
             try:
                 git_inputs.prefetch_ancestry(remote, ['refs/heads/main', *(f'refs/pull/{n}/head' for n in chunk)],
                                              cache_dir=self.git_cache, run_git=run_git)
             except (RuntimeError, OSError) as exc:
                 print(f'could not fetch {len(chunk)} PRs together, fetching each alone: {exc}', flush=True)
+
+    def finished(self, number):
+        """The batch is done with this PR, so a later fetch need not bring in its commits."""
+        with self.decision_lock:
+            if number in self.upcoming:
+                self.upcoming.remove(number)
 
     def changed_paths(self, repository, number, merge_base, head):
         from readiness import diff_engine
