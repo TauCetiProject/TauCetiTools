@@ -65,7 +65,8 @@ class EvidenceTests(unittest.TestCase):
 
 
 class MissingEvidenceTests(unittest.TestCase):
-    def read(self, missing=(), *, failing=None, fail_demand=False, token='client', budget=150, **kwargs):
+    def read(self, missing=(), *, failing=None, fail_demand=False, token='client', budget=150, state=None,
+             **kwargs):
         """Read PR 7 without the ``missing`` resources, over a transport that breaks at ``failing``.
 
         Returns the reported reason (None for success), the reads and the repair requests,
@@ -86,8 +87,10 @@ class MissingEvidenceTests(unittest.TestCase):
                        dict(status='ok', complete=True, coverage='complete', data=data[operation]))
             return io.BytesIO(json.dumps(row).encode())
 
-        reason, state = None, State('org/repo', token=token)
-        state.repair_budget = budget
+        reason = None
+        if state is None:
+            state = State('org/repo', token=token)
+            state.repair_budget = budget
         with patch('urllib.request.urlopen', side_effect=urlopen) as http:
             try:
                 Evidence('org/repo', state=state).read(7, **kwargs)
@@ -139,6 +142,15 @@ class MissingEvidenceTests(unittest.TestCase):
         # The hold set by a failed repair request stops the second read before it is sent.
         self.assertEqual(self.read(everything, failing='pr', fail_demand=True),
                          ('transport_hold', ['pr'], ['pr'], 2))
+
+    def test_a_repair_request_lost_in_transport_is_sent_again_after_the_hold(self):
+        everything, state = ['pr', 'issue_comments', 'statuses'], State('org/repo', token='client')
+        self.assertEqual(self.read(everything, failing='pr', fail_demand=True, state=state),
+                         ('transport_hold', ['pr'], ['pr'], 2))
+        state.transport_hold = 0  # The batch waits out the hold and checks the PR again.
+        self.assertEqual(self.read(everything, state=state),
+                         ('coverage_pr', ['pr', 'issue_comments'], ['pr', 'issue_comments'], 4))
+        self.assertEqual(state.stats['repair_demands'], 2)
 
 
 if __name__ == '__main__':

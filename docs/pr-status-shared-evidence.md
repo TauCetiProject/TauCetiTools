@@ -12,7 +12,8 @@ resource can request repair through the normal authenticated query path. Each
 batch coalesces those requests and permits at most 150 distinct resource
 demands. A PR whose header is missing also requests its comments, and one whose
 comments are missing also requests its statuses, so that they can arrive before
-the next batch. A request for repair is not complete evidence.
+the next batch. A request that fails in transport does not count, and is sent
+again when the PR is checked again. A request for repair is not complete evidence.
 
 The service's `X-TauCeti-Checked-Revision` header records the boundary through
 which an unchanged selected resource was revalidated. It leaves the cached JSON

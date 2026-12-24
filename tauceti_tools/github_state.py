@@ -183,7 +183,11 @@ class State:
         try:
             self._get('query', operation=operation, args=key[1])
         except Unavailable:
-            pass  # Demand is not verified coverage; keep the original work pending.
+            # Demand is not verified coverage; keep the original work pending. A request
+            # that was not delivered can be sent again when the PR is checked again.
+            with self.lock:
+                self.repair_demands.discard(key)
+                self.stats['repair_demands'] = len(self.repair_demands)
 
     def changes(self, after, *, through=None):
         """Finish one observed change boundary before exposing its watermark."""
