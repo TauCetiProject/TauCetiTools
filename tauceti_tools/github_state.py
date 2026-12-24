@@ -27,6 +27,9 @@ RETRY_STATUSES = frozenset({429, 502, 503, 504})
 RETRY_DELAYS = (0.5, 1.5, 4.0)
 MAX_RETRY_AFTER = 10.0
 TRANSPORT_HOLD = 30.0
+# Each lost repair request holds every worker for TRANSPORT_HOLD. After this many in a row
+# (two rounds of four workers) the batch stops requesting and only reads.
+DEMAND_FAILURE_LIMIT = 8
 MAX_TRANSPORT_HOLD = 300.0
 
 
@@ -61,6 +64,7 @@ class State:
         self.transport_hold = 0
         self.repair_demands = set()
         self.lost_demands = set()
+        self.demand_failures = 0  # Repair requests lost in a row.
         self.repair_budget = 150
 
     def _get(self, endpoint, *, _observe_only=False, **params):
@@ -169,7 +173,8 @@ class State:
     @property
     def can_demand(self):
         """Whether a missing resource can still be requested; another worker may use up the rest."""
-        return bool(self.token) and len(self.repair_demands) < self.repair_budget
+        return (bool(self.token) and len(self.repair_demands) < self.repair_budget
+                and self.demand_failures < DEMAND_FAILURE_LIMIT)
 
     def _demand(self, operation, args):
         """Only cold resources request repair; bound and coalesce the whole batch."""
@@ -177,28 +182,37 @@ class State:
             return
         key = operation, json.dumps(args, sort_keys=True)
         with self.lock:
-            if key in self.repair_demands or len(self.repair_demands) >= self.repair_budget:
+            if (key in self.repair_demands or len(self.repair_demands) >= self.repair_budget
+                    or self.demand_failures >= DEMAND_FAILURE_LIMIT):
                 return
             self.repair_demands.add(key)
             self.stats['repair_demands'] = len(self.repair_demands)
         try:
             self._get('query', operation=operation, args=key[1])
         except Unavailable as error:
-            # Demand is not verified coverage; keep the original work pending. A request
-            # that the service answered, however badly, stays counted and is not repeated.
-            # One that was not delivered is forgotten and reported as the transport failure
-            # it is, so the caller waits out the hold and asks again: once. If it is lost a
-            # second time it stays counted, so one request that can never be delivered
-            # cannot keep a worker waiting on holds for the rest of the batch.
-            if error.reason.startswith('transport_'):
-                with self.lock:
-                    again = key in self.lost_demands
+            # Demand is not verified coverage; keep the original work pending.
+            if not error.reason.startswith('transport_'):
+                return  # A reply this client cannot read: the request counts and is not repeated.
+            # The request failed in transport. It is forgotten and reported as the transport
+            # failure it is, so the caller waits out the hold and asks again.
+            with self.lock:
+                # Refused by a hold that another worker's failure set: it was never sent, so
+                # it costs nothing. Otherwise it may be sent again once; lost a second time
+                # it stays counted, so that one request that can never be delivered cannot
+                # keep a worker waiting on holds for the rest of the batch.
+                sent = error.reason != 'transport_hold'
+                again = sent and key in self.lost_demands
+                if sent:
                     self.lost_demands.add(key)
-                    if not again:
-                        self.repair_demands.discard(key)
-                        self.stats['repair_demands'] = len(self.repair_demands)
+                    self.demand_failures += 1
                 if not again:
-                    raise
+                    self.repair_demands.discard(key)
+                    self.stats['repair_demands'] = len(self.repair_demands)
+            if not again:
+                raise
+        else:
+            with self.lock:
+                self.demand_failures = 0
 
     def changes(self, after, *, through=None):
         """Finish one observed change boundary before exposing its watermark."""

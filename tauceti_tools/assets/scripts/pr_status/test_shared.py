@@ -3,6 +3,7 @@
 import copy
 import io
 import json
+import time
 import unittest
 import urllib.parse
 from unittest.mock import Mock, patch
@@ -177,6 +178,40 @@ class MissingEvidenceTests(unittest.TestCase):
         self.assertEqual(self.read(everything, **lost),
                          ('coverage_pr', ['pr', 'issue_comments'], ['issue_comments'], 3))
         self.assertEqual(state.stats['repair_demands'], 2)
+
+    def test_a_repair_request_refused_by_the_hold_does_not_use_up_the_retry(self):
+        everything, state = ['pr', 'issue_comments', 'statuses'], State('org/repo', token='client')
+        for _ in range(3):  # Another worker's failure set the hold after this worker's read.
+            state.transport_hold = time.monotonic() + 30
+            with patch('urllib.request.urlopen') as http, self.assertRaises(Unavailable) as raised:
+                state._demand('pr', dict(number=7))
+            self.assertEqual((raised.exception.reason, http.call_count), ('transport_hold', 0))
+        state.transport_hold = 0
+        self.assertEqual(self.read(everything, state=state),
+                         ('coverage_pr', ['pr', 'issue_comments'], ['pr', 'issue_comments'], 4))
+
+    def test_repair_requests_stop_after_eight_are_lost_in_a_row(self):
+        state = State('org/repo', token='client')
+
+        def lose(numbers):
+            for number in numbers:
+                state.transport_hold = 0
+                with patch('urllib.request.urlopen', side_effect=OSError('down')), self.assertRaises(Unavailable):
+                    state._demand('pr', dict(number=number))
+
+        lose(range(100, 107))
+        state.transport_hold = 0
+        self.assertEqual(self.read(['statuses'], state=state)[2], ['statuses'])  # One success resets the count.
+        lose(range(200, 207))
+        self.assertTrue(state.can_demand)
+        lose([207])
+        state.transport_hold = 0
+        self.assertFalse(state.can_demand)
+        with patch('urllib.request.urlopen') as http:
+            state._demand('pr', dict(number=300))
+        self.assertEqual(http.call_count, 0)
+        # Reads go on; the PR waits for the next batch.
+        self.assertEqual(self.read(['pr', 'issue_comments', 'statuses'], state=state), ('coverage_pr', ['pr'], [], 1))
 
     def test_a_repair_request_that_was_answered_badly_is_not_sent_again(self):
         everything, state = ['pr', 'issue_comments', 'statuses'], State('org/repo', token='client')
