@@ -166,7 +166,7 @@ class ResumeTests(unittest.TestCase):
                                   query=Mock(return_value={'data': [dict(number=n, headRefOid=str(n)*40)
                                                                    for n in (1, 2, 3)]}),
                                   changes=Mock(return_value=(101, [dict(kind='refs', id='refs/heads/main'),
-                                                                  dict(kind='reviews', id='5', parent='3')])))
+                                                                  dict(kind='issue_comments', id='5', parent='3')])))
         inventory = service.query.return_value
         service.query.side_effect = lambda operation, **args: (inventory if operation == 'open_prs' else
             dict(revision=100, data=[dict(ref='refs/heads/main', object={'sha': 'b'*40})]))
@@ -211,7 +211,7 @@ class ResumeTests(unittest.TestCase):
              patch('shared.State', return_value=service), patch.object(batch, 'log') as log:
             self.assertEqual(batch.main(self.args), 0)
             # PR 1 is reviewed and its assessment fails: it moves to the retry queue.
-            service.changes.return_value = (101, [dict(kind='reviews', id='5', parent='1')])
+            service.changes.return_value = (101, [dict(kind='issue_comments', id='5', parent='1')])
             self.labels.side_effect = RuntimeError('boom')
             self.assertEqual(batch.main(self.args), 1)
             saved = self.read()
@@ -231,7 +231,7 @@ class ResumeTests(unittest.TestCase):
         with patch.dict(os.environ, TAUCETI_PR_STATUS_SHARED_EVIDENCE='true'), \
              patch('shared.State', return_value=service), patch.object(batch, 'log') as log:
             self.assertEqual(batch.main(self.args), 0)
-            service.changes.return_value = (101, [dict(kind='reviews', id='5', parent='1')])
+            service.changes.return_value = (101, [dict(kind='issue_comments', id='5', parent='1')])
             self.labels.side_effect = core.RateLimited('quota')
             self.assertEqual(batch.main(self.args), 75)
             # As written before queue reasons were recorded.
