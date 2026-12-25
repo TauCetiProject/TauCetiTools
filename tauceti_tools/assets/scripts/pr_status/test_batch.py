@@ -255,6 +255,26 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(saved['first_pending'], {})
         self.assertEqual(set(saved['shared_discovery']['heads']), {'1', '2'})
 
+    def test_shared_prefetch_follows_the_queue_without_issue_numbers(self):
+        service = SimpleNamespace(repository=batch.REPO, stats={}, _get=Mock(return_value={'revision': 100}),
+                                  query=Mock(return_value={'data': [dict(number=n, headRefOid=str(n)*40)
+                                                                   for n in (1, 2, 3)]}),
+                                  changes=Mock(return_value=(101, [
+                                      dict(kind='refs', id='refs/heads/main'),
+                                      dict(kind='issue_comments', id='42', parent='3'),
+                                      dict(kind='issue_comments', id='43', parent='9')])))
+        inventory = service.query.return_value
+        service.query.side_effect = lambda operation, **args: (inventory if operation == 'open_prs' else
+            dict(revision=100, data=[dict(ref='refs/heads/main', object={'sha': 'b'*40})]))
+        with patch.dict(os.environ, TAUCETI_PR_STATUS_SHARED_EVIDENCE='true'), \
+             patch('shared.State', return_value=service):
+            self.assertEqual(batch.main(self.args), 0)
+            seen = []
+            self.labels.side_effect = lambda n: seen.append((n, list(core.transport.upcoming)))
+            self.assertEqual(batch.main(self.args), 0)
+        # A PR leaves the queue of fetches once assessed, whether or not it needed its commits.
+        self.assertEqual(seen, [('3', [3, 1, 2]), ('9', [1, 2]), ('1', [1, 2]), ('2', [2])])
+
     def test_shared_batches_keep_retained_numbers_with_new_activity(self):
         from tauceti_tools.github_state import Unavailable
         service = self.shared_service((1,))

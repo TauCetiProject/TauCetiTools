@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from tauceti_tools.git_inputs import _du, _git, _git_env, changed_paths, snapshot, merge_base
+from tauceti_tools.git_inputs import _du, _git, _git_env, changed_paths, snapshot, merge_base, prefetch_ancestry
 
 
 @contextlib.contextmanager
@@ -96,6 +96,93 @@ class GitInputs(unittest.TestCase):
             (cache/'objects/pack/tmp_pack_partial').write_bytes(b'partial')
             fetch(head(cap // 4))
             self.assertEqual(list((cache/'objects/pack').glob('tmp_pack_*')), [])
+
+    def test_cached_merge_bases_need_no_lock_and_never_trust_partial_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, cache = root/'source', root/'cache'
+            source.mkdir()
+            def git(*args, cwd=source):
+                return subprocess.check_output(['git', '-C', str(cwd), *args],
+                                               stderr=subprocess.DEVNULL, text=True).strip()
+            def commit(name):
+                git('commit', '-q', '--allow-empty', '-m', name)
+                return git('rev-parse', 'HEAD')
+            git('init', '-q', '-b', 'main')
+            git('config', 'user.name', 'fixture')
+            git('config', 'user.email', 'fixture@example.org')
+            # No uploadpack.allowFilter: git must keep the pack of a filtered fetch even then.
+            git('config', 'uploadpack.allowAnySHA1InWant', 'true')
+            base = commit('base')
+            main = commit('main')
+            git('checkout', '-qb', 'feature', base)
+            head = commit('head')
+            prefetch_ancestry(source, ['refs/heads/main', 'refs/heads/feature'], cache_dir=cache)
+            self.assertEqual(git('count-objects', cwd=cache).split()[0], '0', 'a fetch was unpacked object by object')
+            # Another thread is fetching: it holds the lock and has written part of a pack.
+            partial = cache/'objects/pack/tmp_pack_live'
+            partial.write_bytes(b'partial')
+            with open(f'{cache}.lock', 'a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertEqual(merge_base(source, main, head, cache_dir=cache), base)
+            self.assertTrue(partial.exists(), "a reader removed a live fetch's pack")
+            # Cut off below `fork`, the history offers only `base`, reached through the merge's other parent.
+            fork = commit('fork')
+            tip = commit('tip')
+            merged = git('commit-tree', fork + '^{tree}', '-p', git('commit-tree', fork + '^{tree}', '-p', fork, '-m', 'x'),
+                         '-p', base, '-m', 'merge')
+            git('branch', 'merged', merged)
+            prefetch_ancestry(source, ['refs/heads/feature', 'refs/heads/merged'], cache_dir=cache)
+            def cut(repo, args, *a, **kw):
+                if args[0] == 'merge-base':
+                    (cache/'shallow').write_text(git('rev-parse', 'merged^1') + '\n')
+                return _git(repo, args, *a, **kw)
+            self.assertEqual(merge_base(source, tip, merged, cache_dir=cache, run_git=cut), fork)
+            # The next caller sees the shallow cache and completes it.
+            self.assertEqual(merge_base(source, tip, merged, cache_dir=cache), fork)
+            self.assertFalse((cache/'shallow').exists())
+
+    def test_an_empty_cache_inside_another_repository_is_not_answered_by_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def git(*args):
+                return subprocess.check_output(['git', '-C', str(root), *args],
+                                               stderr=subprocess.DEVNULL, text=True).strip()
+            git('init', '-q')
+            git('config', 'user.name', 'fixture')
+            git('config', 'user.email', 'fixture@example.org')
+            git('commit', '-q', '--allow-empty', '-m', 'base')
+            base, calls = git('rev-parse', 'HEAD'), []
+            def record(repo, args, *a, **kw):
+                calls.append(args[0])
+                return _git(repo, args, *a, **kw)
+            (root/'cache').mkdir()
+            self.assertEqual(merge_base(root, base, base, cache_dir=root/'cache', run_git=record), base)
+            self.assertIn('fetch', calls)
+
+    def test_merge_base_after_a_fetch_runs_without_the_cache_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, cache = root/'source', root/'cache'
+            source.mkdir()
+            def git(*args):
+                return subprocess.check_output(['git', '-C', str(source), *args],
+                                               stderr=subprocess.DEVNULL, text=True).strip()
+            git('init', '-q')
+            git('config', 'user.name', 'fixture')
+            git('config', 'user.email', 'fixture@example.org')
+            git('config', 'uploadpack.allowFilter', 'true')
+            git('commit', '-q', '--allow-empty', '-m', 'base')
+            base, calls = git('rev-parse', 'HEAD'), []
+            def check_unlocked(repo, args, *a, **kw):
+                calls.append(args[0])
+                if args[0] == 'merge-base':
+                    with open(f'{cache}.lock', 'a') as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # BlockingIOError while still held
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+                return _git(repo, args, *a, **kw)
+            self.assertEqual(merge_base(source, base, base, cache_dir=cache, run_git=check_unlocked), base)
+            self.assertIn('fetch', calls)
 
     def test_snapshots_are_shallow_reusable_and_keep_named_comparison_refs(self):
         with tempfile.TemporaryDirectory() as directory:
