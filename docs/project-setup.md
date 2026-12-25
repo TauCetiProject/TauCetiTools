@@ -851,6 +851,8 @@ count toward `pr_queue_limit`, so ordinary builds spill to later tiers sooner. A
 after a build was queued takes effect at the PR's next build. Maintenance builds (bot Mathlib bumps and
 lint repairs) skip the picker; while the variable is set they target the priority class too,
 since a priority wave otherwise holds every freed slot and they would wait until it ends.
+They also get a 720-minute job limit instead of GitHub's default 360 minutes: a bump's PR
+build starts cold, since PR builds never publish to the Lake cache.
 
 ### Runtime Namespace controls
 
