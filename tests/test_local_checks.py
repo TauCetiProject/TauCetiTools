@@ -303,6 +303,89 @@ class LocalChecks(unittest.TestCase):
                 self.assertEqual(checks.main(["style", "--policy", policy]), 0)
                 self.assertEqual(run.call_args.kwargs["env"]["LINT_CHANGED_ONLY"], changed_only)
 
+    def test_scope_distinguishes_deleted_modules_from_broad_reasons(self):
+        self.git("rm", "-q", "TauCeti/A.lean")
+        deleted = checks.scope(self.root, self.base, "ordinary")
+        self.assertEqual(deleted["mode"], "full")
+        self.assertEqual(deleted["reason"], "deleted module: TauCeti/A.lean")
+        self.assertEqual(deleted["modules"], [])
+        self.assertEqual(deleted["deleted_modules"], ["TauCeti.A"])
+        self.assertEqual(deleted["broad_reasons"], [])
+        self.assertTrue(checks.deletions_only(deleted))
+
+        broad_policy = checks.scope(self.root, self.base, "full-lint")
+        self.assertEqual(broad_policy["broad_reasons"], ["full-lint policy"])
+        self.assertFalse(checks.deletions_only(broad_policy))
+
+        (self.root / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")
+        with_pin = checks.scope(self.root, self.base, "ordinary")
+        self.assertEqual(with_pin["deleted_modules"], ["TauCeti.A"])
+        self.assertTrue(any("lean-toolchain" in r for r in with_pin["broad_reasons"]))
+        self.assertFalse(checks.deletions_only(with_pin))
+        (self.root / "lean-toolchain").unlink()
+
+        (self.root / "scripts").mkdir()
+        (self.root / "scripts/Extra.lean").write_text("def x := 1\n")
+        with_script = checks.scope(self.root, self.base, "ordinary")
+        self.assertTrue(any("scripts/Extra.lean" in r for r in with_script["broad_reasons"]))
+        self.assertFalse(checks.deletions_only(with_script))
+        (self.root / "scripts/Extra.lean").unlink()
+
+        (self.root / "TauCeti/A.lean").mkdir(parents=True)
+        with_dir = checks.scope(self.root, self.base, "ordinary")
+        self.assertEqual(with_dir["deleted_modules"], [])
+        self.assertTrue(any("TauCeti/A.lean" in r for r in with_dir["broad_reasons"]))
+        self.assertFalse(checks.deletions_only(with_dir))
+        (self.root / "TauCeti/A.lean").rmdir()
+
+        (self.root / "TauCeti/A.lean").symlink_to("Missing.lean")
+        with_link = checks.scope(self.root, self.base, "ordinary")
+        self.assertEqual(with_link["deleted_modules"], [])
+        self.assertTrue(any("TauCeti/A.lean" in r for r in with_link["broad_reasons"]))
+        self.assertFalse(checks.deletions_only(with_link))
+        (self.root / "TauCeti/A.lean").unlink()
+
+        self.git("checkout", "-q", "HEAD", "--", "TauCeti/A.lean")
+        self.git("mv", "TauCeti/A.lean", "TauCeti/New.lean")
+        renamed = checks.scope(self.root, self.base, "ordinary")
+        self.assertEqual(renamed["mode"], "full")
+        self.assertEqual(renamed["modules"], ["TauCeti.New"])
+        self.assertEqual(renamed["deleted_modules"], ["TauCeti.A"])
+        self.assertEqual(renamed["broad_reasons"], [])
+        self.assertTrue(checks.deletions_only(renamed))
+
+        self.git("reset", "--hard", "-q", "HEAD")
+        self.git("rm", "-q", "TauCeti.lean")
+        root_deleted = checks.scope(self.root, self.base, "ordinary")
+        self.assertEqual(root_deleted["deleted_modules"], [])
+        self.assertTrue(any("TauCeti.lean" in r for r in root_deleted["broad_reasons"]))
+        self.assertFalse(checks.deletions_only(root_deleted))
+
+    def test_deleted_and_renamed_modules_keep_style_and_dot_notation_scoped(self):
+        self.git("mv", "TauCeti/A.lean", "TauCeti/New.lean")
+        with patch.object(checks, "run") as run, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(checks.main(["style"]), 0)
+            self.assertEqual(run.call_args.kwargs["env"]["LINT_CHANGED_ONLY"], "1")
+            self.assertEqual(checks.main(["dot-notation"]), 0)
+            self.assertIn("--only-modules", run.call_args.args)
+            self.assertIn("--base-source-root", run.call_args.args)
+
+            # A pin change alongside the rename restores whole-library lint.
+            (self.root / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")
+            self.assertEqual(checks.main(["style"]), 0)
+            self.assertEqual(run.call_args.kwargs["env"]["LINT_CHANGED_ONLY"], "0")
+            self.assertEqual(checks.main(["dot-notation"]), 0)
+            self.assertNotIn("--only-modules", run.call_args.args)
+            (self.root / "lean-toolchain").unlink()
+
+            # Broad policy alongside a pure deletion restores whole-library lint.
+            self.git("reset", "--hard", "-q", "HEAD")
+            self.git("rm", "-q", "TauCeti/A.lean")
+            self.assertEqual(checks.main(["style"]), 0)
+            self.assertEqual(run.call_args.kwargs["env"]["LINT_CHANGED_ONLY"], "1")
+            self.assertEqual(checks.main(["style", "--policy", "full-lint"]), 0)
+            self.assertEqual(run.call_args.kwargs["env"]["LINT_CHANGED_ONLY"], "0")
+
     def test_module_system_audits_the_library_unless_scoped_to_a_list(self):
         modules = self.root / "modules.txt"
         modules.write_text("TauCeti.A\n")
