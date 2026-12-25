@@ -63,10 +63,27 @@ def untracked(root: Path) -> set[str]:
     return {p.decode(errors="surrogateescape") for p in raw.split(b"\0") if p}
 
 
+def deletions_only(selected: dict) -> bool:
+    """Whether `selected` is `full` solely because of ordinary library module deletions."""
+    return (
+        selected.get("mode") == "full" and selected.get("broad_reasons") == [] and bool(selected.get("deleted_modules"))
+    )
+
+
 def scope(root: Path, base: str, policy: str) -> dict:
     if policy not in POLICIES:
         raise ValueError(f"unknown local verification scope policy {policy!r}")
-    result = dict(mode="unknown", reason="", modules=[], changed=[], base=base, merge_base=None, policy=policy)
+    result = dict(
+        mode="unknown",
+        reason="",
+        broad_reasons=[],
+        modules=[],
+        deleted_modules=[],
+        changed=[],
+        base=base,
+        merge_base=None,
+        policy=policy,
+    )
     try:
         if git(root, "rev-parse", "--is-shallow-repository").strip() != b"false":
             raise ValueError("shallow history")
@@ -90,22 +107,39 @@ def scope(root: Path, base: str, policy: str) -> dict:
         result["reason"] = str(error)
         return result
     reasons = []
+    broad_reasons = []
     modules = []
+    deleted_modules = []
     for name in sorted(changed):
         if name in PINS:
-            reasons.append(f"dependency, toolchain or lakefile change: {name}")
+            why = f"dependency, toolchain or lakefile change: {name}"
+            reasons.append(why)
+            broad_reasons.append(why)
         elif name.endswith(".lean"):
             if not MODULE.fullmatch(name):
-                reasons.append(f"Lean file outside the module inventory: {name}")
+                why = f"Lean file outside the module inventory: {name}"
+                reasons.append(why)
+                broad_reasons.append(why)
             elif not (root / name).is_file():
-                reasons.append(f"deleted module: {name}")
+                path = root / name
+                if path.exists() or path.is_symlink():
+                    why = f"Lean path is not a regular file: {name}"
+                    reasons.append(why)
+                    broad_reasons.append(why)
+                else:
+                    reasons.append(f"deleted module: {name}")
+                    deleted_modules.append(name[:-5].replace("/", "."))
             else:
                 modules.append(name[:-5].replace("/", "."))
     if policy != "ordinary":
-        reasons.append(f"{policy} policy")
+        why = f"{policy} policy"
+        reasons.append(why)
+        broad_reasons.append(why)
     result.update(
         mode="full" if reasons else "scoped",
         reason=reasons[0] if reasons else f"against {merge}",
+        broad_reasons=broad_reasons,
         modules=sorted(set(modules)),
+        deleted_modules=sorted(set(deleted_modules)),
     )
     return result
