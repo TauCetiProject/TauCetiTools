@@ -30,6 +30,9 @@ TRANSPORT_HOLD = 30.0
 # Each lost repair request holds every worker for TRANSPORT_HOLD. After this many in a row
 # (two rounds of four workers) the batch stops requesting and only reads.
 DEMAND_FAILURE_LIMIT = 8
+# Distinct repair requests per batch. Each one follows a read that found its resource missing,
+# so the requests never outnumber the failed reads; the limit bounds the surge on the service.
+REPAIR_BUDGET = 500
 MAX_TRANSPORT_HOLD = 300.0
 
 
@@ -65,7 +68,7 @@ class State:
         self.repair_demands = set()
         self.lost_demands = set()
         self.demand_failures = 0  # Repair requests lost in a row.
-        self.repair_budget = 150
+        self.repair_budget = REPAIR_BUDGET
 
     def _get(self, endpoint, *, _observe_only=False, **params):
         with self.lock:
