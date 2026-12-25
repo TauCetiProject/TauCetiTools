@@ -55,6 +55,27 @@ class EvidenceTests(unittest.TestCase):
                                         dict(kind='issue_comments', id='1', parent='8')]
         Evidence('org/repo', state=state).read(7)
 
+    def test_every_resource_the_check_reads_affects_it(self):
+        for row in [dict(kind='pr', id='7'),
+                    dict(kind='issue_comments', id='1', parent='7'),
+                    dict(kind='status_context', id='a'*40+':build'),
+                    dict(kind='statuses', id='statuses:{"sha":"%s"}' % ('a'*40)),
+                    dict(kind='refs', id='refs/heads/main'),
+                    dict(kind='collection', id='pr:{"number":7}'),
+                    dict(kind='collection', id='issue_comments:{"number":7}'),
+                    dict(kind='collection', id='statuses:{"sha":"%s"}' % ('a'*40))]:
+            with self.subTest(row=row):
+                self.assertTrue(affects(row, 7, 'a'*40))
+
+    def test_activity_the_check_never_reads_does_not_defer_it(self):
+        for kind in ('reviews', 'review_comments', 'review_threads', 'files'):
+            state = self.state((10, 11, 12))
+            state.changes.return_value = 12, [dict(kind=kind, id='1', parent='7'),
+                                              dict(kind=kind, id='2', parent=None, tombstone=1),
+                                              dict(kind='collection', id=kind+':{"number":7}')]
+            with self.subTest(kind=kind):
+                Evidence('org/repo', state=state).read(7)
+
     def test_missing_parent_contract_is_unknown_including_retired_rows(self):
         for row in [dict(kind='issue_comments', id='1'), dict(kind='issue_comments', id='1', parent=None)]:
             with self.assertRaisesRegex(Unavailable, 'change_parent_contract'):

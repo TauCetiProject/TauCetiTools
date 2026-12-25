@@ -65,7 +65,8 @@ def discover(service, checkpoint, policy, *, full=False, repair_limit=50):
     """Publish a boundary only alongside all work discovered through that boundary.
 
     Returns ``(direct, broad)``, each sorted. ``direct`` holds PRs whose own resources
-    changed (header, comments, reviews, files, statuses). ``broad`` holds the remaining
+    changed (header, conversation comments, statuses). Reviews, review comments and
+    changed files are skipped: no decision reads them here. ``broad`` holds the remaining
     PRs dirtied only by blanket invalidation: a main move, a policy change or reseed,
     an expired decision, or the rotating repair. A main move or hourly expiry dirties
     every open PR, so callers assess ``direct`` first; otherwise a reviewed PR waits
@@ -98,7 +99,7 @@ def discover(service, checkpoint, policy, *, full=False, repair_limit=50):
         kind, identity, parent = row.get('kind'), row.get('id', ''), row.get('parent')
         if kind == 'pr' and identity.isdigit():
             direct.add(int(identity))
-        elif kind in {'issue_comments', 'review_comments', 'review_threads', 'reviews', 'files'}:
+        elif kind == 'issue_comments':
             if not isinstance(parent, str) or not parent.isdigit():
                 # A retired row without its parent cannot be silently omitted.
                 boundary, heads = seed(service)
@@ -113,7 +114,7 @@ def discover(service, checkpoint, policy, *, full=False, repair_limit=50):
                 args = json.loads(encoded)
             except ValueError:
                 raise Unavailable('invalid_change_collection') from None
-            if operation in {'pr', 'issue_comments', 'review_comments', 'review_threads', 'reviews', 'files'}:
+            if operation in {'pr', 'issue_comments'}:
                 if str(args.get('number', '')).isdigit():
                     direct.add(int(args['number']))
             elif operation == 'statuses':
