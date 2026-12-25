@@ -1,10 +1,14 @@
 """Readiness adapter coherence and invalidation regressions."""
 
 import copy
+import io
+import json
+import time
 import unittest
-from unittest.mock import Mock
+import urllib.parse
+from unittest.mock import Mock, patch
 
-from shared import Evidence, Unavailable, affects
+from shared import Evidence, State, Unavailable, affects
 
 HEADER = dict(number=7, state='OPEN', isDraft=False, headRefOid='a'*40, headRefName='math',
               baseRefName='main', baseRefOid='b'*40, author={'login': 'peer'}, labels=[],
@@ -59,6 +63,162 @@ class EvidenceTests(unittest.TestCase):
         for row in [dict(kind='issue_comments', id='1'), dict(kind='issue_comments', id='1', parent=None)]:
             with self.assertRaisesRegex(Unavailable, 'change_parent_contract'):
                 affects(row, 7, 'a'*40)
+
+
+class MissingEvidenceTests(unittest.TestCase):
+    def read(self, missing=(), *, failing=None, fail_demand=False, bad_demand=None, token='client', budget=150,
+             state=None, **kwargs):
+        """Read PR 7 without the ``missing`` resources, over a transport that breaks at ``failing``.
+
+        Returns the reported reason (None for success), the reads and the repair requests,
+        each in order, and the number of HTTP requests.
+        """
+        data = dict(pr=HEADER, issue_comments=[], statuses=[],
+                    refs=[{'ref': 'refs/heads/main', 'object': {'sha': 'b'*40}}])
+        reads, demands = [], []
+
+        def urlopen(request, timeout):
+            query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(request.full_url).query))
+            operation, observing = query['operation'], request.has_header('X-tauceti-observe-only')
+            (reads if observing else demands).append(operation)
+            if operation == failing and observing is not fail_demand:
+                raise OSError('down')
+            if operation == bad_demand and not observing:
+                return io.BytesIO(b'[]')  # Delivered, but not the object the client expects.
+            row = dict(version=1, repository='org/repo', operation=operation, revision=10)
+            row.update(dict(status='unavailable', complete=False) if operation in missing else
+                       dict(status='ok', complete=True, coverage='complete', data=data[operation]))
+            return io.BytesIO(json.dumps(row).encode())
+
+        reason = None
+        if state is None:
+            state = State('org/repo', token=token)
+            state.repair_budget = budget
+        with patch('urllib.request.urlopen', side_effect=urlopen) as http:
+            try:
+                Evidence('org/repo', state=state).read(7, **kwargs)
+            except Unavailable as error:
+                reason = error.reason
+        return reason, reads, demands, http.call_count
+
+    def test_missing_comments_and_statuses_are_requested_in_one_read(self):
+        self.assertEqual(self.read(['issue_comments', 'statuses']),
+                         ('coverage_issue_comments', ['pr', 'refs', 'issue_comments', 'statuses'],
+                          ['issue_comments', 'statuses'], 6))
+
+    def test_a_missing_header_also_requests_the_comments(self):
+        self.assertEqual(self.read(['pr', 'issue_comments']),
+                         ('coverage_pr', ['pr', 'issue_comments'], ['pr', 'issue_comments'], 4))
+
+    def test_one_missing_resource_keeps_its_reason_and_is_the_only_request(self):
+        for operation, reads in [('pr', ['pr', 'issue_comments']),
+                                 ('issue_comments', ['pr', 'refs', 'issue_comments', 'statuses']),
+                                 ('statuses', ['pr', 'refs', 'issue_comments', 'statuses'])]:
+            with self.subTest(operation=operation):
+                self.assertEqual(self.read([operation]),
+                                 ('coverage_' + operation, reads, [operation], len(reads) + 1))
+
+    def test_no_second_read_when_it_cannot_request_anything(self):
+        for missing, reads in [(['pr', 'issue_comments'], ['pr']),
+                               (['issue_comments', 'statuses'], ['pr', 'refs', 'issue_comments'])]:
+            with self.subTest(missing=missing):
+                self.assertEqual(self.read(missing, budget=1),
+                                 ('coverage_' + missing[0], reads, missing[:1], len(reads) + 1))
+                self.assertEqual(self.read(missing, token=''), ('coverage_' + missing[0], reads, [], len(reads)))
+
+    def test_a_read_that_needs_no_histories_does_not_request_them(self):
+        missing = ['issue_comments', 'statuses']
+        self.assertEqual(self.read(missing, preliminary=lambda pr: 'draft'), (None, ['pr'], [], 1))
+        self.assertEqual(self.read(missing, comments=False), (None, ['pr', 'refs'], [], 2))
+        self.assertEqual(self.read(['pr', *missing], comments=False), ('coverage_pr', ['pr'], ['pr'], 2))
+
+    def test_a_transport_failure_is_reported_and_ends_the_reads(self):
+        everything = ['pr', 'issue_comments', 'statuses']
+        self.assertEqual(self.read(everything, failing='pr'), ('transport_OSError', ['pr'], [], 1))
+        self.assertEqual(self.read(everything[1:], failing='issue_comments'),
+                         ('transport_OSError', ['pr', 'refs', 'issue_comments'], [], 3))
+        # On the second read too, so that the batch waits out the hold and checks the PR again.
+        self.assertEqual(self.read(everything, failing='issue_comments'),
+                         ('transport_OSError', ['pr', 'issue_comments'], ['pr'], 3))
+        self.assertEqual(self.read(everything[1:], failing='statuses'),
+                         ('transport_OSError', ['pr', 'refs', 'issue_comments', 'statuses'], ['issue_comments'], 5))
+        # The hold set by a failed repair request stops the second read before it is sent.
+        self.assertEqual(self.read(everything, failing='pr', fail_demand=True),
+                         ('transport_OSError', ['pr'], ['pr'], 2))
+
+    def test_a_repair_request_lost_in_transport_is_reported_whichever_resource_it_was_for(self):
+        everything = ['pr', 'issue_comments', 'statuses']
+        self.assertEqual(self.read(everything, failing='issue_comments', fail_demand=True),
+                         ('transport_OSError', ['pr', 'issue_comments'], ['pr', 'issue_comments'], 4))
+        self.assertEqual(self.read(['issue_comments', 'statuses'], failing='statuses', fail_demand=True),
+                         ('transport_OSError', ['pr', 'refs', 'issue_comments', 'statuses'],
+                          ['issue_comments', 'statuses'], 6))
+        self.assertEqual(self.read(['statuses'], failing='statuses', fail_demand=True),
+                         ('transport_OSError', ['pr', 'refs', 'issue_comments', 'statuses'], ['statuses'], 5))
+        self.assertEqual(self.read(['pr'], failing='pr', fail_demand=True, comments=False),
+                         ('transport_OSError', ['pr'], ['pr'], 2))
+
+    def test_a_repair_request_lost_in_transport_is_sent_again_after_the_hold(self):
+        everything, state = ['pr', 'issue_comments', 'statuses'], State('org/repo', token='client')
+        self.assertEqual(self.read(everything, failing='pr', fail_demand=True, state=state),
+                         ('transport_OSError', ['pr'], ['pr'], 2))
+        state.transport_hold = 0  # The batch waits out the hold and checks the PR again.
+        self.assertEqual(self.read(everything, state=state),
+                         ('coverage_pr', ['pr', 'issue_comments'], ['pr', 'issue_comments'], 4))
+        self.assertEqual(state.stats['repair_demands'], 2)
+
+    def test_a_repair_request_lost_twice_is_not_sent_a_third_time(self):
+        everything, state = ['pr', 'issue_comments', 'statuses'], State('org/repo', token='client')
+        lost = dict(failing='pr', fail_demand=True, state=state)
+        self.assertEqual(self.read(everything, **lost), ('transport_OSError', ['pr'], ['pr'], 2))
+        state.transport_hold = 0
+        # The second loss is not raised; the paired read meets the hold that it set.
+        self.assertEqual(self.read(everything, **lost), ('transport_hold', ['pr'], ['pr'], 2))
+        state.transport_hold = 0
+        self.assertEqual(self.read(everything, **lost),
+                         ('coverage_pr', ['pr', 'issue_comments'], ['issue_comments'], 3))
+        self.assertEqual(state.stats['repair_demands'], 2)
+
+    def test_a_repair_request_refused_by_the_hold_does_not_use_up_the_retry(self):
+        everything, state = ['pr', 'issue_comments', 'statuses'], State('org/repo', token='client')
+        for _ in range(3):  # Another worker's failure set the hold after this worker's read.
+            state.transport_hold = time.monotonic() + 30
+            with patch('urllib.request.urlopen') as http, self.assertRaises(Unavailable) as raised:
+                state._demand('pr', dict(number=7))
+            self.assertEqual((raised.exception.reason, http.call_count), ('transport_hold', 0))
+        state.transport_hold = 0
+        self.assertEqual(self.read(everything, state=state),
+                         ('coverage_pr', ['pr', 'issue_comments'], ['pr', 'issue_comments'], 4))
+
+    def test_repair_requests_stop_after_eight_are_lost_in_a_row(self):
+        state = State('org/repo', token='client')
+
+        def lose(numbers):
+            for number in numbers:
+                state.transport_hold = 0
+                with patch('urllib.request.urlopen', side_effect=OSError('down')), self.assertRaises(Unavailable):
+                    state._demand('pr', dict(number=number))
+
+        lose(range(100, 107))
+        state.transport_hold = 0
+        self.assertEqual(self.read(['statuses'], state=state)[2], ['statuses'])  # One success resets the count.
+        lose(range(200, 207))
+        self.assertTrue(state.can_demand)
+        lose([207])
+        state.transport_hold = 0
+        self.assertFalse(state.can_demand)
+        with patch('urllib.request.urlopen') as http:
+            state._demand('pr', dict(number=300))
+        self.assertEqual(http.call_count, 0)
+        # Reads go on; the PR waits for the next batch.
+        self.assertEqual(self.read(['pr', 'issue_comments', 'statuses'], state=state), ('coverage_pr', ['pr'], [], 1))
+
+    def test_a_repair_request_that_was_answered_badly_is_not_sent_again(self):
+        everything, state = ['pr', 'issue_comments', 'statuses'], State('org/repo', token='client')
+        first = self.read(everything, bad_demand='pr', state=state)
+        self.assertEqual(first, ('coverage_pr', ['pr', 'issue_comments'], ['pr', 'issue_comments'], 4))
+        self.assertEqual(self.read(everything, state=state), ('coverage_pr', ['pr', 'issue_comments'], [], 2))
+        self.assertEqual(state.stats['repair_demands'], 2)
 
 
 if __name__ == '__main__':
