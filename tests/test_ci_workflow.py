@@ -686,6 +686,22 @@ class PickerJobKindTests(unittest.TestCase):
                                           "github.event.action": "tauceti-main-integration"})[0], "main-integration")
 
 
+class MaintenanceRunnerTests(unittest.TestCase):
+    """A maintenance build waits on the priority class while priority routing is on."""
+
+    PRIORITY = re.compile(r"vars\.FLEET_PRIORITY_LABEL != '' && format\('(\{\{.*?\}\})', "
+                          r"toJSON\(fromJSON\(inputs\.fleet_pr_runner\)\.group\)\) \|\| inputs\.fleet_pr_runner")
+
+    def test_the_maintenance_target_is_the_pickers_priority_target(self):
+        from tauceti_tools.assets.scripts.fleet_runner import PRIORITY_LABELS
+        runs_on = yaml.safe_load(WORKFLOW.read_text())["jobs"]["sandboxed-build"]["runs-on"]
+        match = self.PRIORITY.search(runs_on)
+        self.assertIsNotNone(match, "maintenance builds no longer switch to the priority class")
+        # GitHub's format(): doubled braces are literal, {0} is the caller's group as JSON.
+        rendered = match[1].replace("{{", "{").replace("}}", "}").replace("{0}", json.dumps("TauCetiFleet"))
+        self.assertEqual(json.loads(rendered), {"group": "TauCetiFleet", "labels": PRIORITY_LABELS})
+
+
 # Each runner setup step's id, and the name the classifier gives it when it fails.
 SETUP_STEPS = {
     "head_checkout": "candidate head checkout",

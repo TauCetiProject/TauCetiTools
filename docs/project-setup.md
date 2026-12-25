@@ -848,7 +848,9 @@ like any other PR build. Every Fleet PR runner offers the class, and while prior
 updated hosts register freed slots as runners that offer only it, so no ordinary build can take
 them (TauCetiFleet `services/ci-broker/README.md`, "Priority PR builds"). Waiting priority builds
 count toward `pr_queue_limit`, so ordinary builds spill to later tiers sooner. A label added
-after a build was queued takes effect at the PR's next build.
+after a build was queued takes effect at the PR's next build. Maintenance builds (bot Mathlib bumps and
+lint repairs) skip the picker; while the variable is set they target the priority class too,
+since a priority wave otherwise holds every freed slot and they would wait until it ends.
 
 ### Runtime Namespace controls
 
