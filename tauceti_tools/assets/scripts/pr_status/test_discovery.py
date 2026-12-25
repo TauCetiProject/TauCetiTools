@@ -97,6 +97,32 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(discovery.discover(state, checkpoint, 'pin', repair_limit=0), ([8, 9], [7]))
 
 
+    def test_reasons_name_why_each_pr_was_queued(self):
+        state, checkpoint = Mock(), self.checkpoint()
+        checkpoint['shared_discovery']['heads'].update({'9': 'c'*40, '10': 'd'*40})
+        checkpoint['decisions'] = {'9': {'valid_until': 0}}
+        state.changes.return_value = 11, [dict(kind='reviews', id='5', parent='8')]
+        reasons = {}
+        discovery.discover(state, checkpoint, 'pin', repair_limit=1, reasons=reasons)
+        self.assertEqual(reasons, {8: 'own', 9: 'expiry', 7: 'rotation'})
+        state.changes.return_value = 12, [dict(kind='refs', id='refs/heads/main'),
+                                         dict(kind='reviews', id='6', parent='8')]
+        reasons = {}
+        discovery.discover(state, checkpoint, 'pin', repair_limit=1, reasons=reasons)
+        self.assertEqual(reasons, {8: 'own', 7: 'main', 9: 'main', 10: 'main'})
+
+    def test_reasons_tell_a_policy_change_from_a_reseed(self):
+        state, checkpoint = Mock(), self.checkpoint()
+        state.changes.return_value = 11, []
+        state._get.return_value = dict(revision=20)
+        state.query.return_value = dict(data=[dict(number=7, headRefOid='a'*40)])
+        reasons = {}
+        discovery.discover(state, checkpoint, 'new-pin', repair_limit=0, reasons=reasons)
+        self.assertEqual(set(reasons.values()), {'policy'})
+        reasons = {}
+        discovery.discover(state, {}, 'new-pin', repair_limit=0, reasons=reasons)
+        self.assertEqual(reasons, {7: 'reseed'})
+
     def test_retained_numbers_absent_from_a_complete_inventory_are_stale(self):
         state, checkpoint = Mock(), self.checkpoint()
         # 802 is an issue and 900 a closed PR; 9 is open but missing from the heads.
