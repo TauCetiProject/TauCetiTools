@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Regression coverage for the cheap library source policy."""
 
+import contextlib
+import io
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
+import check_source_options as source_options
 from check_source_options import forbidden_tokens
 
 
@@ -417,6 +422,158 @@ class SourceOptionsTests(unittest.TestCase):
             result = subprocess.run([sys.executable, str(checker), str(root / "missing")],
                                     capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
+
+    def library(self, files, rejected=()):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        library = Path(directory.name) / "TauCeti"
+        library.mkdir()
+        for i in range(files):
+            (library / f"M{i:05}.lean").write_text(
+                "\nset_option hygiene false\n#eval 1\n" if i in rejected else "module\n")
+        return library
+
+    def check(self, *paths, processes, **options):
+        checker = Path(__file__).with_name("check_source_options.py")
+        return subprocess.run([sys.executable, str(checker), *map(str, paths)], capture_output=True,
+                              text=True, env={**os.environ, "LEAN_NUM_THREADS": processes}, **options)
+
+    def locations(self, output):
+        return [line.split(": ")[0].rsplit("/", 1)[1] for line in output.splitlines()]
+
+    def test_report_is_complete_and_ordered_for_any_process_count(self):
+        library = self.library(2003, (0, 700, 1400, 2002))
+        one = self.check(library, processes="1")
+        self.assertEqual((one.returncode, one.stderr), (1, ""))
+        self.assertEqual(self.locations(one.stdout),
+                         [f"M{i:05}.lean:{line}" for i in (0, 700, 1400, 2002) for line in (2, 3)])
+        for processes in ("2", "3", "4", "50"):
+            with self.subTest(processes=processes):
+                result = self.check(library, processes=processes)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (1, one.stdout, ""))
+
+    def test_rejection_in_any_one_part_fails_the_check(self):
+        for i in (0, 600, 1100, 1999):
+            with self.subTest(i=i):
+                result = self.check(self.library(2000, (i,)), processes="4")
+                self.assertEqual((result.returncode, self.locations(result.stdout)),
+                                 (1, [f"M{i:05}.lean:2", f"M{i:05}.lean:3"]))
+        self.assertEqual(self.check(self.library(2000), processes="4").returncode, 0)
+
+    def test_unreadable_source_stops_the_check_after_the_findings_before_it(self):
+        library = self.library(2000, (0, 600, 1999))
+        (library / "M01200.lean").unlink()
+        (library / "M01200.lean").symlink_to("missing")
+        one, four = (self.check(library, processes=processes) for processes in ("1", "4"))
+        self.assertEqual((one.returncode, one.stderr), (2, ""))
+        self.assertEqual(one.stdout.count("forbidden library source"), 4)
+        self.assertEqual((four.returncode, four.stdout, four.stderr), (2, one.stdout, ""))
+
+    def test_parts_without_a_working_process_are_checked_here(self):
+        library = self.library(1500, (0, 700, 1400))
+        paths = sorted(library.rglob("*.lean"))
+        popen = subprocess.Popen
+
+        def killed(command, **options):
+            return popen([sys.executable, "-c", "import os; print('partial', flush=True); os.kill(os.getpid(), 9)"],
+                         **options)
+        for name, replacement in (("not started", OSError("no process")), ("killed", killed)):
+            output = io.StringIO()
+            with self.subTest(name), patch.dict(os.environ, {"LEAN_NUM_THREADS": "3"}), \
+                    patch.object(subprocess, "Popen", side_effect=replacement) as started, \
+                    contextlib.redirect_stdout(output):
+                self.assertTrue(source_options.check_parts(paths))
+            self.assertEqual(started.call_count, 2)
+            self.assertEqual(self.locations(output.getvalue()),
+                             [f"M{i:05}.lean:{line}" for i in (0, 700, 1400) for line in (2, 3)])
+
+    def test_undecodable_source_in_any_part_gives_the_same_report(self):
+        for i in (100, 700, 1999):
+            library = self.library(2000, (0, 600, 1200, 1998))
+            (library / f"M{i:05}.lean").write_bytes(b"\xff")
+            one, four = (self.check(library, processes=processes) for processes in ("1", "4"))
+            with self.subTest(i=i):
+                self.assertIn("UnicodeDecodeError", one.stderr)
+                self.assertIn("UnicodeDecodeError", four.stderr)
+                self.assertEqual((four.returncode, four.stdout), (one.returncode, one.stdout))
+
+    def test_one_killed_process_among_working_ones(self):
+        library = self.library(2000, (0, 600, 1100, 1999))
+        popen = subprocess.Popen
+        started = []
+
+        def second_is_killed(command, **options):
+            started.append(command)
+            if len(started) == 2:
+                command = [sys.executable, "-c", "import os; print('partial', flush=True); os.kill(os.getpid(), 9)"]
+            return popen(command, **options)
+        output = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", write_through=True)
+        with patch.dict(os.environ, {"LEAN_NUM_THREADS": "4"}), contextlib.redirect_stdout(output), \
+                patch.object(subprocess, "Popen", side_effect=second_is_killed):
+            self.assertTrue(source_options.check_parts(sorted(library.rglob("*.lean"))))
+        self.assertEqual(len(started), 3)
+        self.assertEqual(output.buffer.getvalue().decode(), self.check(library, processes="1").stdout)
+
+    def test_a_part_stops_when_the_process_that_started_it_is_gone(self):
+        library = self.library(2)
+        listed = b"\0".join(os.fsencode(library / f"M{i:05}.lean") for i in range(2))
+        with patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(listed))), \
+                patch.object(os, "getppid", side_effect=[10, 10, 1]):
+            files = source_options.listed_files()
+            self.assertEqual(next(files).name, "M00000.lean")
+            with self.assertRaises(SystemExit) as stop:
+                next(files)
+            self.assertEqual(stop.exception.code, 2)
+
+    def test_small_libraries_start_no_process(self):
+        library = self.library(2 * source_options.PART_MINIMUM - 1)
+        self.assertEqual(source_options.PART_MINIMUM, 500)
+        with patch.dict(os.environ, {"LEAN_NUM_THREADS": "8"}), patch.object(subprocess, "Popen") as started:
+            self.assertFalse(source_options.check_parts(sorted(library.rglob("*.lean"))))
+        started.assert_not_called()
+
+    def test_other_processes_are_stopped_when_the_check_stops_early(self):
+        library = self.library(1500)
+        (library / "M00000.lean").write_bytes(b"\xff")
+        paths = sorted(library.rglob("*.lean"))
+        started = []
+        popen = subprocess.Popen
+
+        def slow(command, **options):
+            started.append(popen([sys.executable, "-c", "import time; time.sleep(60)"], **options))
+            return started[-1]
+        begin = time.monotonic()
+        with patch.dict(os.environ, {"LEAN_NUM_THREADS": "3"}), \
+                patch.object(subprocess, "Popen", side_effect=slow), self.assertRaises(UnicodeDecodeError):
+            source_options.check_parts(paths)
+        self.assertLess(time.monotonic() - begin, 30)
+        self.assertEqual([process.returncode for process in started], [-9, -9])
+
+    def test_stdin0_checks_exactly_the_listed_files(self):
+        library = self.library(3, (0, 1))
+        checker = Path(__file__).with_name("check_source_options.py")
+        for listed, expected in ((["M00001.lean", "M00002.lean"], source_options.REJECTED), (["M00002.lean"], 0), ([], 0)):
+            result = subprocess.run([sys.executable, str(checker), "--stdin0"], capture_output=True,
+                                    input=b"\0".join(os.fsencode(library / name) for name in listed))
+            self.assertEqual(result.returncode, expected)
+        self.assertEqual(self.check(library, "--stdin0", processes="1").returncode, 2)
+        self.assertEqual(self.check(processes="1").returncode, 2)
+
+    def test_process_count_follows_lean_num_threads(self):
+        for value, expected in (("1", 1), ("3", 3), (" 3 ", 3), ("40", 40), ("", 16), ("0", 16), ("-2", 16),
+                                ("two", 16), (None, 16)):
+            environment = {} if value is None else {"LEAN_NUM_THREADS": value}
+            with self.subTest(value=value), patch.dict(os.environ, environment), \
+                    patch.object(os, "sched_getaffinity", create=True, return_value=range(64)):
+                if value is None:
+                    os.environ.pop("LEAN_NUM_THREADS", None)
+                self.assertEqual(source_options.process_count(), expected)
+        for error in (AttributeError, OSError):
+            for cores, expected in ((8, 8), (64, 16), (None, 1)):
+                with self.subTest(error=error, cores=cores), patch.dict(os.environ, {"LEAN_NUM_THREADS": ""}), \
+                        patch.object(os, "sched_getaffinity", create=True, side_effect=error), \
+                        patch.object(os, "cpu_count", return_value=cores):
+                    self.assertEqual(source_options.process_count(), expected)
 
 
 if __name__ == "__main__":
