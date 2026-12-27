@@ -181,19 +181,25 @@ test('persistent unclassified publication faults remain finite across external w
 });
 
 test('four active full batches remain excluded after lease expiry and renew only matching tokens',async()=>{
- const f=await fixture(),gate=deferred(),ready=deferred(),clock=Date.now;let offset=0;try{
+ const f=await fixture(),gate=deferred(),ready=deferred(),clock=Date.now;try{
   await seed(f,400,'issue_comments');
+  // Expire only the original leases. Publishing 400 results on Neon can
+  // outlast the replacement lease and make that job eligible for refill.
+  let now=clock();Date.now=()=>now;
   await f.store.exec("UPDATE jobs SET lane=CASE WHEN CAST(json_extract(query,'$.args.number') AS INTEGER)<200 THEN 'requested' WHEN CAST(json_extract(query,'$.args.number') AS INTEGER)<300 THEN 'active' WHEN CAST(json_extract(query,'$.args.number') AS INTEGER)<400 THEN 'verification' ELSE 'archive' END");
   let calls=0;f.env.INSTALLATIONS={idFromName:id=>id,get:()=>({fetch:async(_url,init)=>{
-   const input=JSON.parse(init.body);assert.equal(input.jobs.length,100);if(++calls===4)ready.resolve();await gate.promise;
+   calls++;
+   const input=JSON.parse(init.body);assert.equal(input.jobs.length,100);if(calls===4)ready.resolve();await gate.promise;
    return Response.json({results:input.jobs.map(()=>({api:'graphql',data:[]}))});
   }})};
   await bounded(f.state.runAlarm(),'full batch claiming did not finish');await bounded(ready.promise,'four full upstream groups were not launched');
   assert.equal(f.state.repairCoordinator.owned.size,400);
-  Date.now=()=>clock()+offset;offset=70000;
+  now+=70000;
+  assert.ok([...f.state.repairCoordinator.owned.values()].every(job=>job.lease_until<=now),'all original leases have expired');
   await f.state.enqueue(query(999),5);
   assert.equal(JSON.parse((await f.state.nextJob()).query).args.number,999,'exclusion applies before the candidate limit');
-  const replacementUntil=Date.now()+300000;
+  // Inside the 30s renewal window, only the token mismatch protects it.
+  const replacementUntil=Date.now()+15000;
   await f.store.exec('UPDATE jobs SET lease_id=?,lease_until=? WHERE key=?','replacement',replacementUntil,key(100,'issue_comments'));
   let renewalStatements=0;
   await f.state.atomic(async state=>{
@@ -205,10 +211,15 @@ test('four active full batches remain excluded after lease expiry and renew only
   assert.equal((await f.store.exec('SELECT lease_until FROM jobs WHERE key=?',key(100,'issue_comments'))).one().lease_until,replacementUntil);
   const before=calls;await f.state.runAlarm();assert.equal(calls,before,'full slots do not duplicate an expired local fetch');
   // Keep this case focused on the held groups; its unrelated work was only peeked.
-  await f.store.exec('DELETE FROM jobs WHERE key=?',key(999));offset=0;gate.resolve();await drainRepairs(f.state);
+  await f.store.exec('DELETE FROM jobs WHERE key=?',key(999));gate.resolve();await drainRepairs(f.state);
   assert.equal(calls,4);assert.equal((await f.store.exec("SELECT COUNT(*) n FROM collections WHERE operation='issue_comments' AND complete=1")).one().n,399);
-  assert.equal((await f.store.exec('SELECT lease_id FROM jobs WHERE key=?',key(100,'issue_comments'))).one().lease_id,'replacement');
- }finally{offset=0;Date.now=clock;gate.resolve();await drainRepairs(f.state);await f.close();}
+  const replacement=(await f.store.exec('SELECT lease_id,lease_until,(SELECT COUNT(*) FROM collections WHERE key=jobs.key AND complete=1) AS published FROM jobs WHERE key=?',key(100,'issue_comments'))).one();
+  assert.equal(replacement.lease_id,'replacement');assert.equal(replacement.lease_until,replacementUntil);
+  assert.equal(replacement.published,0,'the old owner cannot publish the replaced job');
+ }finally{
+  Date.now=clock;gate.resolve();
+  try{await drainRepairs(f.state);}finally{await f.close();}
+ }
 });
 
 test('a committed member can run its new generation while siblings remain active, without old cleanup clearing its token',async()=>{
