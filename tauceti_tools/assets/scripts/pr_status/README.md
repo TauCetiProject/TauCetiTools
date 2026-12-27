@@ -127,6 +127,30 @@ the whole open queue, `merge-conflict` goes on a PR that has stopped merging and
 comes off when it merges again, and the author is told once per episode. The label
 is provisioned on first use, like the status labels.
 
+On TauCeti the same job also checks for imports made stale by moves or deletions
+on `main`. After reconciling labels, it takes a rotating window of at most 128
+mergeable PRs against `main`, skipping drafts, held and queued PRs. Each run checks one
+window, so a busy queue can take several runs to cover. The advisory comment
+lists up to five missing modules and carries a marker for the full PR head.
+The bot checks its own comments and rechecks the head, base and labels before
+posting. This check never changes labels or approval. Only the serialized
+`merge-conflicts.yml` workflow on main posts import notices. Local runs and
+`--dry-run` only log import findings.
+
+[`stale_imports.py`](stale_imports.py) reads GitHub's test merge refs in a temporary
+bare repository without the App token. It checks both parents, fetches only the
+changed Lean blobs and reads simple header imports. A warning requires the source
+on the PR head and its absence on both main and the merged tree. A new module
+added by the PR, a compatibility shim or a typo alone therefore cannot trigger it.
+This is best effort. Missing or stale merge refs, large changes (over 32 sources),
+files over 256 KiB and work beyond the 512-blob or three-minute scan budget may
+be skipped. Quoted import names are skipped without hiding later simple imports.
+The Linux runner limits each Git pack to 32 MiB. Source blobs are fetched in
+groups of up to 128. A sweep can split failed groups seven times in total (at
+most 14 extra fetches) to isolate an oversized file. Each group is checked
+before fetching the next, so a timeout preserves completed findings. The
+queue's insertion checks and CI still apply.
+
 Two properties are why this is a couple of hundred lines rather than a package.
 
 **The label is orthogonal to the status labels.** It is deliberately *not* part of
