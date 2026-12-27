@@ -259,11 +259,13 @@ def dot_notation(root, selected, modules):
         "--context-cache",
         root / ".lake/dot-notation-context/context.json",
     ]
-    with scratch("local-dot-notation-") as directory:
-        if selected["mode"] == "scoped" or deletions_only(selected):
-            extract_tree(root, selected["merge_base"], library, directory)
-            args += ["--only-modules", modules, "--base-source-root", directory / library]
-        run("lint-dot-notation.py", *args)
+    if selected["mode"] == "scoped" or deletions_only(selected):
+        merge = selected["merge_base"]
+        # The lint reads base blobs without fetching. In a partial clone this diff, which needs both
+        # versions of each changed file, makes Git fetch them first.
+        git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", merge, "--", library)
+        args += ["--only-modules", modules, "--base-source-git", root, "--base-source-commit", merge]
+    run("lint-dot-notation.py", *args)
 
 
 def shims(root, selected, policy):

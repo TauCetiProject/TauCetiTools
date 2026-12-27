@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import pathlib
+import random
 import shutil
 import subprocess
 import sys
@@ -786,6 +787,252 @@ class BoundedMemoryTests(unittest.TestCase):
         self.assertEqual(read.count(source / "Use3.lean"), 2)
         self.assertEqual(read.count(source / "Use0.lean"), 1)
         self.assertEqual(read.count(base / "Use0.lean"), 1)
+
+
+class SharedFilesTests(unittest.TestCase):
+    """A scoped lint of a checkout against its own merge base in Git, as the local checks run it.
+
+    The oracle is the same lint with the complete base tree in a directory.
+    """
+
+    TYPE = "namespace TauCeti\nstructure {0} where\n  x : Nat\nend TauCeti\n"
+    USE = "namespace TauCeti.{0}\ndef misplaced (x : {0}) := x\nend TauCeti.{0}\n"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = pathlib.Path(directory.name)
+        self.mathlib = self.root / "Mathlib"
+        self.mathlib.mkdir()
+        (self.mathlib / "Names.lean").write_text("".join(f"namespace T{i}\nend T{i}\n" for i in range(6)))
+        (self.root / "baseline.txt").write_text("")
+        self.repo = self.root / "repo"
+        self.source = self.repo / "TauCeti"
+        self.source.mkdir(parents=True)
+        self.git("init", "-q")
+
+    def git(self, *args, repo=None):
+        return subprocess.run(["git", "-C", str(repo or self.repo), "-c", "user.name=CI", "-c",
+                               "user.email=ci@example.invalid", "-c", "protocol.file.allow=always", *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, **files):
+        """Commit `files` (module name to text) and keep a complete copy of that tree as the oracle's base."""
+        for name, text in files.items():
+            (self.source / f"{name}.lean").write_text(text)
+        self.git("add", "--all")
+        self.git("commit", "-qm", "base")
+        self.base = self.git("rev-parse", "HEAD")
+        shutil.rmtree(self.root / "base", ignore_errors=True)
+        shutil.copytree(self.source, self.root / "base/TauCeti", symlinks=True)
+
+    def lint(self, *base, modules=(), source=None, cache=()):
+        (self.root / "modules.txt").write_text("".join(f"TauCeti.{name}\n" for name in modules))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = lint.main(["--mathlib-root", str(self.mathlib), "--source-root", str(source or self.source),
+                              "--baseline", str(self.root / "baseline.txt"), *cache,
+                              "--only-modules", str(self.root / "modules.txt"), *base])
+        return code, output.getvalue()
+
+    def against_git(self, repo=None, **options):
+        return self.lint("--base-source-git", str(repo or self.repo), "--base-source-commit", self.base, **options)
+
+    def assert_agrees(self, **options):
+        result = self.against_git(**options)
+        self.assertEqual(result, self.lint("--base-source-root", str(self.root / "base/TauCeti"), **options))
+        return result
+
+    def test_random_changes_agree_with_a_complete_base_tree(self):
+        choose = random.Random(1)
+        seen = set()
+
+        def text():
+            kind = choose.choice(("type", "use", "plain"))
+            i = choose.randrange(6)
+            return {"type": self.TYPE, "use": self.USE}.get(kind, "def d{0} := {0}\n").format(f"T{i}")
+        for trial in range(60):
+            shutil.rmtree(self.source)
+            self.source.mkdir()
+            self.commit(**{f"M{i}": text() for i in range(8)}, Marker=f"-- {trial}\n")
+            for _ in range(choose.randrange(4)):
+                files = sorted(self.source.glob("*.lean"))
+                path = choose.choice(files)
+                action = choose.choice(("edit", "delete", "rename", "add", "copy", "swap"))
+                if action == "edit":
+                    path.write_text(text())
+                elif action == "delete" and len(files) > 1:
+                    path.unlink()
+                elif action == "rename":
+                    path.rename(self.source / f"R{choose.randrange(99)}.lean")
+                elif action == "add":
+                    (self.source / f"N{choose.randrange(99)}.lean").write_text(text())
+                elif action == "copy":
+                    shutil.copy(path, self.source / f"C{choose.randrange(99)}.lean")
+                elif action == "swap":
+                    other = choose.choice(files)
+                    one, two = path.read_text(), other.read_text()
+                    path.write_text(two)
+                    other.write_text(one)
+            old = {path.name: path.read_text() for path in (self.root / "base/TauCeti").glob("*.lean")}
+            changed = [path.stem for path in sorted(self.source.glob("*.lean"))
+                       if old.get(path.name) != path.read_text()]
+            if trial % 3:  # the branch is ahead of its merge base, with or without edits on top
+                self.git("add", "--all")
+                self.git("commit", "-q", "--allow-empty", "-m", "branch")
+            code, output = self.assert_agrees(modules=changed)
+            if trial % 2:
+                for state in ("cold", "warm"):
+                    with self.subTest(trial=trial, state=state):
+                        cached = self.against_git(modules=changed, cache=("--context-cache", str(self.root / "c.json")))
+                        self.assertEqual(cached[0], code)
+                        self.assertEqual([line for line in cached[1].splitlines() if "parsed context" not in line],
+                                         output.splitlines())
+            seen.add((code, "checking every file" in output))
+        self.assertEqual(seen, {(0, False), (0, True), (1, False), (1, True)})
+
+    def test_edits_git_does_not_report_still_change_ownership(self):
+        def ignored(flag):
+            self.git("update-index", flag, "TauCeti/Types.lean")
+            (self.source / "Types.lean").write_text("module\n")
+
+        def nested():
+            (self.source / "Sub").mkdir()
+            self.git("init", "-q", repo=self.source / "Sub")
+            (self.source / "Sub/New.lean").write_text(self.TYPE.format("T1"))
+        for name, hide in (("assume-unchanged", lambda: ignored("--assume-unchanged")),
+                           ("skip-worktree", lambda: ignored("--skip-worktree")), ("nested repository", nested)):
+            with self.subTest(name):
+                shutil.rmtree(self.repo)
+                self.source.mkdir(parents=True)
+                self.git("init", "-q")
+                self.commit(Types=self.TYPE.format("T0"), Use=self.USE.format("T0"), Other=self.USE.format("T0"))
+                hide()
+                self.assertEqual(self.git("diff", "--name-only", self.base), "")
+                self.assertIn("checking every file", self.assert_agrees()[1])
+
+    def test_a_base_with_links_or_attributes_checks_every_file(self):
+        for name in ("link", "attributes"):
+            with self.subTest(name):
+                shutil.rmtree(self.repo)
+                self.source.mkdir(parents=True)
+                self.git("init", "-q")
+                target = self.source / "types.txt"
+                target.write_text(self.TYPE.format("T0"))
+                if name == "link":
+                    (self.source / "Types.lean").symlink_to("types.txt")
+                else:
+                    (self.repo / ".gitattributes").write_text("*.txt text\n")
+                    (self.source / "Types.lean").write_text(target.read_text())
+                self.commit(Use=self.USE.format("T0"))
+                self.assertIn("no merge-base sources", self.against_git()[1])
+                (target if name == "link" else self.source / "Types.lean").write_text("module\n")
+                code, output = self.against_git()
+                self.assertEqual(code, 1)
+                self.assertIn("checking every file", output)
+
+    def test_unusual_names_and_contents(self):
+        crlf = self.TYPE.format("T0").replace("\n", "\r\n").encode()
+        for name, data in (("Crlf", crlf), ("Bad", b"\xff" + self.TYPE.format("T1").encode()),
+                           ("a b\u2028\nc \u03bb", self.TYPE.format("T2").encode()), ("Empty", b"")):
+            (self.source / f"{name}.lean").write_bytes(data)
+        self.commit(Use=self.USE.format("T3"), Same=self.TYPE.format("T0"))
+        self.assertNotIn("checking every file", self.assert_agrees()[1])
+        (self.source / "Crlf.lean").write_bytes(crlf.replace(b"\r", b""))  # other content, same ownership
+        self.assertNotIn("checking every file", self.assert_agrees(modules=["Crlf"])[1])
+        (self.source / "a b\u2028\nc \u03bb.lean").unlink()
+        self.assertIn("checking every file", self.assert_agrees()[1])
+        (self.source / "Bad.lean").write_bytes(b"\xfe")
+        self.assertIn("checking every file", self.assert_agrees()[1])
+
+    def test_only_files_with_new_content_are_read_twice_and_only_lost_content_from_git(self):
+        self.commit(**{f"M{i}": self.TYPE.format(f"T{i}") for i in range(4)})
+        (self.source / "M0.lean").write_text(self.TYPE.format("T0") + "-- edited\n")
+        (self.source / "M1.lean").rename(self.source / "Renamed.lean")
+        wanted, read = [], []
+        texts, read_bytes = lint._git_blob_texts, pathlib.Path.read_bytes
+
+        def recorded_blobs(checkout, command, blobs, *rest):
+            wanted.extend(path for path, _ in blobs)
+            return texts(checkout, command, blobs, *rest)
+
+        def recorded_read(path):
+            read.append(path.name)
+            return read_bytes(path)
+        cache = ("--context-cache", str(self.root / "context.json"))
+        with patch.object(lint, "_git_blob_texts", recorded_blobs), patch.object(pathlib.Path, "read_bytes", recorded_read):
+            code, output = self.against_git(modules=["M0", "Renamed"], cache=cache)
+        self.assertEqual(code, 0)
+        self.assertNotIn("checking every file", output)
+        self.assertEqual(wanted, ["TauCeti/M0.lean"])
+        self.assertEqual(sorted(name for name in read if name != "lean_source.py"),
+                         ["M0.lean", "M2.lean", "M3.lean", "Renamed.lean"])
+        self.assertIn(" 0 TauCeti new source contents", self.assert_agrees(modules=["M0", "Renamed"], cache=cache)[1])
+
+    def test_sha256_repository(self):
+        shutil.rmtree(self.repo / ".git")
+        self.git("init", "-q", "--object-format=sha256")
+        self.commit(Types=self.TYPE.format("T0"), Use=self.USE.format("T0"))
+        self.assertEqual(len(self.base), 64)
+        self.assertNotIn("checking every file", self.assert_agrees()[1])
+        (self.source / "Types.lean").unlink()
+        self.assertIn("alters which namespaces", self.assert_agrees()[1])
+
+    def test_sources_are_parsed_in_bounded_batches(self):
+        """Texts are handed over as they are read, whether the base has them or not."""
+        self.commit(**{f"M{i:02}": self.TYPE.format("T0") + f"-- {i}\n" for i in range(12)})
+        for i in range(6):
+            (self.source / f"M{i:02}.lean").write_text(self.TYPE.format("T0") + f"-- new {i}\n")
+        events = []
+        parallel, read_bytes = lint._parallel, pathlib.Path.read_bytes
+
+        def recorded_parse(function, chunks):
+            events.append(f"parse {sum(map(len, chunks))}")
+            return parallel(function, chunks)
+
+        def recorded_read(path):
+            events.append("read")
+            return read_bytes(path)
+        with patch.object(lint, "BATCH_BYTES", 1), patch.object(lint, "_parallel", recorded_parse), \
+                patch.object(pathlib.Path, "read_bytes", recorded_read):
+            blobs = lint.git_lean_blobs(self.repo, "TauCeti")
+            owned, base = lint.ownership_against_git(sorted(self.source.glob("*.lean")), self.repo, blobs)
+        self.assertEqual((owned, base), ({("TauCeti", "T0")}, {("TauCeti", "T0")}))
+        # The new files are only read, each shared one is parsed before the next is read, and then
+        # come the new files and the six from Git.
+        self.assertEqual(events, ["read"] * 6 + ["read", "parse 1"] * 6 + ["parse 1"] * 12)
+
+    def test_linked_worktree_and_nested_library_root(self):
+        self.commit(Types=self.TYPE.format("T0"), Use=self.USE.format("T0"))
+        worktree = self.root / "linked"
+        self.git("worktree", "add", "-q", "--detach", str(worktree))
+        self.assertTrue((worktree / ".git").is_file())
+        (worktree / "TauCeti/Types.lean").unlink()
+        code, output = self.against_git(repo=worktree, source=worktree / "TauCeti")
+        self.assertEqual((code, "checking every file" in output), (1, True))
+        deep = self.source / "Deep/Library"
+        deep.mkdir(parents=True)
+        (deep / "Types.lean").write_text(self.TYPE.format("T1"))
+        self.commit()
+        self.assertNotIn("checking every file", self.against_git(source=deep)[1])
+        (deep / "Types.lean").write_text("module\n")
+        self.assertIn("alters which namespaces", self.against_git(source=deep)[1])
+
+    def test_missing_objects_and_wrong_options_never_pass(self):
+        self.commit(Types=self.TYPE.format("T0"))
+        (self.source / "Types.lean").write_text("module\n")
+        blob = self.git("rev-parse", "HEAD:TauCeti/Types.lean")
+        (self.repo / ".git/objects" / blob[:2] / blob[2:]).unlink()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.against_git()[0], 2)
+            self.base = "0" * 40
+            self.assertEqual(self.against_git()[0], 2)
+            for wrong in (["--base-source-commit", "a" * 40],
+                          ["--base-source-git", str(self.repo), "--base-source-commit", "--help"],
+                          ["--base-source-git", str(self.repo), "--base-source-commit=-r"]):
+                with self.subTest(wrong), self.assertRaises(SystemExit) as stop:
+                    self.lint(*wrong)
+                self.assertEqual(stop.exception.code, 2)
 
 
 if __name__ == "__main__":

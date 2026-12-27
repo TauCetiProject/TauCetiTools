@@ -111,8 +111,7 @@ class LocalChecks(unittest.TestCase):
 
         def record(name, *args, **kwargs):
             if name == "lint-dot-notation.py":
-                base = Path(args[args.index("--base-source-root") + 1]) if "--base-source-root" in args else None
-                calls.append((args, base is not None and (base / "A.lean").is_file()))
+                calls.append(args)
 
         (self.root / "TauCeti/A.lean").write_text("module\n-- edited\n")
         with patch.object(checks, "run", side_effect=record), contextlib.redirect_stdout(io.StringIO()):
@@ -120,8 +119,9 @@ class LocalChecks(unittest.TestCase):
             (self.root / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")
             self.git("add", "lean-toolchain")
             self.assertEqual(checks.main(["dot-notation"]), 0)
-        (scoped, base_extracted), (full, _) = calls
-        self.assertTrue(base_extracted)
+        scoped, full = calls
+        self.assertEqual(scoped[scoped.index("--base-source-git") + 1], self.root)
+        self.assertEqual(scoped[scoped.index("--base-source-commit") + 1], self.base)
         self.assertEqual(scoped[scoped.index("--source-root") + 1], self.root / "TauCeti")
         self.assertEqual(Path(scoped[scoped.index("--only-modules") + 1]).name, "modules.txt")
         self.assertEqual(scoped[scoped.index("--baseline") + 1], checks.SCRIPTS / "lint-dot-notation-baseline.txt")
@@ -171,28 +171,75 @@ class LocalChecks(unittest.TestCase):
                     (directory / "base").mkdir()
         self.assertEqual(list(scratch_root.iterdir()), [])
 
-    def test_base_tree_streams_without_an_archive_and_failures_leave_nothing(self):
+    def test_shim_base_tree_streams_without_an_archive_and_failures_leave_nothing(self):
         scratch_root = self.root / "scratch"
         scratch_root.mkdir()
+        (self.root / "TauCeti/mathlib-shims.json").write_text("{}\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "registry")
+        selected = checks.scope(self.root, self.git("rev-parse", "HEAD"), "ordinary")
         (self.root / "TauCeti/A.lean").write_text("module\n-- edited\n")
         seen = []
 
         def record(name, *args, **kwargs):
-            base = Path(args[args.index("--base-source-root") + 1])
-            seen.append(sorted(p.name for p in base.parent.iterdir()))
-            self.assertEqual((base / "A.lean").read_text(), "module\n")
+            base = Path(args[args.index("--base-root") + 1])
+            seen.append(sorted(p.name for p in base.iterdir()))
+            self.assertEqual((base / "TauCeti/A.lean").read_text(), "module\n")
 
-        selected = checks.scope(self.root, self.base, "ordinary")
         with patch.object(tempfile, "tempdir", str(scratch_root)):
             with patch.object(checks, "run", side_effect=record):
-                checks.dot_notation(self.root, selected, self.root / "modules.txt")
-            self.assertEqual(seen, [["TauCeti"]])  # no base.tar beside the tree
-            with self.assertRaises(subprocess.CalledProcessError):
-                checks.dot_notation(self.root, dict(selected, merge_base="0" * 40), self.root / "modules.txt")
-            with patch.object(checks, "run", side_effect=subprocess.CalledProcessError(1, "lint")):
+                checks.shims(self.root, selected, "ordinary")
+            self.assertEqual(seen, [["TauCeti", "mathlib-shims.json"]])  # no base.tar beside the tree
+            with self.assertRaises(subprocess.CalledProcessError), checks.scratch("local-shims-") as directory:
+                checks.extract_tree(self.root, "0" * 40, "TauCeti", directory)
+            with patch.object(checks, "run", side_effect=subprocess.CalledProcessError(1, "check")):
                 with self.assertRaises(subprocess.CalledProcessError):
-                    checks.dot_notation(self.root, selected, self.root / "modules.txt")
+                    checks.shims(self.root, selected, "ordinary")
         self.assertEqual(list(scratch_root.iterdir()), [])
+
+    def test_dot_notation_in_a_partial_clone_fetches_only_the_deleted_source(self):
+        (self.root / "TauCeti/A.lean").write_text("namespace TauCeti\nstructure Foo where\nend TauCeti\n")
+        (self.root / "TauCeti/B.lean").write_text(
+            "namespace TauCeti.Foo\ndef misplaced (x : Foo) := x\nend TauCeti.Foo\n"
+        )
+        mathlib = self.root / ".lake/packages/mathlib/Mathlib"
+        mathlib.mkdir(parents=True)
+        (mathlib / "Foo.lean").write_text("namespace Foo\nend Foo\n")
+        self.git("add", "TauCeti")
+        self.git("commit", "-qm", "types")
+        self.git("config", "uploadpack.allowFilter", "true")
+        self.git("config", "uploadpack.allowAnySHA1InWant", "true")
+        base = self.git("rev-parse", "HEAD")
+        clone = self.root / "clone"
+        self.git("clone", "-q", "--no-checkout", "--filter=blob:none", self.root.as_uri(), str(clone))
+        # A checkout whose files came from elsewhere: Git holds none of their blobs.
+        self.git("-C", str(clone), "read-tree", "HEAD")
+        shutil.copytree(self.root / "TauCeti", clone / "TauCeti")
+        shutil.copy(self.root / "TauCeti.lean", clone)
+        shutil.copytree(self.root / ".lake", clone / ".lake")
+        self.git("-C", str(clone), "update-index", "--refresh")
+        (clone / ".git/info/exclude").write_text(".lake\n")
+
+        def missing():
+            return self.git("-C", str(clone), "rev-list", "--objects", "--missing=print", "HEAD").count("?")
+
+        before = missing()
+        (clone / "TauCeti/A.lean").unlink()
+        selected = checks.scope(clone, base, "ordinary")
+        modules = self.root / "modules.txt"
+        modules.write_text("")
+        with patch.object(checks, "run") as run:
+            checks.dot_notation(clone, selected, modules)
+        self.assertIn("--base-source-git", run.call_args.args)
+        self.assertEqual(before - missing(), 1)
+        result = subprocess.run(
+            [sys.executable, str(SCRIPTS / run.call_args.args[0]), *map(str, run.call_args.args[1:])],
+            capture_output=True,
+            text=True,
+        )
+        # The type is gone, so its use in the untouched file is reported.
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("TauCeti/B.lean:2:0: error", result.stdout)
 
     def terminated_child(self, body, scratch_root):
         """Run `body` under the local checks' signal handling, SIGTERM it once it reports ready."""
@@ -368,7 +415,7 @@ class LocalChecks(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs["env"]["LINT_CHANGED_ONLY"], "1")
             self.assertEqual(checks.main(["dot-notation"]), 0)
             self.assertIn("--only-modules", run.call_args.args)
-            self.assertIn("--base-source-root", run.call_args.args)
+            self.assertIn("--base-source-git", run.call_args.args)
 
             # A pin change alongside the rename restores whole-library lint.
             (self.root / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")

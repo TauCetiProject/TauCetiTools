@@ -1097,10 +1097,17 @@ def git_lean_source_stream(checkout: pathlib.Path, directory: str):
     Decides up front, from the tree listing alone, whether to return None; the iterator then
     reads the blobs from one ``git cat-file --batch``.
     """
+    wanted = git_lean_blobs(checkout, directory)
+    return None if wanted is None else _git_blob_texts(checkout, _git_command(checkout), wanted)
+
+
+def git_lean_blobs(checkout: pathlib.Path, directory: str,
+                   commit: str = "HEAD") -> list[tuple[str, str]] | None:
+    """Path and object id of the sources `git_lean_sources` reads, at `commit`, or its None."""
     command = _git_command(checkout)
     with tempfile.TemporaryDirectory(prefix="lean-source-git-") as home:
         try:
-            listing = subprocess.run(command + ["ls-tree", "-r", "-z", "--full-tree", "HEAD"],
+            listing = subprocess.run(command + ["ls-tree", "-r", "-z", "--full-tree", commit],
                                      env=_git_environment(home), check=True, capture_output=True,
                                      timeout=300).stdout
         except subprocess.SubprocessError as error:
@@ -1126,7 +1133,46 @@ def git_lean_source_stream(checkout: pathlib.Path, directory: str):
     if not present:
         # A complete checkout would have no such directory either.
         return None
-    return _git_blob_texts(checkout, command, wanted)
+    return wanted
+
+
+def git_blob_id(data: bytes) -> str:
+    """Git's object id for a file with this content (in a SHA-1 repository)."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
+
+
+def _decoded(data: bytes) -> str:
+    """The same decoding and newline translation as ``Path.read_text(errors="ignore")``."""
+    return io.TextIOWrapper(io.BytesIO(data), errors="ignore").read()
+
+
+def ownership_against_git(paths: Iterable[pathlib.Path], checkout: pathlib.Path,
+                          blobs: list[tuple[str, str]], context: ParsingContext | None = None,
+                          ) -> tuple[set[tuple[str, ...]], set[tuple[str, ...]]]:
+    """`own_declaration_paths` of the files `paths`, and of the base sources `blobs`.
+
+    Contents found on both sides are read once, from the files. They are recognised by their Git
+    object id rather than by a list of changed paths, so no edit Git was told to ignore is missed.
+    """
+    base = {object_id for _, object_id in blobs}
+    shared: set[str] = set()
+    new: list[pathlib.Path] = []
+
+    def shared_texts():
+        for path in paths:
+            data = path.read_bytes()
+            object_id = git_blob_id(data)
+            if object_id in base:
+                shared.add(object_id)
+                yield _decoded(data)
+            else:
+                new.append(path)
+
+    common = own_declaration_paths_parallel(shared_texts(), context)
+    owned = common | own_declaration_paths_parallel(map(read_source, new), context)
+    gone = [blob for blob in blobs if blob[1] not in shared]
+    with contextlib.closing(_git_blob_texts(checkout, _git_command(checkout), gone)) as stream:
+        return owned, common | own_declaration_paths_parallel((text for _, text in stream), context)
 
 
 class _GitWatchdog:
@@ -1214,8 +1260,7 @@ def _git_blob_texts(checkout: pathlib.Path, command: list[str], wanted: list[tup
                     data = batch.stdout.read(size)
                     if len(data) != size or batch.stdout.read(1) != b"\n":
                         raise unexpected(path)
-                # The same decoding and newline translation as Path.read_text(errors="ignore").
-                yield checkout / path, io.TextIOWrapper(io.BytesIO(data), errors="ignore").read()
+                yield checkout / path, _decoded(data)
             with watchdog.reading():
                 batch.stdout.close()
                 batch.wait()
@@ -1263,8 +1308,14 @@ def _main(argv: list[str] | None) -> int:
     parser.add_argument("--base-source-git", type=pathlib.Path, default=None,
                         help="with --only-modules, instead of --base-source-root: a Git checkout "
                              "(possibly sparse) whose HEAD is the merge base; its sources are read "
-                             "from Git objects at the --source-root directory's name")
+                             "from Git objects, at --source-root's path in that checkout if it "
+                             "lies there, else at its name; contents a file still has are not read")
+    parser.add_argument("--base-source-commit", default=None,
+                        help="with --base-source-git, the merge base's object id, if not HEAD")
     args = parser.parse_args(argv)
+    if args.base_source_commit is not None and (
+            args.base_source_git is None or not re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", args.base_source_commit)):
+        parser.error("--base-source-commit needs --base-source-git and a full object id")
     context = ParsingContext(args.context_cache) if args.context_cache is not None else None
 
     try:
@@ -1286,29 +1337,30 @@ def _main(argv: list[str] | None) -> int:
         only = {root / (name.strip().replace(".", "/") + ".lean")
                 for name in args.only_modules.read_text().splitlines() if name.strip()}
         print(f"lint-dot-notation: checking the {len(only)} changed module(s) only")
-    owned = own_declaration_paths_parallel(map(read_source, paths), context)
-    if only is not None:
+    base_owned = None
+    blobs = None
+    if only is not None and args.base_source_git is not None:
+        checkout = args.base_source_git
+        try:
+            directory = args.source_root.resolve().relative_to(checkout.resolve()).as_posix()
+        except ValueError:
+            directory = args.source_root.name
+        blobs = git_lean_blobs(checkout, directory, args.base_source_commit or "HEAD")
+    if blobs is not None:
+        owned, base_owned = ownership_against_git(paths, checkout, blobs, context)
+    else:
+        owned = own_declaration_paths_parallel(map(read_source, paths), context)
         base = args.base_source_root
-        base_sources: Iterable[str] | None = None
-        stream = None
-        if args.base_source_git is not None:
-            stream = git_lean_source_stream(args.base_source_git, args.source_root.name)
-            if stream is not None:
-                base_sources = (text for _, text in stream)
-        elif base is not None and base.is_dir():
-            base_sources = map(read_source, lean_source_paths(base))
-        if base_sources is None:
-            print("lint-dot-notation: no merge-base sources to compare ownership against; "
-                  "checking every file")
-            only = None
-        else:
-            # Closed on every exit, so a failure stops the stream's git process at once.
-            with contextlib.closing(stream) if stream is not None else contextlib.nullcontext():
-                base_owned = own_declaration_paths_parallel(base_sources, context)
-            if base_owned != owned:
-                print("lint-dot-notation: this change alters which namespaces Tau Ceti owns; "
-                      "checking every file")
-                only = None
+        if only is not None and args.base_source_git is None and base is not None and base.is_dir():
+            base_owned = own_declaration_paths_parallel(map(read_source, lean_source_paths(base)), context)
+    if only is not None and base_owned is None:
+        print("lint-dot-notation: no merge-base sources to compare ownership against; "
+              "checking every file")
+        only = None
+    elif only is not None and base_owned != owned:
+        print("lint-dot-notation: this change alters which namespaces Tau Ceti owns; "
+              "checking every file")
+        only = None
     if context is not None:
         context.save()
     if only is not None:
