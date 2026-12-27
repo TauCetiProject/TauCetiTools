@@ -287,6 +287,14 @@ def shims(root, selected, policy):
             )
             if not pins and policy != "bump":
                 args.append("--only-new")
+                # Sources outside the diff are the merge base's, which passed the full scan, so only
+                # changed ones are rescanned, as in PR CI. The list is one path per line; a path that
+                # cannot be written that way keeps the full scan.
+                changed = selected["changed"]
+                if all(path.isprintable() for path in changed):
+                    paths = directory / "changed-paths.txt"
+                    paths.write_text("".join(path + "\n" for path in changed), encoding="utf-8")
+                    args += ["--changed-paths", paths]
         run("check-expired-mathlib-shims.py", *args)
 
 
