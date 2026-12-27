@@ -36,6 +36,21 @@ def inventory(root: Path) -> list[dict]:
     return sources
 
 
+def threads() -> int:
+    """LEAN_NUM_THREADS, else the cores this process may use, at most 16 (lint-env.sh's cap).
+
+    `lean --run` does not read the variable itself: its task pool takes every core unless told.
+    """
+    value = os.environ.get("LEAN_NUM_THREADS", "").strip()
+    if value.isascii() and value.isdigit() and int(value) > 0:
+        return int(value)
+    try:
+        cores = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):  # macOS has no such call; a sandbox may refuse it
+        cores = os.cpu_count() or 1
+    return min(cores, 16)
+
+
 def _raise(error: OSError) -> None:
     raise error
 
@@ -57,7 +72,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"check-imports: {error}")
         return 2
     try:
-        result = subprocess.run([args.lean, "--run", str(args.driver.resolve())],
+        result = subprocess.run([args.lean, f"--threads={threads()}", "--run",
+                                 str(args.driver.resolve())],
                                 input=json.dumps(sources), capture_output=True,
                                 text=True, check=False,
                                 env={**os.environ, "LEAN_ABORT_ON_PANIC": "1"})
