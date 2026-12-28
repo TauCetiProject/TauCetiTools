@@ -354,6 +354,8 @@ Same-owner scheduling fallback alarms resume that record without external
 maintenance. Genuine ticks and future retry/lease alarms remain external. A
 consumed stale fallback re-arms durable recovery even if no fill is needed;
 lost or uncertain optional alarm tags recover through the ordinary external path.
+The runtime may already be delivering one alarm when the next is set, so an
+arriving alarm is matched with its tag by its scheduled time, not by order.
 An overdue wake retained without a storage rewrite still records ordinary demand;
 intent is checked again when the alarm is consumed, including a racing schedule
 write. Accepted ordinary work during a continuation handler retains an external

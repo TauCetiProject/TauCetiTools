@@ -123,15 +123,32 @@ for(const category of ['capacity','secondary'])test('native SQLite restriction w
  }finally{await mf.dispose();}
 });
 
-test('native firing continuation alarms retain failed tails and durable recovery without external maintenance',{skip},async()=>{
+// The runtime can start delivering an alarm before its handler runs, and work
+// finishing in between sets the next one. 'rearmed' forces that order.
+for(const order of ['pending','rearmed'])test('native firing continuation alarms retain failed tails and durable recovery without external maintenance'+(order==='rearmed'?' when the next alarm is set before the handler starts':''),{skip},async()=>{
  const mf=await runtime(async()=>Response.json([]),{},{repositoryExtension:`
  fixtureBatches=0;fixtureFiles=0;fixtureAlarms=0;fixtureExternal=0;fixtureExpiry=0;
- async alarm(){this.fixtureAlarms++;return super.alarm();}
+ fixtureSetup=new Set();fixtureContinuations=new Set();fixtureStarted=false;fixtureLatest=0;fixtureRearmed=0;
+ async setAlarm(at,quota,continuation,repair){
+  if(!this.fixtureStarted)this.fixtureSetup.add(at);if(continuation)this.fixtureContinuations.add(at);
+  this.fixtureLatest=at;return super.setAlarm(at,quota,continuation,repair);
+ }
+ async alarm(info){
+  // A setup alarm can still arrive just after its deletion.
+  if(this.fixtureStarted&&this.fixtureSetup.has(info.scheduledTime))return;
+  this.fixtureAlarms++;
+  if('${order}'==='rearmed'&&this.fixtureContinuations.has(info.scheduledTime)){
+   // Under load the next alarm may be set by now without help.
+   if(this.fixtureLatest===info.scheduledTime)await this.armRepairAlarm();
+   if(this.fixtureLatest>info.scheduledTime)this.fixtureRearmed++;
+  }
+  return super.alarm(info);
+ }
  async runAlarm(){this.fixtureExternal++;return super.runAlarm();}
  async fetch(req){const path=new URL(req.url).pathname;
   if(path==='/fixture/firing-continuations'){
    await this.alarmFlight;${nativeDrainRepairs}${quiet}
-   await this.ctx.storage.deleteAlarm();this.repairAlarm=undefined;
+   this.fixtureStarted=true;await this.ctx.storage.deleteAlarm();this.repairAlarm=undefined;
    const schedule=this.setAlarm;this.setAlarm=async()=>{};
    this.expire=async()=>{this.fixtureExpiry++;};
    this.fixtureExternal=0;this.fixtureAlarms=0;this.fixtureExpiry=0;
@@ -155,7 +172,7 @@ test('native firing continuation alarms retain failed tails and durable recovery
    this.setAlarm=schedule;await this.ctx.storage.deleteAlarm();this.repairAlarm=undefined;
    await this.runAlarm();return Response.json({ok:true});
   }
-  if(path==='/fixture/continuation-status')return Response.json({batches:this.fixtureBatches,files:this.fixtureFiles,alarms:this.fixtureAlarms,external:this.fixtureExternal,expiry:this.fixtureExpiry,groups:this.repairCoordinator?.groups.size || 0,next_alarm:await this.ctx.storage.getAlarm(),continuation:Boolean(this.repairAlarm?.continuation)});
+  if(path==='/fixture/continuation-status')return Response.json({batches:this.fixtureBatches,files:this.fixtureFiles,alarms:this.fixtureAlarms,external:this.fixtureExternal,expiry:this.fixtureExpiry,rearmed:this.fixtureRearmed,groups:this.repairCoordinator?.groups.size || 0,next_alarm:await this.ctx.storage.getAlarm(),continuation:Boolean(this.repairAlarm?.continuation)});
   return super.fetch(req);
  }`});
  try{
@@ -166,6 +183,7 @@ test('native firing continuation alarms retain failed tails and durable recovery
   assert.equal(body.files,40);assert.equal(body.groups,0);assert.equal(body.batches,1,'self-generated alarms must not refetch a failed tail');
   assert.equal(body.external,1);assert.equal(body.expiry,1);assert.ok(body.alarms>=1&&body.alarms<=5);
   assert.ok(body.next_alarm>Date.now()+50000,'consuming a stale continuation retains durable future retry recovery');
+  if(order==='rearmed')assert.ok(body.rearmed>=1,'the next alarm was set before a continuation handler started');
   await send(stub,'/tick',{repository:repository.name});
   do{await new Promise(resolve=>setTimeout(resolve,20));body=await(await send(stub,'/fixture/continuation-status',{})).json();}
   while(body.batches<2&&Date.now()<deadline);
