@@ -686,6 +686,69 @@ class PickerJobKindTests(unittest.TestCase):
                                           "github.event.action": "tauceti-main-integration"})[0], "main-integration")
 
 
+class MaintenanceRunnerTests(unittest.TestCase):
+    """A maintenance build waits on the priority class while priority routing is on."""
+
+    PRIORITY = re.compile(r"vars\.FLEET_PRIORITY_LABEL != '' && format\('(\{\{.*?\}\})', "
+                          r"toJSON\(fromJSON\(inputs\.fleet_pr_runner\)\.group\)\) \|\| inputs\.fleet_pr_runner")
+
+    def test_the_maintenance_target_is_the_pickers_priority_target(self):
+        from tauceti_tools.assets.scripts.fleet_runner import PRIORITY_LABELS
+        runs_on = yaml.safe_load(WORKFLOW.read_text())["jobs"]["sandboxed-build"]["runs-on"]
+        match = self.PRIORITY.search(runs_on)
+        self.assertIsNotNone(match, "maintenance builds no longer switch to the priority class")
+        # GitHub's format(): doubled braces are literal, {0} is the caller's group as JSON.
+        rendered = match[1].replace("{{", "{").replace("}}", "}").replace("{0}", json.dumps("TauCetiFleet"))
+        self.assertEqual(json.loads(rendered), {"group": "TauCetiFleet", "labels": PRIORITY_LABELS})
+
+
+class MaintenanceTimeoutTests(unittest.TestCase):
+    """Only a maintenance build routed to Fleet gets the 720-minute job limit."""
+
+    MAINTENANCE = ("(inputs.maintenance || (github.event.pull_request.user.type == 'Bot' && "
+                   "github.event.pull_request.head.repo.full_name == github.repository && "
+                   "(startsWith(github.event.pull_request.head.ref, 'bump-mathlib/') || "
+                   "startsWith(github.event.pull_request.head.ref, 'lint-repair/'))))")
+
+    def setUp(self):
+        job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["sandboxed-build"]
+        self.runs_on = job["runs-on"]
+        self.timeout = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", job["timeout-minutes"])[1]
+
+    def minutes(self, ref="bump-mathlib/abc", **context):
+        expression = (self.timeout
+                      .replace("startsWith(github.event.pull_request.head.ref, 'bump-mathlib/')", "env.bump_ref")
+                      .replace("startsWith(github.event.pull_request.head.ref, 'lint-repair/')", "env.lint_ref"))
+        base = {"inputs.fleet_routing": "true", "vars.FLEET_CI_ENABLED": "true",
+                "github.event_name": "pull_request_target",
+                "github.event.pull_request.user.type": "Bot",
+                "github.event.pull_request.head.repo.full_name": "o/r", "github.repository": "o/r",
+                "env.bump_ref": "true" if ref.startswith("bump-mathlib/") else "",
+                "env.lint_ref": "true" if ref.startswith("lint-repair/") else ""}
+        return evaluate(expression, {**base, **context})
+
+    def test_the_condition_is_the_runs_on_maintenance_condition(self):
+        self.assertIn(self.MAINTENANCE, self.runs_on)
+        self.assertIn(self.MAINTENANCE, self.timeout)
+
+    def test_fleet_maintenance_builds_get_720_minutes(self):
+        self.assertEqual(self.minutes(), 720)
+        self.assertEqual(self.minutes(ref="lint-repair/x"), 720)
+        self.assertEqual(self.minutes(ref="feature", **{"inputs.maintenance": "true",
+                                                         "github.event_name": "workflow_dispatch"}), 720)
+
+    def test_every_other_build_keeps_360_minutes(self):
+        self.assertEqual(self.minutes(ref="feature"), 360)
+        self.assertEqual(self.minutes(**{"github.event.pull_request.user.type": "User"}), 360)
+        self.assertEqual(self.minutes(**{"github.event.pull_request.head.repo.full_name": "fork/r"}), 360)
+        self.assertEqual(self.minutes(**{"vars.FLEET_CI_ENABLED": "false"}), 360)
+        self.assertEqual(self.minutes(**{"vars.PICKER_GITHUB_FALLBACK": "true"}), 360)
+        self.assertEqual(self.minutes(**{"inputs.fleet_routing": ""}), 360)
+        self.assertEqual(self.minutes(**{"inputs.source_candidate_enabled": "true"}), 360)
+        self.assertEqual(self.minutes(**{"github.event_name": "repository_dispatch",
+                                         "github.event.action": "tauceti-bors-staging"}), 360)
+
+
 # Each runner setup step's id, and the name the classifier gives it when it fails.
 SETUP_STEPS = {
     "head_checkout": "candidate head checkout",

@@ -244,6 +244,57 @@ theorem example' : True := trivial
                 with self.assertRaises(PermissionError):
                     check.inventory(root)
 
+    def test_report_is_complete_and_ordered_for_any_thread_count(self):
+        # More files than two of the driver's batches, with a problem in most of them.
+        sources = {f"TauCeti/F{i:04}.lean": "module\n" + "import TauCeti.Gone\n" * (i % 3 > 0)
+                   for i in range(1100)}
+        outputs = []
+        for count in ("1", "4"):
+            with patch.dict(os.environ, LEAN_NUM_THREADS=count):
+                status, output = self.run_check(sources)
+            self.assertEqual(status, 1, output)
+            outputs.append(output)
+        self.assertEqual(outputs[0], outputs[1])
+        named = [line.split(":")[0] for line in outputs[0].splitlines()[:-1]]
+        self.assertEqual(named, [f"TauCeti/F{i:04}.lean" for i in range(1100) if i % 3])
+
+    def test_driver_threads_follow_lean_num_threads(self):
+        done = subprocess.CompletedProcess([], 0, '{"checked":1,"problems":[]}', "")
+        many, few = {"return_value": range(64)}, {"return_value": range(3)}
+        for value, cores, expected in (
+                ("3", many, 3), (" 3 ", many, 3), ("32", few, 32),
+                (None, many, 16), ("", many, 16), ("0", many, 16), ("-1", many, 16),
+                ("many", many, 16), (None, few, 3),
+                # No affinity call (macOS), or one that a sandbox refuses: the machine's cores.
+                (None, {"side_effect": AttributeError}, 5), (None, {"side_effect": OSError}, 5)):
+            with self.subTest(value=value, cores=cores), patch.dict(os.environ), \
+                    patch.object(check.os, "sched_getaffinity", create=True, **cores), \
+                    patch.object(check.os, "cpu_count", return_value=5), \
+                    patch.object(check.subprocess, "run", return_value=done) as run:
+                os.environ.pop("LEAN_NUM_THREADS", None)
+                if value is not None:
+                    os.environ["LEAN_NUM_THREADS"] = value
+                self.assertEqual(self.run_check({})[0], 0)
+                self.assertIn(f"--threads={expected}", run.call_args.args[0])
+
+    def test_an_error_inside_a_batch_cannot_return_a_clean_report(self):
+        source = Path(check.__file__).with_name("ImportHeaders.lean").read_text()
+        anchor = "  let input ← try IO.FS.readFile source.file catch error =>\n"
+        self.assertEqual(source.count(anchor), 1)
+        broken = source.replace(anchor, '  if source.file.endsWith "F0600.lean" then '
+                                        'throw <| IO.userError "fixture"\n' + anchor)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "TauCeti").mkdir()
+            for name in ("TauCeti.lean", *(f"TauCeti/F{i:04}.lean" for i in range(700))):
+                (root / name).write_text("module\n")
+            (root / "Broken.lean").write_text(broken)
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                status = check.main(["--root", str(root), "--lean", LEAN,
+                                     "--driver", str(root / "Broken.lean")])
+        self.assertEqual(status, 2, output.getvalue())
+        self.assertIn("fixture", output.getvalue())
+
     def test_incomplete_or_malformed_driver_reports_fail_closed(self):
         for stdout in ['{}', '{"checked": 0, "problems": []}',
                        '{"checked": 1, "problems": null}',

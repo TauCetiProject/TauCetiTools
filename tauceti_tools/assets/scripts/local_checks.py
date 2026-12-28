@@ -19,7 +19,7 @@ from pathlib import Path
 
 from tauceti_tools import owned_scratch
 from tauceti_tools.assets.scripts import ci_git
-from tauceti_tools.local_scope import LEAN_ROOT, POLICIES, git, local_main, scope, untracked
+from tauceti_tools.local_scope import LEAN_ROOT, POLICIES, deletions_only, git, local_main, scope, untracked
 
 SCRIPTS = Path(__file__).resolve().parent
 
@@ -260,7 +260,7 @@ def dot_notation(root, selected, modules):
         root / ".lake/dot-notation-context/context.json",
     ]
     with scratch("local-dot-notation-") as directory:
-        if selected["mode"] == "scoped":
+        if selected["mode"] == "scoped" or deletions_only(selected):
             extract_tree(root, selected["merge_base"], library, directory)
             args += ["--only-modules", modules, "--base-source-root", directory / library]
         run("lint-dot-notation.py", *args)
@@ -361,7 +361,8 @@ def main(argv=None):
             modules = name / "lint-modules.txt"
             modules.write_text("".join(m + "\n" for m in sorted(lint_modules) if m))
         if args.phase in ("style", "lint", "verify"):
-            env.update(LINT_CHANGED_ONLY="1" if selected["mode"] == "scoped" else "0", LINT_ONLY_MODULES=str(modules))
+            changed_only = "1" if selected["mode"] == "scoped" or deletions_only(selected) else "0"
+            env.update(LINT_CHANGED_ONLY=changed_only, LINT_ONLY_MODULES=str(modules))
             run("lint-style.sh", env=env)
         if args.phase in ("dot-notation", "lint", "verify"):
             dot_notation(root, selected, modules)

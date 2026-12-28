@@ -21,6 +21,36 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(checkpoint['shared_discovery']['revision'], 13)
         state.query.assert_not_called()
 
+    def test_only_kinds_the_check_reads_queue_a_pr(self):
+        def found(row):
+            state, checkpoint = Mock(), self.checkpoint()
+            state.changes.return_value = 11, [row]
+            result = discovery.discover(state, checkpoint, 'pin', repair_limit=0)
+            self.assertEqual(checkpoint['shared_discovery']['revision'], 11)
+            state._get.assert_not_called()  # No reseed.
+            return result
+        for row in [dict(kind='pr', id='7'),
+                    dict(kind='issue_comments', id='42', parent='7'),
+                    dict(kind='status_context', id='a'*40+':build'),
+                    dict(kind='statuses', id='statuses:{"sha": "%s"}' % ('a'*40)),
+                    dict(kind='collection', id='pr:{"number": 7}'),
+                    dict(kind='collection', id='issue_comments:{"number": 7}'),
+                    dict(kind='collection', id='statuses:{"sha": "%s"}' % ('a'*40))]:
+            with self.subTest(row=row):
+                self.assertEqual(found(row), ([7], []))
+        for kind in ('reviews', 'review_comments', 'review_threads', 'files'):
+            for row in [dict(kind=kind, id='42', parent='7'), dict(kind=kind, id='42', parent=None, tombstone=1),
+                        dict(kind='collection', id=kind+':{"number": 7}')]:
+                with self.subTest(row=row):
+                    self.assertEqual(found(row), ([], []))
+
+    def test_a_comment_without_its_parent_still_reseeds(self):
+        state, checkpoint = Mock(), self.checkpoint()
+        state.changes.return_value = 11, [dict(kind='issue_comments', id='42', parent=None, tombstone=1)]
+        state._get.return_value = dict(revision=100)
+        state.query.return_value = dict(data=[dict(number=9, headRefOid='c'*40)])
+        self.assertEqual(discovery.discover(state, checkpoint, 'pin', repair_limit=0), ([], [9]))
+
     def test_failed_discovery_cannot_advance_watermark(self):
         state, checkpoint = Mock(), self.checkpoint()
         before = copy.deepcopy(checkpoint)
@@ -58,7 +88,7 @@ class DiscoveryTests(unittest.TestCase):
     def test_a_policy_change_keeps_own_activity_direct(self):
         state, checkpoint = Mock(), self.checkpoint()
         checkpoint['shared_discovery']['repair_after'] = 7
-        state.changes.return_value = 14, [dict(kind='reviews', id='5', parent='8')]
+        state.changes.return_value = 14, [dict(kind='issue_comments', id='5', parent='8')]
         self.assertEqual(discovery.discover(state, checkpoint, 'new-pin', repair_limit=0), ([8], [7]))
         state.changes.assert_called_once_with(10)
         state.query.assert_not_called()
