@@ -7,8 +7,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -141,6 +143,44 @@ class GitInputs(unittest.TestCase):
             # The next caller sees the shallow cache and completes it.
             self.assertEqual(merge_base(source, tip, merged, cache_dir=cache), fork)
             self.assertFalse((cache/'shallow').exists())
+
+    def test_a_shallow_cache_may_be_completed_while_another_thread_checks_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, cache = root/'source', root/'cache'
+            source.mkdir()
+            def git(*args):
+                return subprocess.check_output(['git', '-C', str(source), *args],
+                                               stderr=subprocess.DEVNULL, text=True).strip()
+            git('init', '-q')
+            git('config', 'user.name', 'fixture')
+            git('config', 'user.email', 'fixture@example.org')
+            git('config', 'uploadpack.allowFilter', 'true')
+            git('commit', '-q', '--allow-empty', '-m', 'base')
+            base = git('rev-parse', 'HEAD')
+            git('commit', '-q', '--allow-empty', '-m', 'head')
+            head = git('rev-parse', 'HEAD')
+            with snapshot(source, base, head, cache_dir=cache):
+                self.assertGreater((cache/'shallow').stat().st_size, 0)
+            fetches, completed, real_stat = [], [], os.stat
+            def record(repo, args, *a, **kw):
+                if args[0] == 'fetch':
+                    fetches.append(args)
+                return _git(repo, args, *a, **kw)
+            def find():
+                return merge_base(source, base, head, cache_dir=cache, run_git=record)
+            def stat(path, *a, **kw):
+                result = real_stat(path, *a, **kw)
+                if path == str(cache/'shallow') and threading.current_thread() is reader and not completed:
+                    # The reader has seen the file. Another thread now completes the history.
+                    completed.append(pool.submit(find).result())
+                    self.assertFalse((cache/'shallow').exists())
+                return result
+            reader = threading.current_thread()
+            with ThreadPoolExecutor(1) as pool, patch('os.stat', stat):
+                self.assertEqual(find(), base)
+            self.assertEqual(completed, [base])
+            self.assertEqual(['--unshallow' in args for args in fetches], [True])
 
     def test_an_empty_cache_inside_another_repository_is_not_answered_by_it(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -283,8 +283,10 @@ def _remove_partial_fetch(directory):
 
 
 def _is_shallow(directory):
-    path = os.path.join(directory, "shallow")
-    return os.path.isfile(path) and os.path.getsize(path) > 0
+    try:
+        return os.stat(os.path.join(directory, "shallow")).st_size > 0
+    except FileNotFoundError:  # Also when another thread's fetch completes the history and deletes it.
+        return False
 
 
 def _local_ancestry_env(env):
