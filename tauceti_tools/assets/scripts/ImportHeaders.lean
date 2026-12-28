@@ -95,7 +95,14 @@ def main : IO Unit := do
   let sources : Array Source ← IO.ofExcept <| (Json.parse input).bind fromJson?
   let inventory := sources.foldl (fun names source =>
     names.insert <| source.components.foldl Name.str .anonymous) ({} : Std.HashSet Name)
+  -- Headers are independent, so batches run on Lean's task pool (`lean --threads`). Joining them in
+  -- order keeps the report the same for any number of threads.
+  let batch := 512
+  let mut tasks := #[]
+  for i in [0:(sources.size + batch - 1) / batch] do
+    let part := sources.extract (i * batch) ((i + 1) * batch)
+    tasks := tasks.push (← IO.asTask (part.flatMapM (problems · inventory)))
   let mut found := #[]
-  for source in sources do
-    found := found ++ (← problems source inventory)
+  for task in tasks do
+    found := found ++ (← IO.ofExcept task.get)
   IO.println (toJson ({ checked := sources.size, problems := found } : Report)).compress
