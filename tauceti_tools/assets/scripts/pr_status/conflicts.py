@@ -69,6 +69,7 @@ import sys
 import time
 
 import core
+import import_index
 import stale_imports
 
 REPO = core.REPO
@@ -104,6 +105,7 @@ query($owner:String!, $name:String!, $cursor:String) {
       pageInfo { hasNextPage endCursor }
       nodes {
         number mergeable baseRefName baseRefOid headRefOid isDraft
+        author { login } headRepositoryOwner { login }
         labels(first:100) { nodes { name } }
       }
     }
@@ -159,6 +161,8 @@ def _row(node):
     }
     if node.get("headRefOid") and node.get("baseRefOid"):
         row.update(head_oid=node["headRefOid"], base_oid=node["baseRefOid"], draft=node.get("isDraft", True))
+        row.update(author=(node.get("author") or {}).get("login"),
+                   owner=(node.get("headRepositoryOwner") or {}).get("login"))
     # The nested connection is not paginated. 100 is far past anything this
     # repo uses, but a PR that hit the cap could hide our own label from us
     # and be commented on twice, so say so rather than fail silently.
@@ -175,7 +179,8 @@ def prs_by_number(numbers):
     for start in range(0, len(numbers), 100):
         fields = " ".join(
             f"pr{n}: pullRequest(number:{int(n)}) "
-            "{ number state mergeable baseRefName baseRefOid headRefOid isDraft labels(first:100) { nodes { name } } }"
+            "{ number state mergeable baseRefName baseRefOid headRefOid isDraft author { login } "
+            "headRepositoryOwner { login } labels(first:100) { nodes { name } } }"
             for n in numbers[start:start + 100])
         query = f"query($owner:String!, $name:String!) {{ repository(owner:$owner, name:$name) {{ {fields} }} }}"
         page = json.loads(_gh(["api", "graphql", "-f", f"query={query}",
@@ -298,10 +303,75 @@ def import_candidate(pr):
             and not labels.intersection(HOLD_LABELS | core.KEEP_LABELS | {core.QUEUE_LABEL}))
 
 
+def repair_candidate(row):
+    authors = os.environ.get("STALE_IMPORT_REPAIR_AUTHORS", "").lower().split(",")
+    author = (row.get("author") or "").lower()
+    labels = {name.lower() for name in row["labels"]}
+    return (import_candidate(row) and bool(author) and author in {name.strip() for name in authors}
+            and author == (row.get("owner") or "").lower()
+            and not labels.intersection({"ready-to-merge", "dont-repair-in-queue", "self-tested", "merge-conflict"}))
+
+
+def request_import_repair(row, body, path, queue):
+    """Only the App requests a repair. The worker still decides whether it owns this head."""
+    from import_status import owns_label
+
+    from tauceti_tools.survey_facts import latest_import_request, rebase_heads
+
+    number, head = row["number"], row["head_oid"]
+    marker = f"<!--tauceti-import-repair:v1 {head}-->"
+    pages = json.loads(_gh(["api", "--paginate", "--slurp", f"{path}?per_page=100"]))
+    comments = [c for page in pages for c in page]
+
+    def labelled(pr):
+        return "needs-rebase" in {name.lower() for name in pr["labels"]}
+
+    def unchanged():
+        fresh = prs_by_number([number])
+        return (queue.available(number, head)
+                and len(fresh) == 1 and repair_candidate(fresh[0]) and labelled(fresh[0]) == labelled(row) and all(
+            fresh[0][key] == row[key] for key in ("number", "head_oid", "base_oid", "author", "owner")))
+
+    # Admission maintains needs-rebase for the entire history of ordinary
+    # recovery heads. It could remove an import label even for a newer head.
+    if rebase_heads(comments) or any(
+        (c.get("user") or {}).get("login") in {"tauceti-review-bot[bot]", "tau-ceti-bors[bot]", "tauceti-queue[bot]"}
+        and "<!--tauceti-merge-stalled:" in (c.get("body") or "") for c in comments
+    ):
+        return labelled(row)  # only fall back to advice if admission has already cleared its label
+    prior = latest_import_request(comments)
+    if labelled(row) and (not prior or not owns_label(number, head, REPO)):
+        return  # do not take over a manual or unrelated recovery label
+    base = f"<!--tauceti-import-base:v1 {row['base_oid']}-->"
+    request = (f"Merge-queue recovery for head `{head[:7]}`: stale import after a clean merge.\n\n"
+               f"{body}\n{marker}\n{base}")
+    if prior == head:
+        # If main moved, refresh the existing request only after another live scan.
+        if not labelled(row) and not owns_label(number, head, REPO, retry=True):
+            return  # explicit removal or missing history, not an interrupted label write
+        current = next(c for c in reversed(comments) if latest_import_request([c]))
+        if base not in current["body"].splitlines():
+            if not unchanged():
+                return
+            _gh(["api", "--method", "PATCH", f"/repos/{REPO}/issues/comments/{int(current['id'])}",
+                 "-f", f"body={request}"])
+    elif unchanged():
+        _gh(["api", "--method", "POST", path, "-f", f"body={request}"])
+    else:
+        return
+    if not labelled(row) and unchanged():
+        _gh(["api", "--method", "POST", f"/repos/{REPO}/issues/{number}/labels", "-f", "labels[]=needs-rebase"])
+
+
 def warn_stale_imports(prs, dry_run):
-    """Advisory only. Never set merge-conflict or change the PR's lifecycle."""
+    """Advisory unless the project has enabled repair for this worker-owned branch."""
     run = int(os.environ.get("GITHUB_RUN_NUMBER", "0"))
-    rows = stale_imports.window([p for p in prs if import_candidate(p)], run)
+    candidates = [p for p in prs if import_candidate(p)]
+    try:
+        rows = import_index.select(candidates, run, opened=prs)
+    except Exception:
+        log("Import priority hints unavailable; using the rotating window")
+        rows = stale_imports.window(candidates, run)
     findings = stale_imports.scan(rows)
     if not findings:
         return
@@ -311,12 +381,33 @@ def warn_stale_imports(prs, dry_run):
     if repo.casefold() != stale_imports.REPO or workflow != "merge-conflicts.yml@refs/heads/main":
         dry_run = True
     originals = {p["number"]: p for p in rows}
+    queue = None
+    reads = 0
     for number, gaps in findings.items():
         try:
             row = originals[number]
             head = row["head_oid"]
             marker = f"<!--tauceti-stale-imports:v1 {head}-->"
             path = f"/repos/{REPO}/issues/{number}/comments"
+            lines = "\n".join(f"- `{source}` imports `{module}`" for source, module in gaps[:5])
+            body = (f"The test merge of `{head[:7]}` with `main` (`{row['base_oid'][:7]}`) "
+                    "is missing a module present on this branch. Please check for a move or "
+                    f"deletion on `main` and update the import if needed.\n\n{lines}\n\n{marker}")
+            log(f"PR #{number}: missing imports at {head[:7]}: {lines}")
+            if dry_run:
+                continue
+            if repair_candidate(row):
+                if queue is None or (0 < queue.expires <= time.monotonic() and reads < 3):
+                    from tauceti_tools.queue_guard import snapshot
+                    queue = snapshot()
+                    reads += 1
+                if queue.available(number, head):
+                    if request_import_repair(row, body, path, queue) is not False:
+                        continue
+                elif number in queue.occupied:
+                    continue
+                else:
+                    log(f"PR #{number}: queue unconfirmed; advisory only")
             previous = _gh(["api", "--paginate", f"{path}?per_page=100", "--jq",
                             '.[] | select(.user.login == "tauceti-review-bot[bot]") | .body'])
             if marker in previous.splitlines():
@@ -326,13 +417,7 @@ def warn_stale_imports(prs, dry_run):
             if not fresh or not import_candidate(fresh[0]) or any(
                     fresh[0][key] != row[key] for key in ("head_oid", "base_oid")):
                 continue
-            lines = "\n".join(f"- `{source}` imports `{module}`" for source, module in gaps[:5])
-            body = (f"The test merge of `{head[:7]}` with `main` (`{row['base_oid'][:7]}`) "
-                    "is missing a module present on this branch. Please check for a move or "
-                    f"deletion on `main` and update the import if needed.\n\n{lines}\n\n{marker}")
-            log(f"PR #{number}: missing imports at {head[:7]}: {lines}")
-            if not dry_run:
-                _gh(["api", "--method", "POST", path, "-f", f"body={body}"])
+            _gh(["api", "--method", "POST", path, "-f", f"body={body}"])
         except Exception as exc:
             log(f"PR #{number}: could not check or post import notice: {exc}")
 
@@ -358,7 +443,7 @@ def sweep(dry_run=False, sleep=time.sleep):
             failures += 1
     if REPO.casefold() == stale_imports.REPO:
         try:
-            warn_stale_imports(known, dry_run)
+            warn_stale_imports(prs, dry_run)
         except Exception as exc:
             # A missing test merge or unavailable Git remote must not break label reconciliation.
             log(f"skipping import notices this run: {exc}")

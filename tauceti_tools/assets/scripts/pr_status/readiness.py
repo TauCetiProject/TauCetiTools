@@ -19,7 +19,8 @@ import time
 import urllib.request
 
 import core
-from tauceti_tools.survey_facts import deprecation_repair_finished
+import import_status
+from tauceti_tools.survey_facts import deprecation_repair_finished, latest_import_request
 
 # The conflicts job's label (conflicts.LABEL).
 CONFLICT_LABEL = "merge-conflict"
@@ -416,6 +417,7 @@ def assess(pr, repo=None, now=None):
     repo = repo or core.REPO
     number = int(pr)
     current, comments, statuses = evidence(number, repo)
+    published = statuses  # Compare only receipts visible to both reads.
     head = current["head"]["sha"]
     # Bind the review to the unique base/head comparison, reusing verified
     # commit ancestry when shared evidence is enabled.
@@ -469,7 +471,7 @@ def assess(pr, repo=None, now=None):
             local = (decide_local_route(core.transport.client(), repo, number, pr=current, paths=paths)
                      if core.transport is not None else reconcile_local_route(number, repo, pr=current, paths=paths))
             if local and set(paths) & {"lake-manifest.json", "lean-toolchain"}:
-                statuses["bump-guard"] = "success"  # Real inline guard, never a published receipt.
+                statuses = {**published, "bump-guard": "success"}  # Inline guard only.
         result = classify(current, comments, statuses, paths or [], merge_base, now=now, self_tested=local,
                           repo=repo, signers=signers)
         if paths is None and result["category"] in {"needs-human-review", "merge-check-failed"}:
@@ -488,25 +490,63 @@ def assess(pr, repo=None, now=None):
                               else "ci-failed", reason="PR-level diff guards failed: " + "; ".join(violations))
                 if statuses.get("scope") not in {"failure", "error"}:
                     result["scope_failure"] = scope
-    after, _, _ = evidence(number, repo, comments=False)
-    if routing_state(after) != routing_state(current):
+    # Never reuse a cached label deletion. Shared evidence fences changes on the
+    # second read. Direct GraphQL must recheck the comments before clearing.
+    result.pop("clear_deprecation_request", None)
+    cleanup = (any(label["name"] == "needs-rebase" for label in current.get("labels", []))
+               and deprecation_repair_finished(comments, head))
+    direct = core.transport is None or core.transport.shared_evidence is None
+    reread = direct and (cleanup or (result["eligible"] and any(
+        label["name"].lower() == "needs-rebase" for label in current.get("labels", []))))
+    after, latest, latest_statuses = evidence(number, repo, comments=reread)
+    after_labels = {label["name"].lower() for label in after.get("labels", [])}
+    if direct and not reread and result["eligible"] and "needs-rebase" in after_labels:
+        # A request and its label both arrived during assessment.
+        after, latest, latest_statuses = evidence(number, repo, comments=True)
+        after_labels = {label["name"].lower() for label in after.get("labels", [])}
+        reread = True
+    if (routing_state(after) != routing_state(current)
+            or (reread and (latest_statuses != published or latest != comments))):
+        # A same-head rerun or new review can invalidate the first decision.
+        key = None
         result.pop("scope_failure", None)  # Measured for the old head; never post it on the new one.
         result.pop("drop_self_tested", None)
         result.update(eligible=False, category="awaiting-CI" if after["state"] == "open" else None,
                       reason="PR changed while collecting merge evidence; awaiting reconciliation",
                       head=after["head"]["sha"])
-    elif (conflicted(after) and result["eligible"]
-          and core.QUEUE_LABEL not in {l["name"].lower() for l in after.get("labels", [])}):
+    elif conflicted(after) and result["eligible"] and core.QUEUE_LABEL not in after_labels:
         result.update(eligible=False, category="awaiting-author",
                       reason="GitHub reports a merge conflict with the base")
-    elif (after["state"] == "open" and not after.get("draft")
-          and not ({l["name"].lower() for l in after.get("labels", [])} & sweep_engine().KEEP_LABELS)
-          and any(l["name"] == "needs-rebase" for l in after.get("labels", []))
-          and all(statuses.get(k, "").lower() == "success" for k in ["build", "scope", "bump-guard"])
-          and deprecation_repair_finished(comments, head)):
-        # Reuse the ordinary status reconciliation after fresh-head CI. No new
-        # per-PR workflow, worker protocol, or Bors state is needed for cleanup.
-        result["clear_deprecation_request"] = True
+    elif (result["eligible"] and "needs-rebase" in after_labels
+          and not after_labels & {core.QUEUE_LABEL, "ready-to-merge", "dont-repair-in-queue", "self-tested"}
+          and after["base"].get("sha")
+          and latest_import_request(latest if reread else comments, base=after["base"]["sha"]) == head
+          and not import_status.withdrawn(
+              number, head, repo, expected=(after["base"]["sha"], after_labels, published))):
+        # The ordinary cache ignores base movement with an unchanged merge base
+        # and excludes lifecycle labels. Apply this exact-pair veto on every hit.
+        key = None
+        result.update(eligible=False, category="awaiting-author",
+                      reason="Import repair request has not been verified as withdrawn on this head and base")
+    elif (cleanup and after["state"] == "open" and not after.get("draft") and not conflicted(after)
+          and after["base"]["ref"] == "main" and "needs-rebase" in after_labels
+          and not after_labels & (sweep_engine().KEEP_LABELS | core.KEEP_LABELS | {core.QUEUE_LABEL, "blocked"})
+          and all(published.get(k, "").lower() == "success" for k in ["build", "scope", "bump-guard"])
+          and (not reread or (deprecation_repair_finished(latest, head) and all(
+              latest_statuses.get(k, "").lower() == "success" for k in ["build", "scope", "bump-guard"])))):
+        # A previous import comment does not own a manual re-add of needs-rebase.
+        # Only the existing serialized label reconciler can clear this request.
+        had_import = any(latest_import_request([c]) for history in (comments, latest) for c in history or ())
+        owns = not had_import or import_status.owns_label(
+            number, head, repo, clearing=True, expected=(after["base"].get("sha"), after_labels, published))
+        if owns is None:
+            key = None
+            result.pop("drop_self_tested", None)
+            result.pop("scope_failure", None)
+            result.update(eligible=False, category="awaiting-CI",
+                          reason="Live repair evidence changed; awaiting reconciliation")
+        elif owns:
+            result["clear_deprecation_request"] = True
     result["checked_at"] = int(time.time()) if now is None else now
     result["labels"] = [label['name'] for label in after.get('labels', [])]
     if key is not None and cached is None and routing_state(after) == routing_state(current):

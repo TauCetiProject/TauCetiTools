@@ -192,9 +192,16 @@ f.add_apply
             f"<!--tauceti-rebase:v1 {HEAD}-->\n<!--tauceti-deprecation:v1 {HEAD}-->"))
         current = live() | {"number": 17, "head": {"sha": MAIN}, "labels": [{"name": "needs-rebase"}]}
         statuses = {k: "success" for k in ["build", "scope", "bump-guard"]}
-        for change in ["none", "new-head", "hold", "red", "same-head"]:
+        for change in ["none", "new-head", "hold", "red", "same-head", "renewed", "added", "queued"]:
             before, after = copy.deepcopy(current), copy.deepcopy(current)
             checks = statuses.copy()
+            latest = [comment]
+            if change == "renewed":
+                latest.append(dict(comment, body=comment["body"].replace(HEAD, MAIN)))
+            if change == "added":
+                before["labels"] = []
+            if change == "queued":
+                after["labels"].append({"name": "bors-staging"})
             if change == "new-head":
                 after["head"]["sha"] = OLD
             if change == "hold":
@@ -204,7 +211,10 @@ f.add_apply
                 checks["build"] = "failure"
             if change == "same-head":
                 before["head"]["sha"] = after["head"]["sha"] = HEAD
-            with patch.object(readiness, "evidence", side_effect=[(before, [comment], checks), (after, [], {})]), \
+            reads = [(before, [comment], checks), (after, latest, checks)]
+            if change == "added":
+                reads.append((after, latest, checks))
+            with patch.object(readiness, "evidence", side_effect=reads), \
                  patch.object(readiness, "classify", return_value=dict(head=before["head"]["sha"], category="ready-to-merge", eligible=True)), \
                  patch.object(readiness, "sweep_engine", return_value=Mock(KEEP_LABELS={"keep"})), \
                  patch.object(readiness.core, "gh_api", return_value=OLD):
