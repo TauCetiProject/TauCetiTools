@@ -6,6 +6,7 @@ path. It never triggers a direct GitHub fallback in this client.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 from pathlib import Path
@@ -70,7 +71,9 @@ class State:
         self.demand_failures = 0  # Repair requests lost in a row.
         self.repair_budget = REPAIR_BUDGET
 
-    def _get(self, endpoint, *, _observe_only=False, **params):
+    def _get(self, endpoint, *, _observe_only=False, _reply=True, **params):
+        """One request. ``transport_hold`` always means it was not sent; without ``_reply`` a
+        success status is all the caller needs, and the body is neither read nor judged."""
         with self.lock:
             if self.transport_hold > time.monotonic():
                 raise Unavailable('transport_hold')
@@ -92,6 +95,8 @@ class State:
         for attempt in range(len(RETRY_DELAYS) + 1):
             try:
                 with urllib.request.urlopen(request, timeout=60) as response:
+                    if not _reply:
+                        return None
                     body = response.read(MAX_BYTES + 1)
                     checked_header = getattr(response, 'headers', {}).get('X-TauCeti-Checked-Revision')
                 if len(body) > MAX_BYTES:
@@ -108,7 +113,7 @@ class State:
                         self.stats['retries'] = self.stats.get('retries', 0) + 1
                         held = self.transport_hold > time.monotonic()
                     if held:
-                        raise Unavailable('transport_hold') from None
+                        raise Unavailable(f'transport_HTTP{error.code}') from None
                     delay = RETRY_DELAYS[attempt] if retry_after is None else max(retry_after, RETRY_DELAYS[attempt])
                     time.sleep(delay * random.uniform(0.8, 1.2))
                     continue
@@ -116,7 +121,7 @@ class State:
                 with self.lock:
                     self.transport_hold = max(self.transport_hold, time.monotonic() + hold)
                 raise Unavailable(f'transport_HTTP{error.code}') from None
-            except (OSError, ValueError) as error:
+            except (OSError, ValueError, http.client.HTTPException) as error:
                 # Transport diagnostics may contain URLs or credentials; retain only the class.
                 with self.lock:
                     self.transport_hold = max(self.transport_hold, time.monotonic() + TRANSPORT_HOLD)
@@ -191,11 +196,10 @@ class State:
             self.repair_demands.add(key)
             self.stats['repair_demands'] = len(self.repair_demands)
         try:
-            self._get('query', operation=operation, args=key[1])
+            # Demand is not verified coverage; keep the original work pending. Any success
+            # status means the request arrived: it counts and is not repeated.
+            self._get('query', _reply=False, operation=operation, args=key[1])
         except Unavailable as error:
-            # Demand is not verified coverage; keep the original work pending.
-            if not error.reason.startswith('transport_'):
-                return  # A reply this client cannot read: the request counts and is not repeated.
             # The request failed in transport. It is forgotten and reported as the transport
             # failure it is, so the caller waits out the hold and asks again.
             with self.lock:

@@ -1,5 +1,6 @@
 """Shared evidence contract tests; unavailable reads never call GitHub directly."""
 
+import http.client
 import io
 import json
 import unittest
@@ -90,6 +91,15 @@ class SharedStateTests(unittest.TestCase):
                     state.query('pr', number=7)
                 self.assertNotIn('secret', str(caught.exception))
         request.assert_called_once()
+
+    def test_a_reply_cut_short_or_garbled_is_a_transport_failure(self):
+        for error in (http.client.IncompleteRead(b'{'), http.client.BadStatusLine('secret')):
+            state = State('org/repo')
+            with self.subTest(error=type(error).__name__), patch('urllib.request.urlopen', side_effect=error):
+                with self.assertRaises(Unavailable) as caught:
+                    state.query('pr', number=7)
+                self.assertEqual(caught.exception.reason, 'transport_' + type(error).__name__)
+                self.assertGreater(state.transport_hold, 0)
 
     def shed(self, code=503, retry_after=None):
         headers = {} if retry_after is None else {'Retry-After': str(retry_after)}

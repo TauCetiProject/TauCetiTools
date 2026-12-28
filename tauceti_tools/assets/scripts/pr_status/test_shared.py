@@ -5,7 +5,9 @@ import io
 import json
 import time
 import unittest
+import urllib.error
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock, patch
 
 from shared import Evidence, State, Unavailable, affects
@@ -83,8 +85,8 @@ class MissingEvidenceTests(unittest.TestCase):
             (reads if observing else demands).append(operation)
             if operation == failing and observing is not fail_demand:
                 raise OSError('down')
-            if operation == bad_demand and not observing:
-                return io.BytesIO(b'[]')  # Delivered, but not the object the client expects.
+            if bad_demand is not None and operation == 'pr' and not observing:
+                return io.BytesIO(bad_demand)  # Delivered, but not the object the client expects.
             row = dict(version=1, repository='org/repo', operation=operation, revision=10)
             row.update(dict(status='unavailable', complete=False) if operation in missing else
                        dict(status='ok', complete=True, coverage='complete', data=data[operation]))
@@ -214,11 +216,45 @@ class MissingEvidenceTests(unittest.TestCase):
         self.assertEqual(self.read(['pr', 'issue_comments', 'statuses'], state=state), ('coverage_pr', ['pr'], [], 1))
 
     def test_a_repair_request_that_was_answered_badly_is_not_sent_again(self):
-        everything, state = ['pr', 'issue_comments', 'statuses'], State('org/repo', token='client')
-        first = self.read(everything, bad_demand='pr', state=state)
-        self.assertEqual(first, ('coverage_pr', ['pr', 'issue_comments'], ['pr', 'issue_comments'], 4))
-        self.assertEqual(self.read(everything, state=state), ('coverage_pr', ['pr', 'issue_comments'], [], 2))
-        self.assertEqual(state.stats['repair_demands'], 2)
+        everything = ['pr', 'issue_comments', 'statuses']
+        for body in (b'[]', b'{', b'\xff', b''):
+            with self.subTest(body=body):
+                state = State('org/repo', token='client')
+                # No hold either: the paired request goes out in the same check.
+                self.assertEqual(self.read(everything, bad_demand=body, state=state),
+                                 ('coverage_pr', ['pr', 'issue_comments'], ['pr', 'issue_comments'], 4))
+                self.assertEqual((state.transport_hold, state.demand_failures, state.lost_demands), (0, 0, set()))
+                self.assertEqual(self.read(everything, state=state), ('coverage_pr', ['pr', 'issue_comments'], [], 2))
+                self.assertEqual(state.stats['repair_demands'], 2)
+
+    def test_a_badly_answered_repair_request_ends_a_row_of_lost_ones(self):
+        state = State('org/repo', token='client')
+        state.demand_failures = 7
+        with patch('urllib.request.urlopen', return_value=io.BytesIO(b'[]')):
+            state._demand('pr', dict(number=7))
+        self.assertEqual(state.demand_failures, 0)
+
+    def test_a_repair_request_that_got_an_error_during_another_workers_hold_was_sent(self):
+        state, sent = State('org/repo', token='client'), []
+
+        def urlopen(request, timeout):
+            if request.has_header('X-tauceti-observe-only'):
+                raise OSError('down')
+            sent.append(request)
+            # Another worker's read fails, and sets the hold, while this request is on its way.
+            with ThreadPoolExecutor(1) as pool:
+                failure = pool.submit(state.query, 'pr', number=8).exception()
+            self.assertEqual(failure.reason, 'transport_OSError')
+            raise urllib.error.HTTPError(request.full_url, 503, 'Service Unavailable', {}, io.BytesIO())
+
+        with patch('urllib.request.urlopen', side_effect=urlopen):
+            with self.assertRaisesRegex(Unavailable, 'transport_HTTP503'):
+                state._demand('pr', dict(number=7))
+            self.assertEqual((len(sent), len(state.lost_demands), state.demand_failures), (1, 1, 1))
+            for _ in range(3):
+                state.transport_hold = 0
+                state._demand('pr', dict(number=7))  # Sent once more, then counted and not repeated.
+        self.assertEqual((len(sent), state.demand_failures, len(state.repair_demands)), (2, 2, 1))
 
 
 if __name__ == '__main__':

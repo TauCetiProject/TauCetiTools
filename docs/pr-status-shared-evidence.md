@@ -15,7 +15,8 @@ comments are missing also requests its statuses, so that they can arrive before
 the next batch. A request that fails in transport does not count; the PR is
 reported as a transport failure, and the request is sent again, once, when the
 PR is checked after the hold. If that fails too, the request counts and is not
-repeated in that batch. After eight requests are lost in a row the batch stops
+repeated in that batch. A request the service answered with a success status
+counts whatever the reply holds. After eight requests are lost in a row the batch stops
 requesting repair and only reads. A request for repair is not complete evidence.
 
 The service's `X-TauCeti-Checked-Revision` header records the boundary through
