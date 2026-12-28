@@ -66,11 +66,14 @@ def normalized_pr(row):
 
 
 def affects(row, number, head):
-    """Conservative invalidation from the service's retained resource journal."""
+    """Conservative invalidation from the service's retained resource journal.
+
+    Covers the resources ``Evidence.read`` uses; other kinds cannot change a decision.
+    """
     kind, identity = row.get('kind'), row.get('id', '')
     if kind == 'pr':
         return identity == str(number)
-    if kind in {'issue_comments', 'review_comments', 'reviews', 'files'}:
+    if kind == 'issue_comments':
         if not isinstance(row.get('parent'), str) or not row['parent'].isdigit():
             raise Unavailable('change_parent_contract')
         return row['parent'] == str(number)
@@ -82,7 +85,7 @@ def affects(row, number, head):
             args = json.loads(args)
         except ValueError:
             return True
-        return ((operation in {'pr', 'issue_comments', 'review_comments', 'reviews', 'files'}
+        return ((operation in {'pr', 'issue_comments'}
                  and str(args.get('number')) == str(number))
                 or operation == 'statuses' and args.get('sha') == head)
     return kind == 'refs' and identity == 'refs/heads/main'
