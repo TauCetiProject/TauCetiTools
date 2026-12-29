@@ -211,6 +211,59 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(saved['active']['fresh'], [])
         self.assertEqual(saved['last_outcome']['reason'], 'background recheck budget reached')
 
+    def order(self, service, activity, *, event=(), stop_at=None, unavailable=()):
+        """The PRs one shared batch checks after ``activity``, ending at ``stop_at``.
+
+        ``event`` holds the PR of the event that started the run, if any.
+        """
+        from tauceti_tools.github_state import Unavailable
+        def assess(number):
+            if int(number) == stop_at:
+                raise core.RateLimited('quota')
+            if int(number) in unavailable:
+                raise Unavailable('coverage_statuses')
+        self.labels.reset_mock()
+        self.labels.side_effect = assess
+        revision = service.changes.return_value[0] + 1
+        service.changes.return_value = (revision, [dict(kind='pr', id=str(n)) for n in activity])
+        with patch.dict(os.environ, TAUCETI_PR_STATUS_SHARED_EVIDENCE='true'), \
+             patch('shared.State', return_value=service):
+            batch.main(self.args + [arg for n in event for arg in ('--pr', str(n))])
+        return [int(c.args[0]) for c in self.labels.call_args_list]
+
+    def test_shared_longest_waiting_own_activity_goes_first(self):
+        service = self.shared_service((1, 2, 3, 4, 5))
+        self.order(service, [], stop_at=1)  # Seeds the boundary; every PR waits as background work.
+        self.assertEqual(self.order(service, [4, 5], stop_at=4), [4])
+        # New activity on 5 does not cost it its place, and 1's wait as background work does not count.
+        self.assertEqual(self.order(service, [1, 2, 5], stop_at=4), [4])
+        self.assertEqual(self.read()['active']['fresh'], [4, 5, 1, 2])
+        # The event's own PR still goes first.
+        self.assertEqual(self.order(service, [3], event=[2], stop_at=1), [2, 4, 5, 1])
+        # Once checked, a PR starts waiting anew.
+        self.assertEqual(self.order(service, [2, 4]), [1, 3, 2, 4, 5])
+
+    def test_shared_unavailable_evidence_moves_behind_the_waiting_prs_but_not_new_ones(self):
+        service = self.shared_service((1, 2, 3, 4))
+        self.order(service, [])
+        self.assertEqual(self.order(service, [2, 3, 4], unavailable=[2], stop_at=4), [2, 3, 4])
+        self.assertEqual(self.read()['active']['fresh'], [4, 2])
+        self.assertEqual(self.order(service, [1]), [4, 2, 1, 3])
+
+    def test_shared_checkpoint_from_before_the_waiting_order_is_resumed(self):
+        service = self.shared_service((1, 2, 3, 4))
+        self.order(service, [])
+        saved = self.read()
+        # Newest activity first, and one PR of background work.
+        saved['active'] = dict(started_at='2026-10-19T08:10:00Z', completed={}, pending=[3, 4, 2], fresh=[3, 4])
+        self.path.write_text(json.dumps(saved))
+        self.assertEqual(self.order(service, [1], stop_at=2), [3, 4, 1, 2])
+        # A checkpoint older than the fresh list has only background work.
+        saved = self.read()
+        saved['active'] = dict(started_at='2026-10-19T08:10:00Z', completed={}, pending=[3, 4, 2])
+        self.path.write_text(json.dumps(saved))
+        self.assertEqual(self.order(service, [1]), [1, 3, 4, 2])
+
     def test_shared_background_cap_starts_at_dispatch_without_fresh_prs(self):
         service = self.shared_service((1, 2, 3))
         service.changes.return_value = (101, [dict(kind='refs', id='refs/heads/main')])
