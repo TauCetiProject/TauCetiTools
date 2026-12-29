@@ -173,7 +173,9 @@ def sources(root, selected):
     run("check_source_options.py", directory, root_module)
     boundary = re.compile(r"(?m)^\s*(?:public\s+)?import\s+(?:TauCetiRoadmap|TauCetiReview)\b")
     for path in [root_module, *directory.rglob("*.lean")]:
-        if boundary.search(path.read_text()):
+        text = path.read_text()
+        # The names are a cheap test that nearly every file fails; the pattern alone is slow.
+        if ("TauCetiRoadmap" in text or "TauCetiReview" in text) and boundary.search(text):
             raise Violation(f"{path}: library sources must not import roadmap/review modules")
     diff_guards(root, selected)
     print("local-sources: PASS", flush=True)
@@ -259,11 +261,14 @@ def dot_notation(root, selected, modules):
         "--context-cache",
         root / ".lake/dot-notation-context/context.json",
     ]
-    with scratch("local-dot-notation-") as directory:
-        if selected["mode"] == "scoped" or deletions_only(selected):
-            extract_tree(root, selected["merge_base"], library, directory)
-            args += ["--only-modules", modules, "--base-source-root", directory / library]
-        run("lint-dot-notation.py", *args)
+    if selected["mode"] == "scoped" or deletions_only(selected):
+        merge = selected["merge_base"]
+        # The lint reads base blobs without fetching. In a partial clone this diff, which needs both
+        # versions of each changed file, makes Git fetch them first. It overlooks edits Git was told
+        # to ignore (--assume-unchanged, --skip-worktree): the lint then checks every file.
+        git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", merge, "--", library)
+        args += ["--only-modules", modules, "--base-source-git", root, "--base-source-commit", merge]
+    run("lint-dot-notation.py", *args)
 
 
 def shims(root, selected, policy):
