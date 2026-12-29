@@ -1096,8 +1096,17 @@ export class RepositoryState extends DurableObject<Env> {
     if(!this.store.transactional)return this.atomic(state=>RepositoryState.prototype.configure.call(state,name),'other','configure');
     const repo=repository(this.env,name); if (!repo) throw new Error('repository not allowed');
     await this.setMeta('repository',repo);
-    for (const operation of ['repository','refs','open_prs','open_issues','recent_prs','recent_issues','pr_delta','issue_delta']) await this.enqueue({repository:repo.name,operation},operation==='open_prs' || operation.endsWith('_delta')?0:10);
+    for (const operation of ['repository','refs','open_prs','open_issues','recent_prs','recent_issues','pr_delta','issue_delta','issue_comment_delta']) await this.enqueue({repository:repo.name,operation},operation==='open_prs' || operation.endsWith('_delta')?0:10);
     await this.setAlarm(Date.now()+100);
+  }
+  async ensureCommentDelta(): Promise<void> {
+    // Existing repositories were configured before this listing existed.
+    // Recreate the job on cron/tick so a deploy starts the missed-edit backstop
+    // without waiting for a fresh bootstrap.
+    const repo=(await this.meta('repository'))?.name;if(!repo)return;
+    const q={repository:repo,operation:'issue_comment_delta'};
+    if((await this.store.exec('SELECT key FROM jobs WHERE key=?',queryKey(q))).toArray().length)return;
+    await this.enqueue(q,0);
   }
   async recordReviewStart(comment:any,received:number):Promise<void> {
     const marker=String(comment.body || '').match(/<!--tauceti-review-in-progress (.*?)-->/s);
@@ -1320,7 +1329,7 @@ export class RepositoryState extends DurableObject<Env> {
     ]);
   }
 
-  kind(q:Query): string { return ['open_prs','recent_prs','pr','pr_delta'].includes(q.operation)?'pr':['open_issues','recent_issues','issue_delta'].includes(q.operation)?'issue':q.operation; }
+  kind(q:Query): string { return ['open_prs','recent_prs','pr','pr_delta'].includes(q.operation)?'pr':['open_issues','recent_issues','issue_delta'].includes(q.operation)?'issue':q.operation==='issue_comment_delta'?'issue_comments':q.operation; }
   async statusRows(q:Query,allowObserved=false):Promise<any[]|null> {
     const key=queryKey(q),complete=await this.complete(q);
     if(!complete && !allowObserved)return null;
@@ -1594,7 +1603,7 @@ export class RepositoryState extends DurableObject<Env> {
     return {...result,data:rows.slice(offset,end),...(end<rows.length?{cursor:id+':'+end}:{})};
   }
   async interval(q:Query): Promise<number> {
-    if (q.operation==='pr_delta' || q.operation==='issue_delta') return 60000;
+    if (q.operation.endsWith('_delta')) return 60000;
     if (q.operation==='open_prs') {
       const unknown=(await this.store.exec("SELECT s.number FROM members m "+collectionJoin(this.store)+" survey_inventory s ON s.number=m.id WHERE m.collection=? AND json_extract(s.data,'$.state')='OPEN' AND json_extract(s.data,'$.mergeable')='UNKNOWN' LIMIT 1",queryKey(q))).toArray().length>0;
       return unknown?60000:300000;
@@ -1774,9 +1783,9 @@ export class RepositoryState extends DurableObject<Env> {
   }
   async nextRefreshCursor(q:Query,result:any,started:number):Promise<string|undefined>{
     let next=result.cursor;
-    if(['pr_delta','issue_delta'].includes(q.operation) && Array.isArray(result.data)){
+    if(q.operation.endsWith('_delta') && Array.isArray(result.data)){
       const watermark=(await this.meta(q.operation+'_watermark')) || started;
-      if(result.data.some((r:any)=>Date.parse(r.updatedAt)<watermark-300000))next=undefined;
+      if(result.data.some((r:any)=>Date.parse(r.updatedAt || r.updated_at)<watermark-300000))next=undefined;
     }
     if(q.operation.startsWith('recent_') && Array.isArray(result.data) && result.data.some((r:any)=>Date.parse(r.updatedAt)<Date.now()-30*86400000))next=undefined;
     return next;
@@ -2163,6 +2172,15 @@ export class RepositoryState extends DurableObject<Env> {
       for await (const row of this.publicationRows(q,rows,publicationStore)) {
         if (q.operation.startsWith('recent_') && Date.parse(row.updatedAt)<Date.now()-30*86400000) continue;
         const id=q.operation==='files'?String(q.args?.number)+':'+String(row.filename):this.id(q.operation,row); memberIDs.add(id);
+        if (q.operation==='issue_comment_delta') {
+          const number=String(row.issue_url || '').match(/\/issues\/([1-9][0-9]*)$/)?.[1];
+          if(!number)throw Error('malformed comment issue');
+          if (await this.put('issue_comments',id,row,started,false,number)) {
+            acceptedIDs.add(id);
+            await this.membership(queryKey({operation:'issue_comments',args:{number:decimalArgument(number)}}),id,true);
+          }
+          continue;
+        }
         if (kind==='pr') {
           const prior=(await this.store.exec<any>('SELECT data,updated,observed FROM resources WHERE kind=? AND id=?','pr',id)).toArray()[0];
           const before=prior?await this.decode(prior.data):null;
@@ -2171,6 +2189,10 @@ export class RepositoryState extends DurableObject<Env> {
         }
         if (await this.put(kind,id,row,started,false,String(q.args?.number || q.args?.id || q.args?.sha || ''))) acceptedIDs.add(id);
       }
+      // A repository-wide comment listing is not a complete per-PR history.
+      // It updates the issue_comments rows it observed and leaves membership
+      // of comments outside that page untouched.
+      if(q.operation!=='issue_comment_delta'){
       // Keep newer webhook membership when the reconciliation began before that event.
       const prior=await this.scanRows('SELECT m.id,r.observed FROM members m LEFT JOIN resources r ON r.kind=? AND r.id=m.id WHERE m.collection=?',kind,job.key);
       // A REST offset can shift when another PR closes between pages. Absence
@@ -2193,6 +2215,7 @@ export class RepositoryState extends DurableObject<Env> {
         if(this.store instanceof ReadCacheStore){const known=new Set(prior.map(row=>row.id));for(const id of memberIDs)this.store.seed('SELECT id FROM members WHERE collection=? AND id=?',[job.key,id],known.has(id)?[{id}]:[]);}
         for(const id of memberIDs)await this.membership(job.key,id,true);
       }
+      }
     }
     if (job.lease_id && (await this.store.exec<any>('SELECT lease_id FROM jobs WHERE key=?',job.key)).toArray()[0]?.lease_id!==job.lease_id) throw new LeaseLost();
     if (!(await this.store.exec('SELECT key FROM collections WHERE key=? AND complete=1',job.key)).toArray().length) await this.nextRevision('collection',job.key);
@@ -2210,6 +2233,7 @@ export class RepositoryState extends DurableObject<Env> {
       result.data=undefined;scalar=undefined;this.preparedEncodings?.clear();
     }
     const deltaRepairs:{q:Query,priority:number,dirty?:boolean}[]=[];
+    if (q.operation==='issue_comment_delta') await this.setMeta(q.operation+'_watermark',started);
     if (['pr_delta','issue_delta'].includes(q.operation)) {
       const operation=q.operation==='pr_delta'?'open_prs':'open_issues', inventory=queryKey({operation});
       for await (const row of this.publicationRows(q,rows,publicationStore)) {
@@ -4081,7 +4105,7 @@ export class RepositoryState extends DurableObject<Env> {
         if (!(await this.meta('repository'))) {
           if(this.store.backend==='postgres')return json({ok:false,reason:'repository_unconfigured'},409);
           await this.configure((await req.json() as any).repository);
-        }
+        } else try {await this.ensureCommentDelta();} catch(error) {this.noteFailure('issue_comment_delta',error);}
         await this.optionalAsync('alarm',async ()=>(await this.setAlarm(Date.now()+100)));
         this.startStorageMaintenance();
         if(this.store.backend==='postgres')this.ctx.waitUntil(this.alarm());

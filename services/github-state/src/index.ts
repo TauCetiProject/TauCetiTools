@@ -239,7 +239,7 @@ export default {
       if (url.pathname==='/admin/reference' && req.method==='POST') {
         if (env.REFERENCE_READS!=='true' || !await authorize(req,env,undefined,true)) return json({error:'unauthorized'},401);
         const input:any=await req.json();
-        try {validateQuery(['pr_delta','issue_delta'].includes(input.query?.operation)?{...input.query,operation:'open_prs'}:input.query);} catch {return json({error:'invalid_query'},400);}
+        try {validateQuery(['pr_delta','issue_delta','issue_comment_delta'].includes(input.query?.operation)?{...input.query,operation:'open_prs'}:input.query);} catch {return json({error:'invalid_query'},400);}
         const repo=repository(env,input.query.repository);
         if (!repo || input.api && !['core','graphql'].includes(input.api) || input.page && (!Number.isInteger(input.page) || input.page<1)) return json({error:'invalid_query'},400);
         if (input.since && (input.query.operation!=='workflow_runs' || !Number.isFinite(Date.parse(input.since)))) return json({error:'invalid_query'},400);

@@ -45,6 +45,9 @@ export function recipes(repository: string, q: Query, cursor?: string, page = 1)
   switch (q.operation) {
     case 'pr_delta': return [gql(`pullRequests(first:100,after:$cursor,orderBy:{field:UPDATED_AT,direction:DESC}){${PAGE} nodes{${PR}}}`,['pullRequests'],pr),rest('/pulls' + suffix + '&state=all&sort=updated&direction=desc',pr)];
     case 'issue_delta': return [gql(`issues(first:100,after:$cursor,orderBy:{field:UPDATED_AT,direction:DESC}){${PAGE} nodes{number title body state updatedAt createdAt url author{login __typename} labels(first:100){totalCount nodes{name}}}}`,['issues'],issue),rest('/issues' + suffix + '&state=all&sort=updated&direction=desc',issue)];
+    // Comment edits bump the comment updated_at, not the parent PR. A
+    // repository-wide updated listing is the missed-webhook backstop.
+    case 'issue_comment_delta': return [rest('/issues/comments' + suffix + '&sort=updated&direction=desc',comment)];
     case 'open_prs': return [gql(`pullRequests(states:OPEN,first:100,after:$cursor,orderBy:{field:CREATED_AT,direction:ASC}){${PAGE} nodes{${PR}}}`,['pullRequests'],pr), rest('/pulls' + suffix + '&state=open&sort=created&direction=asc',pr)];
     case 'open_issues': return [gql(`issues(states:OPEN,first:100,after:$cursor,orderBy:{field:CREATED_AT,direction:ASC}){${PAGE} nodes{number title body state updatedAt createdAt url author{login __typename} labels(first:100){totalCount nodes{name}}}}`,['issues'],issue),rest('/issues' + suffix + '&state=open&sort=created&direction=asc',issue)];
     case 'recent_prs': return [rest('/pulls' + suffix + '&state=closed&sort=updated&direction=desc',pr)];
@@ -88,12 +91,13 @@ function validateRow(recipe:Recipe,row:any):void {
     if(!numberIdentity(row.number) || !['OPEN','CLOSED','open','closed'].includes(row.state))throw new UpstreamDataError('malformed issue header');
   }else if(operation==='files') {if(typeof row.filename!=='string')throw new UpstreamDataError('malformed file');}
   else if(operation==='refs') {if(typeof row.ref!=='string')throw new UpstreamDataError('malformed reference');}
-  else if(['issue_comments','review_comments','reviews','reactions','workflow_jobs','workflow_runs','checks','review_threads'].includes(operation)) {
+  else if(['issue_comments','issue_comment_delta','review_comments','reviews','reactions','workflow_jobs','workflow_runs','checks','review_threads'].includes(operation)) {
     if(operation!=='reactions' || recipe.api!=='graphql')if(!identity(row.fullDatabaseId ?? row.id))throw new UpstreamDataError('malformed resource identity');
-    if(['issue_comments','review_comments'].includes(operation)) {
+    if(['issue_comments','issue_comment_delta','review_comments'].includes(operation)) {
       if(typeof row.body!=='string')throw new UpstreamDataError('malformed comment body');
       if(recipe.api==='graphql' && (!numberIdentity(row.fullDatabaseId) || row.replyTo && !numberIdentity(row.replyTo.fullDatabaseId)))throw new UpstreamDataError('upstream_identity_unavailable');
     }
+    if(operation==='issue_comment_delta' && !/\/issues\/[1-9][0-9]*$/.test(String(row.issue_url || '')))throw new UpstreamDataError('malformed comment issue');
     if(operation==='reactions' && recipe.api==='graphql' && !numberIdentity(row.databaseId))throw new UpstreamDataError('upstream_identity_unavailable');
     if(operation==='review_threads') {
       if(!Array.isArray(row.comments?.nodes) || typeof row.comments?.pageInfo?.hasNextPage!=='boolean' || row.comments.pageInfo.hasNextPage && (typeof row.comments.pageInfo.endCursor!=='string' || !row.comments.pageInfo.endCursor))throw new UpstreamDataError('malformed thread comments');
