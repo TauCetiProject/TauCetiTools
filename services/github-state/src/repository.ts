@@ -786,6 +786,13 @@ export class RepositoryState extends DurableObject<Env> {
     }
     return true;
   }
+  async observeCommentRemoval(kind:string,id:string,started:number): Promise<void> {
+    if(!this.store.transactional)return this.atomic(state=>RepositoryState.prototype.observeCommentRemoval.call(state,kind,id,started));
+    // Keep the fence strictly after this refresh start so a same-millisecond
+    // older listing cannot pass put()'s observed>started check.
+    const observed=Math.max(Date.now(),started+1);
+    await this.store.exec('UPDATE resources SET observed=? WHERE kind=? AND id=? AND tombstone=0 AND observed<?',observed,kind,id,observed);
+  }
   async membership(key:string,id:string,included:boolean): Promise<void> {
     if(!this.store.transactional)return this.atomic(state=>RepositoryState.prototype.membership.call(state,key,id,included));
     const exists=(await this.store.exec('SELECT id FROM members WHERE collection=? AND id=?',key,id)).toArray().length>0;
@@ -2177,7 +2184,12 @@ export class RepositoryState extends DurableObject<Env> {
           if(!number)throw Error('malformed comment issue');
           if (await this.put('issue_comments',id,row,started,false,number)) {
             acceptedIDs.add(id);
-            await this.membership(queryKey({operation:'issue_comments',args:{number:decimalArgument(number)}}),id,true);
+            // A newer complete history may already have dropped this comment.
+            // That removal advances observed, so put() rejects the older row;
+            // do not restore membership if the resource is gone or tombstoned.
+            const current=(await this.store.exec<any>('SELECT tombstone,observed FROM resources WHERE kind=? AND id=?','issue_comments',id)).toArray()[0];
+            if(current && !current.tombstone && !(current.observed>started))
+              await this.membership(queryKey({operation:'issue_comments',args:{number:decimalArgument(number)}}),id,true);
           }
           continue;
         }
@@ -2201,7 +2213,12 @@ export class RepositoryState extends DurableObject<Env> {
       if(this.store instanceof ReadCacheStore)for(const row of prior)this.store.seed('SELECT id FROM members WHERE collection=? AND id=?',[job.key,row.id],[{id:row.id}]);
       const openInventory=['open_prs','open_issues'].includes(q.operation);
       const commentHistory=q.operation==='issue_comments' || q.operation==='review_comments';
-      for (const row of prior) if (!(openInventory && result.api==='core') && !memberIDs.has(row.id) && (commentHistory?row.observed<started:row.observed<=started)) await this.membership(job.key,row.id,false);
+      for (const row of prior) if (!(openInventory && result.api==='core') && !memberIDs.has(row.id) && (commentHistory?row.observed<started:row.observed<=started)) {
+        await this.membership(job.key,row.id,false);
+        // Membership removal alone leaves the resource writable. Advance the
+        // observed fence so an older comment delta cannot resurrect the row.
+        if(commentHistory)await this.observeCommentRemoval(kind,row.id,started);
+      }
       if(openInventory){
         const decided=new Set<string>();
         // Decide once per ID from the final stored resource, after every put.
@@ -2279,7 +2296,10 @@ export class RepositoryState extends DurableObject<Env> {
       }
       const prior=await this.scanRows('SELECT m.id,r.observed FROM members m LEFT JOIN resources r ON r.kind=? AND r.id=m.id WHERE m.collection=?','review_comments',flatKey);
       if(this.store instanceof ReadCacheStore)for(const row of prior)this.store.seed('SELECT id FROM members WHERE collection=? AND id=?',[flatKey,row.id],[{id:row.id}]);
-      for (const row of prior) if (!ids.has(row.id) && row.observed<started) await this.membership(flatKey,row.id,false);
+      for (const row of prior) if (!ids.has(row.id) && row.observed<started) {
+        await this.membership(flatKey,row.id,false);
+        await this.observeCommentRemoval('review_comments',row.id,started);
+      }
       if(this.store instanceof ReadCacheStore){const known=new Set(prior.map(row=>row.id));for(const id of ids)this.store.seed('SELECT id FROM members WHERE collection=? AND id=?',[flatKey,id],known.has(id)?[{id}]:[]);}
       for (const id of ids) await this.membership(flatKey,id,true);
       if (!(await this.store.exec('SELECT key FROM collections WHERE key=? AND complete=1',flatKey)).toArray().length) await this.nextRevision('collection',flatKey);

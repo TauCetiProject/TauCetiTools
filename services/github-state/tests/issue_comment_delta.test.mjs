@@ -95,6 +95,29 @@ test('an older comment delta cannot overwrite a newer webhook edit',async()=>{
  }finally{db.close();}
 });
 
+test('an older comment delta cannot restore a comment dropped by a newer full-history refresh',async()=>{
+ const {state,db}=await fixture();
+ try{
+  const key='issue_comments:{"number":7}',row=comment('live scoreboard','2026-12-28T11:20:19Z');
+  await db.prepare('INSERT INTO collections VALUES(?,?,?,?,?,?,?)').run(key,'issue_comments','{"number":7}',1,Date.now(),1,null);
+  await state.put('pr','7',{number:7,state:'OPEN',headRefOid:'a'.repeat(40)});
+  await state.put('issue_comments',row.id,row,Date.now()-1000,false,'7');
+  await state.membership(key,row.id,true);
+  await state.enqueue({repository:'org/repo',operation:'issue_comment_delta'},0);
+  await state.enqueue({repository:'org/repo',operation:'issue_comments',args:{number:7}},0);
+  const deltaJob=await state.claim((await db.prepare("SELECT * FROM jobs WHERE key='issue_comment_delta:{}'").get()));
+  let enter,release;const ready=new Promise(r=>enter=r),gate=new Promise(r=>release=r);
+  state.env={...state.env,INSTALLATIONS:{idFromName:id=>id,get:()=>({fetch:async()=>{enter();await gate;return Response.json({api:'core',data:[row]});}})}};
+  const delta=state.refresh(deltaJob);await ready;
+  const history=await state.claim((await db.prepare('SELECT * FROM jobs WHERE key=?').get(key)));
+  await state.refresh(history,{api:'core',data:[]});
+  assert.deepEqual(await state.rows({repository:'org/repo',operation:'issue_comments',args:{number:7}}),[]);
+  release();await delta;
+  assert.deepEqual(await state.rows({repository:'org/repo',operation:'issue_comments',args:{number:7}}),[],'a completed deletion must survive the older overlapping delta');
+  assert.equal((await db.prepare('SELECT COUNT(*) n FROM members WHERE collection=? AND id=?').get(key,row.id)).n,0);
+ }finally{db.close();}
+});
+
 test('cron recreates a missing comment delta job on an already configured repository',async()=>{
  const {state,db}=await fixture();
  try{
