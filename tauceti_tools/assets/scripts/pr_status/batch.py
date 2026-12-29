@@ -484,6 +484,8 @@ def main(argv=None):
                         state[field].pop(key, None)
             if fresh is not None:
                 active['fresh'] = [n for n in active['pending'] if n in fresh]
+            # The queue can also hold issue numbers, which have no commits to fetch.
+            core.transport.upcoming = [n for n in active['pending'] if str(n) in state['shared_discovery']['heads']]
         elif state['active'] is None:
             started = iso(dt.datetime.now(dt.timezone.utc))
             since = iso(dt.datetime.fromisoformat(state['watermark'].replace('Z', '+00:00')) - dt.timedelta(minutes=2))
@@ -554,6 +556,7 @@ def main(argv=None):
             finally:
                 with lock:
                     fresh_done(number)
+                    core.transport.finished(number)
 
         def assess(number):
             while True:
