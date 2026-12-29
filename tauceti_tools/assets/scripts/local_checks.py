@@ -173,7 +173,9 @@ def sources(root, selected):
     run("check_source_options.py", directory, root_module)
     boundary = re.compile(r"(?m)^\s*(?:public\s+)?import\s+(?:TauCetiRoadmap|TauCetiReview)\b")
     for path in [root_module, *directory.rglob("*.lean")]:
-        if boundary.search(path.read_text()):
+        text = path.read_text()
+        # The names are a cheap test that nearly every file fails; the pattern alone is slow.
+        if ("TauCetiRoadmap" in text or "TauCetiReview" in text) and boundary.search(text):
             raise Violation(f"{path}: library sources must not import roadmap/review modules")
     diff_guards(root, selected)
     print("local-sources: PASS", flush=True)

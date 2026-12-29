@@ -12,8 +12,12 @@ macro bodies still need review; dynamically assembled commands are outside this 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable, Iterator
+import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 
 from lean_source import strip_comments_and_strings
 
@@ -204,23 +208,105 @@ def forbidden_tokens(source: str) -> dict[int, set[str]]:
     return problems
 
 
+def process_count() -> int:
+    """LEAN_NUM_THREADS, else the cores this process may use up to 16 (lint-env.sh's cap)."""
+    value = os.environ.get("LEAN_NUM_THREADS", "").strip()
+    if value.isascii() and value.isdigit() and int(value) > 0:
+        return int(value)
+    try:
+        cores = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):  # macOS has no such call; a sandbox may refuse it
+        cores = os.cpu_count() or 1
+    return min(cores, 16)
+
+
+def check(paths: Iterable[Path]) -> bool:
+    """Report the forbidden tokens of these files; whether there were any."""
+    failed = False
+    for path in paths:
+        for line, tokens in forbidden_tokens(path.read_text(encoding="utf-8")).items():
+            spellings = ", ".join(sorted(tokens))
+            print(f"{path}:{line}: forbidden library source token(s): {spellings}; "
+                  "move tooling to scripts/ (only local macros and the whole-line "
+                  "`set_option doc.verso true` are allowed). Strings, quoted "
+                  "names, and comments containing double quotes are checked conservatively.")
+            failed = True
+    return failed
+
+
+PART_MINIMUM = 500  # files; a smaller part is not worth a process
+REJECTED = 3  # a part's exit status for forbidden tokens; an uncaught exception would also give 1
+
+
+def listed_files() -> Iterator[Path]:
+    """The NUL-separated files on standard input, for as long as the process that listed them runs."""
+    parent = os.getppid()
+    for name in filter(None, sys.stdin.buffer.read().split(b"\0")):
+        if os.getppid() != parent:
+            raise SystemExit(2)
+        yield Path(os.fsdecode(name))
+
+
+def start(part: list[Path]) -> subprocess.Popen | None:
+    """This script checking `part` in a process of its own, or None if none can be started."""
+    try:
+        process = subprocess.Popen([sys.executable, __file__, "--stdin0"],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    except OSError:
+        return None
+    try:
+        with process.stdin:
+            process.stdin.write(b"\0".join(map(os.fsencode, part)))
+    except OSError:
+        pass  # It died already; its exit status says so.
+    return process
+
+
+def check_parts(paths: list[Path]) -> bool:
+    """`check`, with the files split over processes and their reports printed in order."""
+    count = max(1, min(process_count(), len(paths) // PART_MINIMUM))
+    size = max(1, -(-len(paths) // count))
+    first, *rest = [paths[i:i + size] for i in range(0, len(paths), size)] or [[]]
+    processes: list[subprocess.Popen | None] = []
+    try:
+        for part in rest:
+            processes.append(start(part))
+        failed = check(first)
+        for part, process in zip(rest, processes, strict=True):
+            report = process.stdout.read() if process else b""
+            status = process.wait() if process else None
+            if status not in (0, 2, REJECTED):  # not started, killed or crashed: check its files here
+                failed |= check(part)
+                continue
+            sys.stdout.flush()
+            sys.stdout.buffer.write(report)
+            if status == 2:
+                raise SystemExit(2)
+            failed |= status == REJECTED
+        return failed
+    finally:
+        for process in filter(None, processes):
+            process.kill()
+            process.wait()
+            process.stdout.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("paths", nargs="+", type=Path)
+    parser.add_argument("paths", nargs="*", type=Path)
+    parser.add_argument("--stdin0", action="store_true",
+                        help="internal: check the NUL-separated files on standard input; "
+                             f"exit {REJECTED} if any is rejected")
     args = parser.parse_args()
+    if args.stdin0 == bool(args.paths):
+        parser.error("give either paths or --stdin0")
+    if args.stdin0:
+        return REJECTED if check(listed_files()) else 0
     failed = False
     for root in args.paths:
         if not root.exists():
             parser.error(f"source path does not exist: {root}")
-        paths = sorted(root.rglob("*.lean")) if root.is_dir() else [root]
-        for path in paths:
-            for line, tokens in forbidden_tokens(path.read_text(encoding="utf-8")).items():
-                spellings = ", ".join(sorted(tokens))
-                print(f"{path}:{line}: forbidden library source token(s): {spellings}; "
-                      "move tooling to scripts/ (only local macros and the whole-line "
-                      "`set_option doc.verso true` are allowed). Strings, quoted "
-                      "names, and comments containing double quotes are checked conservatively.")
-                failed = True
+        failed |= check_parts(sorted(root.rglob("*.lean")) if root.is_dir() else [root])
     return int(failed)
 
 

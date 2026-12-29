@@ -47,6 +47,19 @@ class LocalChecks(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(["git", *args], stderr=subprocess.DEVNULL, text=True).strip()
 
+    def test_sources_reject_roadmap_and_review_imports(self):
+        source = self.root / "TauCeti/A.lean"
+        selected = checks.scope(self.root, self.base, "ordinary")
+        with patch.object(checks, "run"), patch.object(checks, "diff_guards"):
+            for text in ("import TauCetiRoadmap.A", "  public  import TauCetiReview", "import\n  TauCetiReview.X"):
+                source.write_text("module\n" + text + "\n")
+                with self.subTest(text=text), self.assertRaisesRegex(checks.Violation, "A.lean"):
+                    checks.sources(self.root, selected)
+            for text in ("-- import TauCetiRoadmap", "import TauCetiRoadmapping", "/-! See TauCetiReview. -/"):
+                source.write_text("module\n" + text + "\n")
+                with self.subTest(text=text), contextlib.redirect_stdout(io.StringIO()):
+                    checks.sources(self.root, selected)
+
     def test_verify_orders_sources_before_one_build_and_reuses_ci_helpers(self):
         calls = []
         with (
