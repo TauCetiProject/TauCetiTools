@@ -1019,12 +1019,14 @@ class SharedFilesTests(unittest.TestCase):
         self.assertIn("alters which namespaces", self.against_git(source=deep)[1])
 
     def test_missing_objects_and_wrong_options_never_pass(self):
-        self.commit(Types=self.TYPE.format("T0"))
+        self.commit(Types=self.TYPE.format("T0"), Use=self.USE.format("T0"))
         (self.source / "Types.lean").write_text("module\n")
         blob = self.git("rev-parse", "HEAD:TauCeti/Types.lean")
         (self.repo / ".git/objects" / blob[:2] / blob[2:]).unlink()
         with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(self.against_git()[0], 2)
+            code, output = self.against_git()
+            self.assertEqual((code, "checking every file" in output), (1, True))
+            self.assertEqual(self.lint("--base-source-git", str(self.repo))[0], 2)  # as CI runs it
             self.base = "0" * 40
             self.assertEqual(self.against_git()[0], 2)
             for wrong in (["--base-source-commit", "a" * 40],

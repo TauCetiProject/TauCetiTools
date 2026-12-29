@@ -1136,9 +1136,9 @@ def git_lean_blobs(checkout: pathlib.Path, directory: str,
     return wanted
 
 
-def git_blob_id(data: bytes) -> str:
-    """Git's object id for a file with this content (in a SHA-1 repository)."""
-    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
+def git_blob_id(data: bytes, algorithm: str = "sha1") -> str:
+    """Git's object id for a file with this content, in a repository using this hash."""
+    return hashlib.new(algorithm, b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
 
 
 def _decoded(data: bytes) -> str:
@@ -1155,13 +1155,14 @@ def ownership_against_git(paths: Iterable[pathlib.Path], checkout: pathlib.Path,
     object id rather than by a list of changed paths, so no edit Git was told to ignore is missed.
     """
     base = {object_id for _, object_id in blobs}
+    algorithm = "sha256" if any(len(object_id) == 64 for object_id in base) else "sha1"
     shared: set[str] = set()
     new: list[pathlib.Path] = []
 
     def shared_texts():
         for path in paths:
             data = path.read_bytes()
-            object_id = git_blob_id(data)
+            object_id = git_blob_id(data, algorithm)
             if object_id in base:
                 shared.add(object_id)
                 yield _decoded(data)
@@ -1173,6 +1174,10 @@ def ownership_against_git(paths: Iterable[pathlib.Path], checkout: pathlib.Path,
     gone = [blob for blob in blobs if blob[1] not in shared]
     with contextlib.closing(_git_blob_texts(checkout, _git_command(checkout), gone)) as stream:
         return owned, common | own_declaration_paths_parallel((text for _, text in stream), context)
+
+
+class MissingGitObject(OSError):
+    """Git does not have a blob its tree names, as in a partial clone."""
 
 
 class _GitWatchdog:
@@ -1254,6 +1259,8 @@ def _git_blob_texts(checkout: pathlib.Path, command: list[str], wanted: list[tup
             for path, object_id in wanted:
                 with watchdog.reading():
                     header = batch.stdout.readline().split()
+                    if header == [object_id.encode(), b"missing"]:
+                        raise MissingGitObject(f"missing Git object for merge-base source {path}")
                     if len(header) != 3 or header[0].decode() != object_id or header[1] != b"blob":
                         raise unexpected(path)
                     size = int(header[2])
@@ -1311,7 +1318,8 @@ def _main(argv: list[str] | None) -> int:
                              "from Git objects, at --source-root's path in that checkout if it "
                              "lies there, else at its name; contents a file still has are not read")
     parser.add_argument("--base-source-commit", default=None,
-                        help="with --base-source-git, the merge base's object id, if not HEAD")
+                        help="with --base-source-git, the merge base's object id, if not HEAD; "
+                             "every file is checked if Git lacks a source it needs from there")
     args = parser.parse_args(argv)
     if args.base_source_commit is not None and (
             args.base_source_git is None or not re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", args.base_source_commit)):
@@ -1347,8 +1355,15 @@ def _main(argv: list[str] | None) -> int:
             directory = args.source_root.name
         blobs = git_lean_blobs(checkout, directory, args.base_source_commit or "HEAD")
     if blobs is not None:
-        owned, base_owned = ownership_against_git(paths, checkout, blobs, context)
-    else:
+        try:
+            owned, base_owned = ownership_against_git(paths, checkout, blobs, context)
+        except MissingGitObject:
+            # A developer's partial clone may lack the base of an edit Git was told to ignore, so
+            # check every file. CI, which names no commit, made its base checkout: there it fails.
+            if args.base_source_commit is None:
+                raise
+            blobs = None
+    if blobs is None:
         owned = own_declaration_paths_parallel(map(read_source, paths), context)
         base = args.base_source_root
         if only is not None and args.base_source_git is None and base is not None and base.is_dir():

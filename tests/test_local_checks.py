@@ -197,49 +197,84 @@ class LocalChecks(unittest.TestCase):
                     checks.shims(self.root, selected, "ordinary")
         self.assertEqual(list(scratch_root.iterdir()), [])
 
-    def test_dot_notation_in_a_partial_clone_fetches_only_the_deleted_source(self):
+    def partial_clone(self, object_format="sha1"):
+        """A clone without blobs whose files came from elsewhere, and its base commit.
+
+        A.lean owns a type that B.lean uses.
+        """
+        shutil.rmtree(self.root / ".git")
+        self.git("init", "-q", f"--object-format={object_format}")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@example.org")
         (self.root / "TauCeti/A.lean").write_text("namespace TauCeti\nstructure Foo where\nend TauCeti\n")
         (self.root / "TauCeti/B.lean").write_text(
             "namespace TauCeti.Foo\ndef misplaced (x : Foo) := x\nend TauCeti.Foo\n"
         )
         mathlib = self.root / ".lake/packages/mathlib/Mathlib"
-        mathlib.mkdir(parents=True)
+        mathlib.mkdir(parents=True, exist_ok=True)
         (mathlib / "Foo.lean").write_text("namespace Foo\nend Foo\n")
-        self.git("add", "TauCeti")
+        self.git("add", "TauCeti", "TauCeti.lean")
         self.git("commit", "-qm", "types")
         self.git("config", "uploadpack.allowFilter", "true")
         self.git("config", "uploadpack.allowAnySHA1InWant", "true")
         base = self.git("rev-parse", "HEAD")
         clone = self.root / "clone"
+        shutil.rmtree(clone, ignore_errors=True)
         self.git("clone", "-q", "--no-checkout", "--filter=blob:none", self.root.as_uri(), str(clone))
-        # A checkout whose files came from elsewhere: Git holds none of their blobs.
         self.git("-C", str(clone), "read-tree", "HEAD")
         shutil.copytree(self.root / "TauCeti", clone / "TauCeti")
         shutil.copy(self.root / "TauCeti.lean", clone)
         shutil.copytree(self.root / ".lake", clone / ".lake")
         self.git("-C", str(clone), "update-index", "--refresh")
         (clone / ".git/info/exclude").write_text(".lake\n")
+        return clone, base
+
+    def lint_clone(self, clone, base):
+        """Run the final lint command of the local check; also count the blobs fetched for it."""
 
         def missing():
             return self.git("-C", str(clone), "rev-list", "--objects", "--missing=print", "HEAD").count("?")
 
         before = missing()
-        (clone / "TauCeti/A.lean").unlink()
         selected = checks.scope(clone, base, "ordinary")
         modules = self.root / "modules.txt"
         modules.write_text("")
         with patch.object(checks, "run") as run:
             checks.dot_notation(clone, selected, modules)
         self.assertIn("--base-source-git", run.call_args.args)
-        self.assertEqual(before - missing(), 1)
+        fetched = before - missing()
         result = subprocess.run(
             [sys.executable, str(SCRIPTS / run.call_args.args[0]), *map(str, run.call_args.args[1:])],
             capture_output=True,
             text=True,
         )
-        # The type is gone, so its use in the untouched file is reported.
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("TauCeti/B.lean:2:0: error", result.stdout)
+        return result, fetched
+
+    def test_dot_notation_in_a_partial_clone_fetches_only_the_deleted_source(self):
+        for object_format in ("sha1", "sha256"):
+            with self.subTest(object_format):
+                clone, base = self.partial_clone(object_format)
+                (clone / "TauCeti/A.lean").unlink()
+                result, fetched = self.lint_clone(clone, base)
+                self.assertEqual(fetched, 1)
+                # The type is gone, so its use in the untouched file is reported.
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("alters which namespaces", result.stdout)
+                self.assertIn("TauCeti/B.lean:2:0: error", result.stdout)
+
+    def test_dot_notation_in_a_partial_clone_with_an_edit_git_ignores_checks_every_file(self):
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            for text, code in (("module\n", 1), (None, 0)):
+                with self.subTest(flag, code=code):
+                    clone, base = self.partial_clone()
+                    self.git("-C", str(clone), "update-index", flag, "TauCeti/A.lean")
+                    source = clone / "TauCeti/A.lean"
+                    source.write_text(text or source.read_text() + "-- edited\n")
+                    result, fetched = self.lint_clone(clone, base)
+                    self.assertEqual(fetched, 0)
+                    self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                    self.assertIn("no merge-base sources", result.stdout)
+                    self.assertEqual("TauCeti/B.lean:2:0: error" in result.stdout, code == 1)
 
     def terminated_child(self, body, scratch_root):
         """Run `body` under the local checks' signal handling, SIGTERM it once it reports ready."""

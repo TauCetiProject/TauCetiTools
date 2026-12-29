@@ -262,7 +262,8 @@ def dot_notation(root, selected, modules):
     if selected["mode"] == "scoped" or deletions_only(selected):
         merge = selected["merge_base"]
         # The lint reads base blobs without fetching. In a partial clone this diff, which needs both
-        # versions of each changed file, makes Git fetch them first.
+        # versions of each changed file, makes Git fetch them first. It overlooks edits Git was told
+        # to ignore (--assume-unchanged, --skip-worktree): the lint then checks every file.
         git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", merge, "--", library)
         args += ["--only-modules", modules, "--base-source-git", root, "--base-source-commit", merge]
     run("lint-dot-notation.py", *args)
