@@ -63,11 +63,13 @@ Only python3's standard library and an authenticated `gh` CLI are required.
 """
 
 import json
+import os
 import subprocess
 import sys
 import time
 
 import core
+import stale_imports
 
 REPO = core.REPO
 LABEL = "merge-conflict"
@@ -101,7 +103,7 @@ query($owner:String!, $name:String!, $cursor:String) {
                  orderBy:{field:CREATED_AT, direction:ASC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number mergeable baseRefName
+        number mergeable baseRefName baseRefOid headRefOid isDraft
         labels(first:100) { nodes { name } }
       }
     }
@@ -155,6 +157,8 @@ def _row(node):
         "base": node.get("baseRefName") or "the base branch",
         "labels": [l["name"] for l in (node.get("labels") or {}).get("nodes", [])],
     }
+    if node.get("headRefOid") and node.get("baseRefOid"):
+        row.update(head_oid=node["headRefOid"], base_oid=node["baseRefOid"], draft=node.get("isDraft", True))
     # The nested connection is not paginated. 100 is far past anything this
     # repo uses, but a PR that hit the cap could hide our own label from us
     # and be commented on twice, so say so rather than fail silently.
@@ -171,7 +175,7 @@ def prs_by_number(numbers):
     for start in range(0, len(numbers), 100):
         fields = " ".join(
             f"pr{n}: pullRequest(number:{int(n)}) "
-            "{ number state mergeable baseRefName labels(first:100) { nodes { name } } }"
+            "{ number state mergeable baseRefName baseRefOid headRefOid isDraft labels(first:100) { nodes { name } } }"
             for n in numbers[start:start + 100])
         query = f"query($owner:String!, $name:String!) {{ repository(owner:$owner, name:$name) {{ {fields} }} }}"
         page = json.loads(_gh(["api", "graphql", "-f", f"query={query}",
@@ -287,6 +291,52 @@ def reconcile(pr, dry_run=False):
     return "labelled"
 
 
+def import_candidate(pr):
+    labels = {name.lower() for name in pr["labels"]}
+    return (pr["base"] == "main" and pr["conflicting"] is False and not pr.get("draft", True)
+            and pr.get("head_oid") and pr.get("base_oid") and len(labels) < 100
+            and not labels.intersection(HOLD_LABELS | core.KEEP_LABELS | {core.QUEUE_LABEL}))
+
+
+def warn_stale_imports(prs, dry_run):
+    """Advisory only. Never set merge-conflict or change the PR's lifecycle."""
+    run = int(os.environ.get("GITHUB_RUN_NUMBER", "0"))
+    rows = stale_imports.window([p for p in prs if import_candidate(p)], run)
+    findings = stale_imports.scan(rows)
+    if not findings:
+        return
+    # Only the serialized App workflow can post these notices. An operator's
+    # local token would produce a different author and defeat deduplication.
+    repo, _, workflow = os.environ.get("GITHUB_WORKFLOW_REF", "").partition("/.github/workflows/")
+    if repo.casefold() != stale_imports.REPO or workflow != "merge-conflicts.yml@refs/heads/main":
+        dry_run = True
+    originals = {p["number"]: p for p in rows}
+    for number, gaps in findings.items():
+        try:
+            row = originals[number]
+            head = row["head_oid"]
+            marker = f"<!--tauceti-stale-imports:v1 {head}-->"
+            path = f"/repos/{REPO}/issues/{number}/comments"
+            previous = _gh(["api", "--paginate", f"{path}?per_page=100", "--jq",
+                            '.[] | select(.user.login == "tauceti-review-bot[bot]") | .body'])
+            if marker in previous.splitlines():
+                continue
+            # A push, a base move, closure, hold or queue admission can race the scan.
+            fresh = prs_by_number([number])
+            if not fresh or not import_candidate(fresh[0]) or any(
+                    fresh[0][key] != row[key] for key in ("head_oid", "base_oid")):
+                continue
+            lines = "\n".join(f"- `{source}` imports `{module}`" for source, module in gaps[:5])
+            body = (f"The test merge of `{head[:7]}` with `main` (`{row['base_oid'][:7]}`) "
+                    "is missing a module present on this branch. Please check for a move or "
+                    f"deletion on `main` and update the import if needed.\n\n{lines}\n\n{marker}")
+            log(f"PR #{number}: missing imports at {head[:7]}: {lines}")
+            if not dry_run:
+                _gh(["api", "--method", "POST", path, "-f", f"body={body}"])
+        except Exception as exc:
+            log(f"PR #{number}: could not check or post import notice: {exc}")
+
+
 def sweep(dry_run=False, sleep=time.sleep):
     """Reconcile every open PR. Returns the number of failures."""
     prs = open_prs()
@@ -306,6 +356,12 @@ def sweep(dry_run=False, sleep=time.sleep):
             # the starvation this module exists to avoid.
             log(f"PR #{pr['number']}: {exc}")
             failures += 1
+    if REPO.casefold() == stale_imports.REPO:
+        try:
+            warn_stale_imports(known, dry_run)
+        except Exception as exc:
+            # A missing test merge or unavailable Git remote must not break label reconciliation.
+            log(f"skipping import notices this run: {exc}")
     return failures
 
 

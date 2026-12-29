@@ -35,6 +35,19 @@ class SetupFixture(unittest.TestCase):
 
 
 class SetupTemplateTests(SetupFixture):
+    def test_import_notices_stay_scoped_to_the_canonical_repository(self):
+        shared = self.root / "shared"
+        materialize(self.project, shared)
+        subprocess.run(
+            [sys.executable, "-c",
+             "import conflicts; assert conflicts.REPO == 'one/Project'; "
+             "assert conflicts.stale_imports.REPO == 'taucetiproject/tauceti'; "
+             "conflicts.open_prs = lambda: []; "
+             "conflicts.warn_stale_imports = lambda *a: calls.append(a); "
+             "calls = []; conflicts.sweep(); assert not calls"],
+            cwd=shared / "pr_status", env={**os.environ, "GH_REPO": "one/Project"}, check=True,
+        )
+
     def test_runtime_environment_exports_the_configured_merge_backend(self):
         self.assertEqual(self.project.environment()["TAUCETI_MERGE_BACKEND"], "github-queue")
         self.project.raw["merge"] = {"backend": "bors"}
