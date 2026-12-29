@@ -24,6 +24,9 @@ MAX_BYTES = 64 << 20
 # contents), enforced while git runs and checked again after. mathlib4 #3780 (909 files) needs
 # about 6 MB; TauCeti's trees are about 0.4 MB and its largest tracked file under 0.3 MB.
 MAX_FETCH_BYTES = 256 << 20
+# The same cap for commit ancestry, whose first fetch into an empty cache holds main's whole history:
+# 178 MB for TauCeti on 2026-12-24 and 201 MB four days later.
+MAX_ANCESTRY_BYTES = 1 << 30
 FETCH_TIMEOUT = 300  # seconds, per git call
 DIFF_TIMEOUT = 300
 # The only variables git sees. Everything else (GH_TOKEN, GITHUB_TOKEN, provider API keys,
@@ -341,7 +344,8 @@ def merge_base(remote, base, head, *, cache_dir=None, run_git=None):
     guessed comparison. Exact objects already present need no network request.
     """
     run_git = _git if run_git is None else run_git
-    with snapshot(remote, base, head, cache_dir=cache_dir, ancestry=True, run_git=run_git) as (directory, env):
+    with snapshot(remote, base, head, cache_dir=cache_dir, ancestry=True, run_git=run_git,
+                  fetch_limit=MAX_ANCESTRY_BYTES) as (directory, env):
         value = run_git(directory, ['merge-base', '--all', base, head],
                      {**env, 'GIT_NO_LAZY_FETCH': '1'}, DIFF_TIMEOUT).decode().splitlines()
     if len(value) != 1 or not re.fullmatch('[0-9a-f]{40}', value[0]):
