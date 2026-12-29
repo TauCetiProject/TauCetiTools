@@ -100,6 +100,242 @@ class GitHub:
         return dict(workflow_runs=self.history)
 
 
+class LostRunnerGitHub(GitHub):
+    def __init__(self):
+        super().__init__()
+        self.source = self.history[0]
+        self.source.update(event="pull_request_target", path=".github/workflows/pr-build.yml",
+                           repository={"full_name": "owner/project"}, run_attempt=1,
+                           updated_at="2026-10-28T17:50:00Z")
+        self.job = dict(id=19, name="pr-build / sandboxed-build", status="completed", conclusion="failure",
+                        runner_name="fleet-0123456789ab-0123456789abcdef", head_sha=HEAD, run_id=10, run_attempt=1,
+                        check_run_url="https://api.github.com/repos/owner/project/check-runs/19",
+                        steps=[dict(name="Build", status="in_progress", conclusion=None),
+                               dict(name="Report build and bump-guard statuses to the PR head commit",
+                                    status="pending", conclusion=None)])
+        self.jobs = dict(total_count=1, jobs=[self.job])
+        self.rows = [dict(annotation_level="failure", path=".github", start_line=1, end_line=1,
+                          title="", message=recovery.LOSS_MESSAGE)]
+        self.probes = []
+        self.labels = []
+        self.refreshed = self.source
+
+    def request(self, method, path, data=None):
+        if path.endswith("/runs/10/attempts/1/jobs?per_page=100"):
+            self.probes.append("jobs")
+            return self.jobs
+        if path.endswith("/check-runs/19/annotations?per_page=100"):
+            self.probes.append("annotations")
+            return self.rows
+        if path.endswith("/actions/runs/11"):
+            return self.fresh_live
+        if path.endswith("/actions/runs/10"):
+            return self.refreshed
+        return super().request(method, path, data)
+
+    def graphql(self, query, variables):
+        data = super().graphql(query, variables)
+        repo = data["repository"]
+        if query == recovery.CURRENT:
+            repo["pullRequest"]["labels"] = dict(nodes=[dict(name=n) for n in self.labels])
+        else:
+            repo["pullRequests"]["nodes"][0]["labels"] = dict(nodes=[])
+        return data
+
+
+class RunnerLossTests(unittest.TestCase):
+    def sweep(self, api, limit=20, **options):
+        return recovery.recover(api, "owner/project", now=NOW, cleanup=False, apply=True,
+                                runner_loss_limit=limit, **options)
+
+    def test_shorter_grace_is_opt_in_and_does_not_change_dispatch_inputs(self):
+        api = LostRunnerGitHub()
+        self.assertEqual(self.sweep(api, 0), [])
+        self.assertEqual(api.probes, [])
+        self.assertTrue(self.sweep(api)[0]["expedited_runner_loss"])
+        self.assertEqual(api.probes, ["jobs", "annotations"])
+        self.assertEqual(api.writes, [("repos/owner/project/actions/workflows/pr-build.yml/dispatches",
+                                      dict(ref="main", inputs=dict(pr="1")))])
+        api = LostRunnerGitHub()
+        api.source.update(updated_at=OLD)
+        self.assertNotIn("expedited_runner_loss", self.sweep(api)[0])
+        self.assertEqual(api.probes, [])
+
+    def test_only_exact_first_attempt_after_grace(self):
+        for changes in (dict(updated_at="2026-10-28T17:50:01Z"), dict(run_attempt=2), dict(head_sha="b" * 40),
+                        dict(display_title="pr-build 1"), dict(event="workflow_dispatch"), dict(conclusion="success"),
+                        dict(repository={"full_name": "other/repo"}), dict(pull_requests=[dict(number=2)])):
+            api = LostRunnerGitHub()
+            api.source.update(changes)
+            self.assertEqual(self.sweep(api), [], changes)
+            self.assertEqual(api.probes, [])
+
+    def test_ambiguous_jobs_forged_markers_and_failures_keep_full_grace(self):
+        for changes in (dict(run_attempt=2), dict(run_id=11), dict(head_sha="b" * 40), dict(steps=[]),
+                        dict(name="sandboxed-build"), dict(check_run_url="https://example.test"),
+                        dict(runner_name="GitHub Actions 1"), dict(status="in_progress")):
+            api = LostRunnerGitHub()
+            api.job.update(changes)
+            self.assertEqual(self.sweep(api), [], changes)
+            self.assertEqual(api.probes, ["jobs"])
+        for changes in (dict(annotation_level="warning"), dict(path="file.lean"), dict(message="failure"),
+                        dict(start_line=2), dict(title="test")):
+            api = LostRunnerGitHub()
+            api.rows[0].update(changes)
+            self.assertEqual(self.sweep(api), [], changes)
+        api = LostRunnerGitHub()
+        api.rows *= 2
+        self.assertEqual(self.sweep(api), [])
+        api = LostRunnerGitHub()
+        api.jobs["total_count"] = 2
+        self.assertEqual(self.sweep(api), [])
+        api.jobs["jobs"].append(dict(api.job, id=22))
+        self.assertEqual(self.sweep(api), [])
+        api = LostRunnerGitHub()
+        api.job["steps"].append(dict(name="Lint", status="completed", conclusion="failure"))
+        self.assertEqual(self.sweep(api), [])
+        api = LostRunnerGitHub()
+        api.job["steps"][-1].update(status="completed", conclusion="success")
+        self.assertEqual(self.sweep(api), [])
+
+    def test_fresh_rerun_replacement_and_changed_routing_win(self):
+        api = LostRunnerGitHub()
+        api.refreshed = dict(api.source, run_attempt=2)
+        self.assertEqual(self.sweep(api), [])
+        for state in ("queued", "completed"):
+            api = LostRunnerGitHub()
+            api.fresh_live = dict(api.source, event="workflow_dispatch", id=11, status=state,
+                                  display_title="pr-build 1", head_sha="b" * 40)
+            self.assertEqual(self.sweep(api), [])
+        for label in ("on-hold", "self-tested", "bors-staging", "ready-to-merge"):
+            api = LostRunnerGitHub()
+            api.labels = [label]
+            self.assertEqual(self.sweep(api), [], label)
+        api = LostRunnerGitHub()
+        api.build = True
+        self.assertEqual(self.sweep(api), [])
+
+    def test_sandbox_cannot_be_running_after_pending_report(self):
+        api = LostRunnerGitHub()
+        api.job["steps"].reverse()
+        self.assertEqual(self.sweep(api), [])
+        self.assertEqual(api.probes, ["jobs"])
+
+    def test_missing_step_conclusion_cannot_prove_interruption(self):
+        api = LostRunnerGitHub()
+        del api.job["steps"][0]["conclusion"]
+        self.assertEqual(self.sweep(api), [])
+        self.assertEqual(api.probes, ["jobs"])
+
+    def test_loss_reserve_excludes_exact_floor_and_blocks_refresh(self):
+        api = LostRunnerGitHub()
+        bucket = {"remaining": 50}
+        api.stats = {"read": {"buckets": {"core": bucket}}}
+        self.assertEqual(self.sweep(api, api_reserve=50), [])
+        self.assertEqual(api.probes, [])
+        bucket["remaining"] = 51
+        original = api.request
+
+        def counted(method, path, data=None):
+            if "head_sha=" in path and api.probes:
+                bucket["remaining"] = 50
+            return original(method, path, data)
+
+        with patch.object(api, "request", side_effect=counted) as calls:
+            self.assertEqual(self.sweep(api, api_reserve=50), [])
+        self.assertEqual(api.probes, ["jobs", "annotations"])
+        self.assertFalse(any(c.args[1].endswith("/runs/10") for c in calls.call_args_list))
+        self.assertEqual(api.writes, [])
+
+    def test_negative_evidence_also_spends_probe_limit(self):
+        api = LostRunnerGitHub()
+        api.rows = []
+        inventory = api.graphql(recovery.INVENTORY, {})["repository"]["pullRequests"]["nodes"]
+        with patch.object(recovery, "inventory", return_value=("main", inventory * 3)):
+            self.assertEqual(self.sweep(api, limit=1), [])
+        self.assertEqual(api.probes, ["jobs", "annotations"])
+
+    def test_loss_probe_at_floor_stops_next_history_read(self):
+        api = LostRunnerGitHub()
+        bucket = {"remaining": 51}
+        api.stats = {"read": {"buckets": {"core": bucket}}}
+        inventory = api.graphql(recovery.INVENTORY, {})["repository"]["pullRequests"]["nodes"]
+        original = api.request
+
+        def counted(method, path, data=None):
+            if "/attempts/" in path:
+                bucket["remaining"] = 50
+            return original(method, path, data)
+
+        with patch.object(recovery, "inventory", return_value=("main", inventory * 2)), \
+                patch.object(api, "request", side_effect=counted) as calls:
+            self.assertEqual(self.sweep(api, api_reserve=50), [])
+        self.assertEqual(sum("head_sha=" in c.args[1] for c in calls.call_args_list), 1)
+
+    def test_old_dispatch_rerun_not_in_created_since_refresh(self):
+        api = LostRunnerGitHub()
+        api.source.update(created_at="2026-10-28T17:25:00Z")
+        older = dict(api.source, id=12, event="workflow_dispatch", head_sha="b" * 40,
+                     display_title="pr-build 1", created_at="2026-10-28T17:01:00Z",
+                     updated_at="2026-10-28T17:02:00Z")
+        newer = dict(older, id=13, created_at="2026-10-28T17:10:00Z", updated_at="2026-10-28T17:11:00Z")
+        original = api.request
+
+        def route(method, path, data=None):
+            if "event=workflow_dispatch" in path:
+                return dict(workflow_runs=[] if api.probes else [newer, older])
+            if path.endswith("/runs/12"):
+                return dict(older, run_attempt=2, updated_at="2026-10-28T17:57:00Z")
+            if path.endswith("/runs/13"):
+                return newer
+            return original(method, path, data)
+
+        with patch.object(api, "request", side_effect=route) as calls:
+            self.assertEqual(self.sweep(api), [])
+        self.assertTrue(any(c.args[1].endswith("/runs/12") for c in calls.call_args_list))
+        self.assertEqual(api.writes, [])
+
+    def test_bad_matching_refresh_time_restores_grace(self):
+        source = LostRunnerGitHub().source
+        overlap = dict(source, id=71, run_started_at="2026-10-28T17:20:00Z",
+                       updated_at="2026-10-28T17:30:00Z")
+        self.assertFalse(recovery.unchanged_loss([source, overlap], source, 1, HEAD))
+        peer = dict(source, id=71, updated_at="broken")
+        self.assertFalse(recovery.unchanged_loss([source, peer], source, 1, HEAD))
+
+    def test_refresh_stops_at_budget_before_dispatch(self):
+        for budget in range(11, 15):
+            api = LostRunnerGitHub()
+            api.stats = {"read": {"requests": 0}}
+            original = api.request
+
+            def counted(method, path, data=None, api=api, original=original):
+                api.stats["read"]["requests"] += 1
+                return original(method, path, data)
+
+            with patch.object(api, "request", side_effect=counted):
+                self.assertEqual(self.sweep(api, api_budget=budget), [])
+            self.assertLessEqual(api.stats["read"]["requests"], budget)
+            self.assertEqual(api.writes, [])
+
+    def test_probe_errors_and_shared_quota_defer(self):
+        api = LostRunnerGitHub()
+        with patch.object(recovery, "unacquired", side_effect=recovery.APIError("GET", "jobs", 403, {})):
+            self.assertEqual(self.sweep(api), [])
+        api.stats = {"read": {"requests": 0}}
+        original = api.request
+
+        def counted(method, path, data=None):
+            if "/jobs?" in path:
+                api.stats["read"]["requests"] += 1
+            return original(method, path, data)
+
+        with patch.object(api, "request", side_effect=counted):
+            self.assertEqual(self.sweep(api, api_budget=1), [])
+        self.assertEqual(api.probes, ["jobs"])
+        self.assertEqual(api.writes, [])
+
+
 class RecoveryTests(unittest.TestCase):
     def recover(self, api, **kwargs):
         return recovery.recover(api, "owner/project", now=NOW, cleanup=False, **kwargs)

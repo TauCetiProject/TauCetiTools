@@ -127,12 +127,14 @@ def matches(run, number, head):
     return number in pr_numbers(run) or run["head_sha"] == head
 
 
-def still_missing(api, repo, number, head, interrupted=None):
+def still_missing(api, repo, number, head, interrupted=None, *, expedited=False):
     """The head still lacks a build, or (`interrupted`: a run id) its verdict is still that run's failure."""
     owner, name = repo.split("/")
     data = api.graphql(CURRENT, dict(owner=owner, name=name, pr=number, head=head))["repository"]
     pull, commit = data["pullRequest"], data["object"]
     if not (pull and commit and pull["state"] == "OPEN" and not pull["isDraft"] and pull["headRefOid"] == head):
+        return False
+    if expedited and not loss_route(pull, commit):
         return False
     if interrupted is not None:
         return not self_tested({**pull, "number": number}) and failed_run(commit) == interrupted
@@ -278,6 +280,114 @@ def failed_on_infrastructure(repo, run):
     the host ran out of threads, that a hosted build ran past its time limit or that a runner setup
     step failed; that status is what made it a candidate)."""
     return ordinary(run, repo) and run.get("status") == "completed" and run.get("conclusion") == "failure"
+
+
+# This is an exception to status-replay grace, not another retry allowance.
+LOSS_GRACE = 600
+LOSS_MESSAGE = (
+    "The self-hosted runner lost communication with the server. Verify the machine is running and has a healthy "
+    "network connection. Anything in your workflow that terminates the runner process, starves it for CPU/Memory, "
+    "or blocks its network access can cause this error."
+)
+
+
+def runner_loss_candidate(repo, run, number, head, now):
+    """Only a failed first attempt explicitly bound to this PR and commit."""
+    return (
+        run.get("event") == "pull_request_target"
+        and isinstance(run.get("repository"), dict)
+        and run.get("display_title") == f"pr-build pr={number} head={head}"
+        and run.get("head_sha") == head and re.fullmatch(r"[a-f0-9]{40}", head) and head != "0" * 40
+        and type(run.get("id")) is int and run["id"] > 0
+        and type(run.get("run_attempt")) is int and run["run_attempt"] == 1
+        and isinstance(run.get("pull_requests"), list)
+        and all(isinstance(p, dict) and p.get("number") == number for p in run["pull_requests"])
+        and failed_on_infrastructure(repo, run)
+        and run.get("updated_at") and old(run, now, LOSS_GRACE)
+    )
+
+
+def loss_reserved(api, reserve, budget):
+    """Optional reads require room for the next request above the shared floor."""
+    return quota_reserved(api, reserve + 1 if reserve else 0, budget)
+
+
+def runner_lost(api, repo, run, reserve=0, budget=0):
+    """Require a stranded sandbox and GitHub's own failure marker, never log text."""
+    if loss_reserved(api, reserve, budget):
+        return False
+    jobs = unacquired(api, repo, run)
+    if not jobs or any(j.get("conclusion") not in ("failure", "success", "skipped") for j in jobs):
+        return False
+    failed = [j for j in jobs if j["conclusion"] == "failure"]
+    if len(failed) != 1:
+        return False
+    job = failed[0]
+    if (job.get("name") != "pr-build / sandboxed-build"
+            or job.get("run_id") != run["id"] or type(job.get("run_attempt")) is not int
+            or job["run_attempt"] != run["run_attempt"] or job.get("head_sha") != run["head_sha"]
+            or not isinstance(job.get("runner_name"), str)
+            or not re.fullmatch(r"fleet-[0-9a-f]{12}-[0-9a-f]{16}", job["runner_name"])
+            or job.get("check_run_url") != f"https://api.github.com/repos/{repo}/check-runs/{job['id']}"):
+        return False
+    steps = job.get("steps")
+    if not isinstance(steps, list) or not all(isinstance(s, dict) and "conclusion" in s for s in steps):
+        return False
+    # A runner vanished mid-step, before the trusted status publisher could
+    # run. Even a matching annotation cannot bypass a recorded step failure.
+    reports = [s for s in steps if s.get("name") == "Report build and bump-guard statuses to the PR head commit"]
+    running = [i for i, step in enumerate(steps) if step.get("status") == "in_progress"]
+    if (len(reports) != 1 or reports[0].get("status") != "pending"
+            or len(running) != 1
+            or any(s.get("status") != "completed" or s.get("conclusion") not in ("success", "skipped")
+                   for s in steps[:running[0]])
+            or steps[running[0]].get("conclusion") is not None
+            or any(s.get("status") != "pending" or s.get("conclusion") is not None
+                   for s in steps[running[0] + 1:])
+            or loss_reserved(api, reserve, budget)):
+        return False
+    rows = api.request("GET", f"repos/{repo}/check-runs/{job['id']}/annotations?per_page=100")
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        return False
+    row = rows[0]
+    return (row.get("annotation_level") == "failure" and row.get("path") == ".github"
+            and row.get("start_line") == row.get("end_line") == 1 and row.get("title") == ""
+            and row.get("message") == LOSS_MESSAGE)
+
+
+def unchanged_loss(fresh, source, number, head):
+    """A rerun or a new matching run (even already finished) restores normal grace."""
+    seen = False
+    for run in fresh:
+        if (not isinstance(run, dict) or type(run.get("id")) is not int or not run.get("head_sha")
+                or not isinstance(run.get("display_title"), str)
+                or not isinstance(run.get("pull_requests"), list)
+                or not all(isinstance(p, dict) and type(p.get("number")) is int for p in run["pull_requests"])):
+            return False
+        if run["id"] == source["id"]:
+            if any(run.get(key) != source.get(key) for key in (
+                    "run_attempt", "updated_at", "status", "conclusion", "head_sha", "display_title")):
+                return False
+            seen = True
+        elif matches(run, number, head):
+            if run.get("status") != "completed" or not run.get("updated_at"):
+                return False
+            try:
+                if (timestamp(run["updated_at"]) >= timestamp(source["updated_at"])
+                        or timestamp(run.get("run_started_at") or run["created_at"])
+                        >= timestamp(source.get("run_started_at") or source["created_at"])):
+                    return False
+            except (KeyError, TypeError, ValueError, AttributeError, OSError, OverflowError):
+                return False
+    return seen
+
+
+def loss_route(pull, commit):
+    """Leave holds, queue ownership, truncated labels and pending statuses to normal recovery."""
+    nodes = (pull.get("labels") or {}).get("nodes")
+    return (isinstance(nodes, list) and len(nodes) < 100
+            and not labels(pull) & (FINAL_LABELS | {"bors-staging", "ready-to-merge", "self-tested"})
+            and not any(r.get("context") == "build" for r in (commit.get("status") or {}).get("contexts", [])))
 
 
 def retried(run, infrastructure=False):
@@ -514,12 +624,20 @@ def report_stuck(heads, now):
 
 
 def recover(api, repo, *, apply=False, limit=0, min_age=5400, now=None, api_reserve=0, api_budget=0, cleanup=True,
-            stuck_report=None):
+            stuck_report=None, runner_loss_limit=0):
     now = dt.datetime.now(dt.timezone.utc).timestamp() if now is None else now
     observed = []
     branch, pulls = inventory(api, repo, observed)
 
     abandoned, attempted = {}, set()
+
+    class LossRefresh:
+        """Fence every page of the optional early refresh on the shared quota."""
+
+        def request(self, method, path):
+            if loss_reserved(api, api_reserve, api_budget):
+                raise APIError(method, path, 0, {"message": "runner-loss refresh budget spent"})
+            return api.request(method, path)
 
     def blocking(run, *, fresh=False):
         # New/unqualified runs protect work without extra API calls. Old runs
@@ -558,6 +676,8 @@ def recover(api, repo, *, apply=False, limit=0, min_age=5400, now=None, api_rese
             return True
 
     active, all_active, recent = [], [], {}
+    dispatch_ids = {}
+    sweep_reserved = loss_reserved if runner_loss_limit else quota_reserved
     # One repository-wide inventory, independent of worker count. Older live
     # dispatches must also be seen even though their SHA belongs to main.
     for state in ("queued", "in_progress", "waiting", "pending", "requested"):
@@ -575,6 +695,8 @@ def recover(api, repo, *, apply=False, limit=0, min_age=5400, now=None, api_rese
     for event in ("workflow_dispatch", "repository_dispatch"):
         for run in runs(api, repo, f"event={event}&created=%3E%3D{since}"):
             for number in pr_numbers(run):
+                if runner_loss_limit:
+                    dispatch_ids.setdefault(number, set()).add(run["id"])
                 if number not in recent or timestamp(run["created_at"]) > timestamp(recent[number]["created_at"]):
                     recent[number] = run
 
@@ -598,10 +720,11 @@ def recover(api, repo, *, apply=False, limit=0, min_age=5400, now=None, api_rese
     pulls.sort(key=lambda p: timestamp(recent.get(p["number"], {}).get("created_at", p["updatedAt"])))
     selected = []
     for pull in pulls:
-        if quota_reserved(api, api_reserve, api_budget):
+        if sweep_reserved(api, api_reserve, api_budget):
             print("ci-recovery: shared API reserve or pass budget reached; next pass will resume", file=sys.stderr)
             break
         number, head = pull["number"], pull["headRefOid"]
+        expedited = False
         cut_off = (pull.get("interrupted") or {}).get("id")
         if any(matches(run, number, head) and blocking(run) for run in active):
             continue
@@ -619,31 +742,52 @@ def recover(api, repo, *, apply=False, limit=0, min_age=5400, now=None, api_rese
                     now - timestamp(latest["updated_at"] if latest else pull["updatedAt"]) < min_age
                     and (not latest or latest["id"] not in abandoned
                          or abandoned[latest["id"]] != latest.get("run_attempt"))):
-                if not latest or not cancelled_before_build(api, repo, latest):
+                if not latest:
                     continue
+                if not cancelled_before_build(api, repo, latest):
+                    commit = pull["commits"]["nodes"][-1]["commit"]
+                    if (runner_loss_limit <= 0 or cut_off or commit["oid"] != head
+                            or not loss_route(pull, commit)
+                            or not runner_loss_candidate(repo, latest, number, head, now)):
+                        continue
+                    runner_loss_limit -= 1
+                    if not runner_lost(api, repo, latest, api_reserve, api_budget) or loss_reserved(
+                            api, api_reserve, api_budget):
+                        continue
+                    expedited = True
             # Recheck immediately before dispatch. Closed PRs, moved heads and
             # results arriving during the inventory must never trigger a retry.
-            if not still_missing(api, repo, number, head, cut_off):
+            if not still_missing(api, repo, number, head, cut_off, expedited=expedited):
                 continue
             if apply:
                 # Refresh this immutable head, and known manual attempts that
                 # could have been rerun. Then look for new dispatches on main's
                 # SHA since this pass began. This preserves the final live
                 # fence without rescanning every old queued PR for every PR.
-                fresh = list(runs(api, repo, f"head_sha={head}"))
-                known = {r["id"]: r for r in [*history, *active] if matches(r, number, head)}
-                for run in known.values():
-                    fresh.append(api.request("GET", f"repos/{repo}/actions/runs/{run['id']}"))
+                reader = LossRefresh() if expedited else api
+                fresh = list(runs(reader, repo, f"head_sha={head}"))
+                known = dict.fromkeys(r["id"] for r in [*history, *active] if matches(r, number, head))
+                if expedited:
+                    # A rerun keeps the old creation time. Include earlier dispatches
+                    # in this inventory even if a newer one was created for the PR.
+                    known.update(dict.fromkeys(sorted(dispatch_ids.get(number, ()))))
+                for run_id in known:
+                    fresh.append(reader.request("GET", f"repos/{repo}/actions/runs/{run_id}"))
                 for event in ("workflow_dispatch", "repository_dispatch"):
-                    fresh.extend(runs(api, repo, f"event={event}&created=%3E%3D{pass_started}"))
+                    fresh.extend(runs(reader, repo, f"event={event}&created=%3E%3D{pass_started}"))
+                if expedited and (loss_reserved(api, api_reserve, api_budget)
+                                  or not unchanged_loss(fresh, latest, number, head)):
+                    continue
                 if any(run.get("status") in ACTIVE and matches(run, number, head) and blocking(run, fresh=True)
                        for run in fresh):
                     continue
-            if apply and not still_missing(api, repo, number, head, cut_off):
+            if apply and not still_missing(api, repo, number, head, cut_off, expedited=expedited):
                 continue
         except APIError as error:
             # One inaccessible/deleted PR must not strand the other candidates.
             print(f"ci-recovery: PR #{number}: {error}", file=sys.stderr)
+            continue
+        if expedited and loss_reserved(api, api_reserve, api_budget):
             continue
         if apply and cut_off:
             # The retry is spent once requested, whether or not its build ever reports. Record it
@@ -661,6 +805,8 @@ def recover(api, repo, *, apply=False, limit=0, min_age=5400, now=None, api_rese
                 {"ref": branch, "inputs": {"pr": str(number)}},
             )
         entry = dict(pr=number, head=head, previous_run=latest["id"] if latest else None, dispatched=apply)
+        if expedited:
+            entry["expedited_runner_loss"] = True
         if cut_off:
             entry["retry_of_interrupted"] = cut_off
         selected.append(entry)
@@ -670,7 +816,7 @@ def recover(api, repo, *, apply=False, limit=0, min_age=5400, now=None, api_rese
     # Useful current-head recovery comes first. Ancient uncancellable shells
     # must not consume the pass's API budget before missing builds can dispatch.
     for run in all_active:
-        if quota_reserved(api, api_reserve, api_budget):
+        if sweep_reserved(api, api_reserve, api_budget):
             print("ci-recovery: cleanup reached the shared API reserve or pass budget; next pass will resume", file=sys.stderr)
             break
         if (not run.get("display_title", "").startswith("Ignored label event ")
@@ -694,6 +840,8 @@ def main():
     parser.add_argument(
         "--min-age-minutes", type=int, default=90, help="allow the existing status replay to finish first"
     )
+    parser.add_argument("--runner-loss-limit", type=int, default=0,
+                        help="maximum recent Fleet loss candidates to probe this sweep (default: disabled)")
     parser.add_argument("--api-reserve", type=int, default=0, help="leave this many shared GitHub API requests unused")
     parser.add_argument(
         "--api-budget", type=int, default=0, help="stop this pass after this many GitHub API requests; 0 means no cap"
@@ -707,7 +855,7 @@ def main():
     parser.add_argument("--pr", type=int, help="restrict cleanup to a PR; implies --cleanup-only")
     args = parser.parse_args()
     if (
-        min(args.limit, args.min_age_minutes, args.api_reserve, args.api_budget) < 0
+        min(args.limit, args.runner_loss_limit, args.min_age_minutes, args.api_reserve, args.api_budget) < 0
         or args.pr is not None
         and args.pr < 1
     ):
@@ -730,6 +878,7 @@ def main():
             args.repo,
             apply=args.apply,
             limit=args.limit,
+            runner_loss_limit=args.runner_loss_limit,
             min_age=args.min_age_minutes * 60,
             api_reserve=args.api_reserve,
             api_budget=args.api_budget,

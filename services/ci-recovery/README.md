@@ -53,6 +53,34 @@ coalesce globally; the existing hourly host sweep covers any event whose pending
 A targeted pass scans that PR's branch plus manual dispatches on main, then
 filters by exact PR identity. The existing hourly host sweep covers historical branches.
 
+### Early recovery of confirmed Fleet disconnections
+
+The host service adds `--runner-loss-limit 20`. This is a per-pass **probe**
+limit, including negative results. The CLI default is zero, so the Actions
+fallback never races the host on this shorter grace. Update the installed
+service unit and reload systemd to opt in. The queue App needs Checks read
+access. Remove the flag to revert. The existing timer still determines when
+a pass runs. Ten minutes is the minimum age, not a dispatch deadline.
+
+Ordinary builds with no `build` context normally wait 90 minutes for status
+replay. A first-attempt, exact-head `pull_request_target` failure can instead
+be considered after ten minutes if the sole failed job is a Fleet sandbox
+stranded mid-step before the report step, with no failed steps and only the
+GitHub runner-disconnection annotation. The probe reads the attempt's jobs
+and, only when needed, the job's check annotations (at most two additional
+read calls per probe, before transport retries). Missing evidence, holds,
+queue labels, manual runs and reruns retain normal recovery. This neither
+overrides a posted failure nor grants more infrastructure retries.
+
+Candidates still pass the ordinary live head, status and active-run checks.
+A newer matching completion or changed attempt seen during refresh also drops
+the fast path. The early refresh includes each associated dispatch in the
+recent inventory. A rerun of an older dispatch outside the snapshot can escape that check,
+whether still active or completed without a status. This is not an atomic lock.
+Dispatches use the existing serial writer and ordinary PR input. A status
+can still arrive between the final read and dispatch. No jobs are cancelled
+by the probe and no new service, periodic scan or per-host routing is added.
+
 For reviewable previews, run `python scripts/ci_recovery.py --repo OWNER/REPO
 --cleanup-only` (optionally `--pr NUMBER`); add `--apply` to cancel. JSON logs name
 the PR, tested head, run attempt and cancellation reason. Each pass reports
