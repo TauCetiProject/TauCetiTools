@@ -38,6 +38,7 @@ class PrefetchTests(unittest.TestCase):
         self.api.git_cache = str(root / 'cache')
         self.api.upcoming = list(self.heads)
         self.fetches = []
+        self.caps = []
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(patch.object(git_inputs, '_git', side_effect=self.local_git))
@@ -57,6 +58,7 @@ class PrefetchTests(unittest.TestCase):
         """The real git, with GitHub replaced by the fixture."""
         if args[0] == 'fetch':
             self.fetches.append([arg[1:].partition(':')[0] for arg in args if arg.startswith('+')])
+            self.caps.append(kw['disk_cap'])
         return REAL_GIT(directory, [str(self.source) if arg == 'https://github.com/o/r' else arg for arg in args],
                         *a, **kw)
 
@@ -106,6 +108,10 @@ class PrefetchTests(unittest.TestCase):
         self.push(1, 'second')
         self.assertEqual([self.merge_base(n) for n in (1, 2, 3)], [self.base] * 3)
         self.assertEqual(self.fetches, [self.chunk(1, 2, 3), [self.main, self.heads[1]]])
+        # Whichever comes first into an empty cache downloads main's whole history.
+        self.assertEqual(self.caps, [git_inputs.MAX_ANCESTRY_BYTES] * 2)
+        self.assertEqual(self.api.comparisons['1'], dict(repository='o/r', base=self.main, head=self.heads[1],
+                                                         merge_base=self.base))
 
     def test_a_head_that_is_gone_fails_only_its_own_pr(self):
         self.heads[1] = 'f' * 40
@@ -123,11 +129,20 @@ class PrefetchTests(unittest.TestCase):
         self.assertEqual(self.fetches[-1], self.chunk(4, 5, 6))
 
     def test_a_timed_out_or_oversized_shared_fetch_falls_back(self):
+        shared = git_inputs.prefetch_ancestry
         for number, name, value, message in ((1, 'PREFETCH_TIMEOUT', 0, 'timed out'),
-                                             (4, 'MAX_FETCH_BYTES', -1 << 40, 'objects downloaded exceed')):
-            with self.subTest(name), patch.object(git_inputs, name, value):
+                                             (4, 'MAX_ANCESTRY_BYTES', -1 << 40, 'objects downloaded exceed')):
+            def limited(*args, **kw):
+                # Not around the single fetch that follows, which has the same cap.
+                with patch.object(git_inputs, name, value):
+                    return shared(*args, **kw)
+            # This small shared fetch can finish before it is stopped, but does not bring in a replaced head.
+            self.push(number, 'second')
+            with self.subTest(name), patch.object(git_inputs, 'prefetch_ancestry', limited):
                 self.assertEqual(self.merge_base(number), self.base)
                 self.assertRegex(self.log.getvalue(), message)
+                self.assertEqual(self.fetches[-1], [self.main, self.heads[number]])
+                self.assertEqual(self.caps[-1], git_inputs.MAX_ANCESTRY_BYTES)
 
 
 if __name__ == '__main__':

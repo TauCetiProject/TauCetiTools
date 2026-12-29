@@ -51,7 +51,14 @@ class GitInputs(unittest.TestCase):
             git('checkout', '-qb', 'feature', base)
             first = commit('first')
             head = commit('head')
-            self.assertEqual(merge_base(source, main, head, cache_dir=cache), base)
+            caps = []
+            def cold(repo, args, *a, **kw):
+                if args[0] == 'fetch':
+                    caps.append(kw['disk_cap'])
+                return _git(repo, args, *a, **kw)
+            with patch('tauceti_tools.git_inputs.MAX_ANCESTRY_BYTES', 123 << 20):
+                self.assertEqual(merge_base(source, main, head, cache_dir=cache, run_git=cold), base)
+            self.assertEqual(caps, [123 << 20])
             def warm(repo, args, *a, **kw):
                 self.assertNotEqual(args[0], 'fetch', 'verified cached ancestry must need no network')
                 return _git(repo, args, *a, **kw)
