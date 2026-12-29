@@ -654,12 +654,12 @@ class ParsingContextTests(unittest.TestCase):
             self.assertEqual(lint.main([*args, "--only-modules", str(modules), "--base-source-git", str(base)]), 1)
         self.assertNotIn("checking every file", output.getvalue())
         self.assertIn("1 new", output.getvalue())
-        # Ownership changed against B (read from Git): every file is checked.
+        # Ownership added since B (read from Git) excludes the finding; no other file is checked.
         (source / "Types.lean").write_text("namespace TauCeti\nstructure Foo where\n  x : Nat\nend TauCeti\n")
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            lint.main([*args, "--only-modules", str(modules), "--base-source-git", str(base)])
-        self.assertIn("checking every file", output.getvalue())
+            self.assertEqual(lint.main([*args, "--only-modules", str(modules), "--base-source-git", str(base)]), 0)
+        self.assertNotIn("checking every file", output.getvalue())
 
     def test_git_base_sources_stream_one_file_at_a_time(self):
         files = {f"TauCeti/M{i}.lean": f"namespace TauCeti\ndef d{i} := {i}\nend TauCeti\n" for i in range(5)}
@@ -891,17 +891,29 @@ class SharedFilesTests(unittest.TestCase):
             seen.add((code, "checking every file" in output))
         self.assertEqual(seen, {(0, False), (0, True), (1, False), (1, True)})
 
+    def test_only_removed_ownership_checks_every_file(self):
+        type_, use = self.TYPE.format, self.USE.format
+        for name, types, scoped, expected in (
+                ("added", {"New": type_("T1")}, ["New"], (0, False)),
+                ("moved", {"Types": "module\n", "New": type_("T0")}, ["Types", "New"], (0, False)),
+                ("removed", {"Types": "module\n"}, ["Types"], (1, True)),
+                ("replaced", {"Types": type_("T1")}, ["Types"], (1, True))):
+            with self.subTest(name):
+                shutil.rmtree(self.repo)
+                self.source.mkdir(parents=True)
+                self.git("init", "-q")
+                self.commit(Types=type_("T0"), Use=use("T0"))
+                for module, text in types.items():
+                    (self.source / f"{module}.lean").write_text(text)
+                code, output = self.assert_agrees(modules=scoped)
+                self.assertEqual((code, "checking every file" in output), expected)
+
     def test_edits_git_does_not_report_still_change_ownership(self):
         def ignored(flag):
             self.git("update-index", flag, "TauCeti/Types.lean")
             (self.source / "Types.lean").write_text("module\n")
-
-        def nested():
-            (self.source / "Sub").mkdir()
-            self.git("init", "-q", repo=self.source / "Sub")
-            (self.source / "Sub/New.lean").write_text(self.TYPE.format("T1"))
         for name, hide in (("assume-unchanged", lambda: ignored("--assume-unchanged")),
-                           ("skip-worktree", lambda: ignored("--skip-worktree")), ("nested repository", nested)):
+                           ("skip-worktree", lambda: ignored("--skip-worktree"))):
             with self.subTest(name):
                 shutil.rmtree(self.repo)
                 self.source.mkdir(parents=True)
@@ -910,6 +922,16 @@ class SharedFilesTests(unittest.TestCase):
                 hide()
                 self.assertEqual(self.git("diff", "--name-only", self.base), "")
                 self.assertIn("checking every file", self.assert_agrees()[1])
+
+    def test_a_type_in_a_nested_repository_is_owned(self):
+        self.commit(Use=self.USE.format("T1"))
+        self.assertEqual(self.assert_agrees(modules=["Use"])[0], 1)
+        (self.source / "Sub").mkdir()
+        self.git("init", "-q", repo=self.source / "Sub")
+        (self.source / "Sub/New.lean").write_text(self.TYPE.format("T1"))
+        self.assertEqual(self.git("diff", "--name-only", self.base), "")
+        code, output = self.assert_agrees(modules=["Use"])
+        self.assertEqual((code, "checking every file" in output), (0, False))
 
     def test_a_base_with_links_or_attributes_checks_every_file(self):
         for name in ("link", "attributes"):
