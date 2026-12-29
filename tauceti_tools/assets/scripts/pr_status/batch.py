@@ -340,7 +340,8 @@ def load_progress(path, since):
                 raise ValueError('Invalid pending PRs')
             for number in numbers:
                 state['first_pending'].setdefault(str(number), active['started_at'])
-        # Pending PRs found by their own activity; only exempts them from the background cap.
+        # Pending PRs found by their own activity, longest waiting first. They precede
+        # background work and are exempt from its cap.
         fresh = active.get('fresh', [])
         active['fresh'] = [n for n in dict.fromkeys(fresh) if n in set(active['pending'])] \
             if isinstance(fresh, list) and all(type(n) is int for n in fresh) else []
@@ -465,8 +466,11 @@ def main(argv=None):
             active = state['active'] or dict(started_at=discovered, pending=[], completed={})
             # PRs with their own new activity (a review scoreboard, a build result, a push, a comment)
             # move ahead of retained work: after a main move the retained queue holds every
-            # open PR, and draining it takes several batches.
-            active['pending'] = list(dict.fromkeys(args.pr + direct + active['pending'] + broad
+            # open PR, and draining it takes several batches. After the PR whose event started
+            # the run, the longest waiting go first: those that earlier batches left keep
+            # their place, and further activity does not move them.
+            active['pending'] = list(dict.fromkeys(args.pr + active.get('fresh', []) + direct
+                                                  + active['pending'] + broad
                                                   + sorted(map(int, state['retry']))))
             active['started_at'] = discovered
             state['active'] = active
@@ -484,6 +488,8 @@ def main(argv=None):
                         state[field].pop(key, None)
             if fresh is not None:
                 active['fresh'] = [n for n in active['pending'] if n in fresh]
+            # The queue can also hold issue numbers, which have no commits to fetch.
+            core.transport.upcoming = [n for n in active['pending'] if str(n) in state['shared_discovery']['heads']]
         elif state['active'] is None:
             started = iso(dt.datetime.now(dt.timezone.utc))
             since = iso(dt.datetime.fromisoformat(state['watermark'].replace('Z', '+00:00')) - dt.timedelta(minutes=2))
@@ -554,6 +560,7 @@ def main(argv=None):
             finally:
                 with lock:
                     fresh_done(number)
+                    core.transport.finished(number)
 
         def assess(number):
             while True:
@@ -586,6 +593,12 @@ def main(argv=None):
                         time.sleep(wait)
                         continue
                     deferred_evidence.append(number)
+                    with lock:
+                        if number in active.get('fresh', ()):
+                            # An immediate retry usually fails again: let the other waiting PRs go
+                            # first, but stay ahead of activity discovered later.
+                            active['fresh'].remove(number)
+                            active['fresh'].append(number)
                     log(f'PR #{number}: {exc}; pending repair retained')
                     return
                 except Exception as exc:

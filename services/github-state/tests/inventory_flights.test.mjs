@@ -13,7 +13,7 @@ const extension=`
  async refreshPR(){return {version:1,status:'ok',outcome:'already-changed'};}
  async fetch(req){
   const path=new URL(req.url).pathname;
-  if(path==='/fixture/stats')return Response.json({builds:this.builds,running:this.running,peak:this.peak,waiting:this.gates.length});
+  if(path==='/fixture/stats')return Response.json({builds:this.builds,running:this.running,peak:this.peak,waiting:this.gates.length,variants:this.inventoryFlights.size});
   if(path==='/fixture/release'){const gates=this.gates.splice(0);for(const resolve of gates)resolve();return Response.json({released:gates.length});}
   if(path==='/fixture/epoch'){const {fenced}=await req.json();this.prQueryEpoch++;if(fenced)this.prQueryFence=this.prQueryEpoch;return Response.json({epoch:this.prQueryEpoch});}
   if(path==='/fixture/age'){const {ms}=await req.json();for(const entry of this.inventoryFlights.values())if(entry.current.started!==undefined)entry.current.started-=ms;return Response.json({ok:true});}
@@ -57,7 +57,7 @@ test('a build older than the share window is not shared; later requests share on
   const first=f.query();await f.until(s=>s.running===1,'first build starts');
   await (await send(f.stub,'/fixture/age',{ms:10001})).json();await f.epoch(false);
   const second=f.query(),third=f.query();await f.settle();
-  assert.deepEqual(await f.stats(),{builds:1,running:1,peak:1,waiting:1},'the follow-up waits for the running build of its variant');
+  assert.deepEqual(await f.stats(),{builds:1,running:1,peak:1,waiting:1,variants:1},'the follow-up waits for the running build of its variant');
   await f.release();
   assert.deepEqual((await first).data,[{build:1,epoch:0}]);
   await f.until(s=>s.running===1 && s.builds===2,'the follow-up starts after the first settles');
@@ -88,10 +88,12 @@ for(const [name,fence] of [['a fenced survey projection change',async f=>{await 
 test('at most two inventory builds run at once across variants, in arrival order',async()=>{
  const f=await fixture();
  try{
-  const reads=['auto','a','b','c','d'].map(roadmap=>f.query({roadmap}));
+  // Requests sent together may arrive in any order, so each is sent once the one before it is queued.
+  const reads=[];
+  for(const roadmap of ['auto','a','b','c','d']){reads.push(f.query({roadmap}));await f.until(s=>s.variants===reads.length,'variant '+roadmap+' is queued');}
   await f.until(s=>s.running===2,'two builds start');await f.settle();
   assert.equal((await f.stats()).builds,2,'the other variants wait for a build slot');
-  const extra=f.query({roadmap:'c'});
+  const extra=f.query({roadmap:'c'});await f.settle();
   for(let done=0;done<5;){const {released}=await f.release();done+=released;if(done<5)await f.until(s=>s.running>0,'next builds start');}
   const results=await Promise.all([...reads,extra]);
   assert.ok(results.every(r=>r.status==='ok'));

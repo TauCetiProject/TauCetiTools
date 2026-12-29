@@ -124,8 +124,7 @@ class LocalChecks(unittest.TestCase):
 
         def record(name, *args, **kwargs):
             if name == "lint-dot-notation.py":
-                base = Path(args[args.index("--base-source-root") + 1]) if "--base-source-root" in args else None
-                calls.append((args, base is not None and (base / "A.lean").is_file()))
+                calls.append(args)
 
         (self.root / "TauCeti/A.lean").write_text("module\n-- edited\n")
         with patch.object(checks, "run", side_effect=record), contextlib.redirect_stdout(io.StringIO()):
@@ -133,8 +132,9 @@ class LocalChecks(unittest.TestCase):
             (self.root / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")
             self.git("add", "lean-toolchain")
             self.assertEqual(checks.main(["dot-notation"]), 0)
-        (scoped, base_extracted), (full, _) = calls
-        self.assertTrue(base_extracted)
+        scoped, full = calls
+        self.assertEqual(scoped[scoped.index("--base-source-git") + 1], self.root)
+        self.assertEqual(scoped[scoped.index("--base-source-commit") + 1], self.base)
         self.assertEqual(scoped[scoped.index("--source-root") + 1], self.root / "TauCeti")
         self.assertEqual(Path(scoped[scoped.index("--only-modules") + 1]).name, "modules.txt")
         self.assertEqual(scoped[scoped.index("--baseline") + 1], checks.SCRIPTS / "lint-dot-notation-baseline.txt")
@@ -184,28 +184,110 @@ class LocalChecks(unittest.TestCase):
                     (directory / "base").mkdir()
         self.assertEqual(list(scratch_root.iterdir()), [])
 
-    def test_base_tree_streams_without_an_archive_and_failures_leave_nothing(self):
+    def test_shim_base_tree_streams_without_an_archive_and_failures_leave_nothing(self):
         scratch_root = self.root / "scratch"
         scratch_root.mkdir()
+        (self.root / "TauCeti/mathlib-shims.json").write_text("{}\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "registry")
+        selected = checks.scope(self.root, self.git("rev-parse", "HEAD"), "ordinary")
         (self.root / "TauCeti/A.lean").write_text("module\n-- edited\n")
         seen = []
 
         def record(name, *args, **kwargs):
-            base = Path(args[args.index("--base-source-root") + 1])
-            seen.append(sorted(p.name for p in base.parent.iterdir()))
-            self.assertEqual((base / "A.lean").read_text(), "module\n")
+            base = Path(args[args.index("--base-root") + 1])
+            seen.append(sorted(p.name for p in base.iterdir()))
+            self.assertEqual((base / "TauCeti/A.lean").read_text(), "module\n")
 
-        selected = checks.scope(self.root, self.base, "ordinary")
         with patch.object(tempfile, "tempdir", str(scratch_root)):
             with patch.object(checks, "run", side_effect=record):
-                checks.dot_notation(self.root, selected, self.root / "modules.txt")
-            self.assertEqual(seen, [["TauCeti"]])  # no base.tar beside the tree
-            with self.assertRaises(subprocess.CalledProcessError):
-                checks.dot_notation(self.root, dict(selected, merge_base="0" * 40), self.root / "modules.txt")
-            with patch.object(checks, "run", side_effect=subprocess.CalledProcessError(1, "lint")):
+                checks.shims(self.root, selected, "ordinary")
+            self.assertEqual(seen, [["TauCeti", "mathlib-shims.json"]])  # no base.tar beside the tree
+            with self.assertRaises(subprocess.CalledProcessError), checks.scratch("local-shims-") as directory:
+                checks.extract_tree(self.root, "0" * 40, "TauCeti", directory)
+            with patch.object(checks, "run", side_effect=subprocess.CalledProcessError(1, "check")):
                 with self.assertRaises(subprocess.CalledProcessError):
-                    checks.dot_notation(self.root, selected, self.root / "modules.txt")
+                    checks.shims(self.root, selected, "ordinary")
         self.assertEqual(list(scratch_root.iterdir()), [])
+
+    def partial_clone(self, object_format="sha1"):
+        """A clone without blobs whose files came from elsewhere, and its base commit.
+
+        A.lean owns a type that B.lean uses.
+        """
+        shutil.rmtree(self.root / ".git")
+        self.git("init", "-q", f"--object-format={object_format}")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@example.org")
+        (self.root / "TauCeti/A.lean").write_text("namespace TauCeti\nstructure Foo where\nend TauCeti\n")
+        (self.root / "TauCeti/B.lean").write_text(
+            "namespace TauCeti.Foo\ndef misplaced (x : Foo) := x\nend TauCeti.Foo\n"
+        )
+        mathlib = self.root / ".lake/packages/mathlib/Mathlib"
+        mathlib.mkdir(parents=True, exist_ok=True)
+        (mathlib / "Foo.lean").write_text("namespace Foo\nend Foo\n")
+        self.git("add", "TauCeti", "TauCeti.lean")
+        self.git("commit", "-qm", "types")
+        self.git("config", "uploadpack.allowFilter", "true")
+        self.git("config", "uploadpack.allowAnySHA1InWant", "true")
+        base = self.git("rev-parse", "HEAD")
+        clone = self.root / "clone"
+        shutil.rmtree(clone, ignore_errors=True)
+        self.git("clone", "-q", "--no-checkout", "--filter=blob:none", self.root.as_uri(), str(clone))
+        self.git("-C", str(clone), "read-tree", "HEAD")
+        shutil.copytree(self.root / "TauCeti", clone / "TauCeti")
+        shutil.copy(self.root / "TauCeti.lean", clone)
+        shutil.copytree(self.root / ".lake", clone / ".lake")
+        self.git("-C", str(clone), "update-index", "--refresh")
+        (clone / ".git/info/exclude").write_text(".lake\n")
+        return clone, base
+
+    def lint_clone(self, clone, base):
+        """Run the final lint command of the local check; also count the blobs fetched for it."""
+
+        def missing():
+            return self.git("-C", str(clone), "rev-list", "--objects", "--missing=print", "HEAD").count("?")
+
+        before = missing()
+        selected = checks.scope(clone, base, "ordinary")
+        modules = self.root / "modules.txt"
+        modules.write_text("")
+        with patch.object(checks, "run") as run:
+            checks.dot_notation(clone, selected, modules)
+        self.assertIn("--base-source-git", run.call_args.args)
+        fetched = before - missing()
+        result = subprocess.run(
+            [sys.executable, str(SCRIPTS / run.call_args.args[0]), *map(str, run.call_args.args[1:])],
+            capture_output=True,
+            text=True,
+        )
+        return result, fetched
+
+    def test_dot_notation_in_a_partial_clone_fetches_only_the_deleted_source(self):
+        for object_format in ("sha1", "sha256"):
+            with self.subTest(object_format):
+                clone, base = self.partial_clone(object_format)
+                (clone / "TauCeti/A.lean").unlink()
+                result, fetched = self.lint_clone(clone, base)
+                self.assertEqual(fetched, 1)
+                # The type is gone, so its use in the untouched file is reported.
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("alters which namespaces", result.stdout)
+                self.assertIn("TauCeti/B.lean:2:0: error", result.stdout)
+
+    def test_dot_notation_in_a_partial_clone_with_an_edit_git_ignores_checks_every_file(self):
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            for text, code in (("module\n", 1), (None, 0)):
+                with self.subTest(flag, code=code):
+                    clone, base = self.partial_clone()
+                    self.git("-C", str(clone), "update-index", flag, "TauCeti/A.lean")
+                    source = clone / "TauCeti/A.lean"
+                    source.write_text(text or source.read_text() + "-- edited\n")
+                    result, fetched = self.lint_clone(clone, base)
+                    self.assertEqual(fetched, 0)
+                    self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                    self.assertIn("no merge-base sources", result.stdout)
+                    self.assertEqual("TauCeti/B.lean:2:0: error" in result.stdout, code == 1)
 
     def terminated_child(self, body, scratch_root):
         """Run `body` under the local checks' signal handling, SIGTERM it once it reports ready."""
@@ -381,7 +463,7 @@ class LocalChecks(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs["env"]["LINT_CHANGED_ONLY"], "1")
             self.assertEqual(checks.main(["dot-notation"]), 0)
             self.assertIn("--only-modules", run.call_args.args)
-            self.assertIn("--base-source-root", run.call_args.args)
+            self.assertIn("--base-source-git", run.call_args.args)
 
             # A pin change alongside the rename restores whole-library lint.
             (self.root / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")

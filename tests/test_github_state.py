@@ -1,12 +1,13 @@
 """Shared evidence contract tests; unavailable reads never call GitHub directly."""
 
+import http.client
 import io
 import json
 import unittest
 import urllib.error
 from unittest.mock import patch
 
-from tauceti_tools.github_state import State, Unavailable
+from tauceti_tools.github_state import REPAIR_BUDGET, State, Unavailable
 
 
 def page(data, **extra):
@@ -75,12 +76,12 @@ class SharedStateTests(unittest.TestCase):
         missing = dict(version=1, repository='org/repo', operation='pr', status='unavailable',
                        complete=False, revision=1, reason='coverage_unavailable')
         with patch.object(state, '_get', return_value=missing) as get:
-            for number in list(range(1, 11))+[1, 2]:
+            for number in list(range(1, REPAIR_BUDGET + 11))+[1, 2]:
                 with self.assertRaises(Unavailable):
                     state.query('pr', number=number)
-        self.assertEqual(state.stats['repair_demands'], 5)
-        self.assertEqual(sum(c.kwargs.get('_observe_only') is True for c in get.call_args_list), 12)
-        self.assertEqual(sum('_observe_only' not in c.kwargs for c in get.call_args_list), 5)
+        self.assertEqual(state.stats['repair_demands'], REPAIR_BUDGET)
+        self.assertEqual(sum(c.kwargs.get('_observe_only') is True for c in get.call_args_list), REPAIR_BUDGET + 12)
+        self.assertEqual(sum('_observe_only' not in c.kwargs for c in get.call_args_list), REPAIR_BUDGET)
 
     def test_transport_outage_is_coordinated_without_repeated_requests(self):
         state = State('org/repo')
@@ -90,6 +91,15 @@ class SharedStateTests(unittest.TestCase):
                     state.query('pr', number=7)
                 self.assertNotIn('secret', str(caught.exception))
         request.assert_called_once()
+
+    def test_a_reply_cut_short_or_garbled_is_a_transport_failure(self):
+        for error in (http.client.IncompleteRead(b'{'), http.client.BadStatusLine('secret')):
+            state = State('org/repo')
+            with self.subTest(error=type(error).__name__), patch('urllib.request.urlopen', side_effect=error):
+                with self.assertRaises(Unavailable) as caught:
+                    state.query('pr', number=7)
+                self.assertEqual(caught.exception.reason, 'transport_' + type(error).__name__)
+                self.assertGreater(state.transport_hold, 0)
 
     def shed(self, code=503, retry_after=None):
         headers = {} if retry_after is None else {'Retry-After': str(retry_after)}
