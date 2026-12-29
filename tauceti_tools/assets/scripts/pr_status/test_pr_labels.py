@@ -361,7 +361,7 @@ class Reconcile(unittest.TestCase):
         self.run_with(
             {"category": "ready-to-merge", "head": "h", "reason": "gate accepted"},
             present=["awaiting-review"])
-        labels.reconcile("1")
+        self.assertIs(labels.reconcile("1"), True)
         self.assertEqual(self.added, ["ready-to-merge"])
         self.assertEqual(self.removed, ["awaiting-review"])
 
@@ -369,7 +369,7 @@ class Reconcile(unittest.TestCase):
         self.run_with(
             {"category": "awaiting-CI", "head": "h", "reason": "build missing"},
             present=["awaiting-CI"])
-        labels.reconcile("1")
+        self.assertIs(labels.reconcile("1"), False)
         self.assertEqual(self.added, [])
         self.assertEqual(self.removed, [])
 
@@ -377,7 +377,7 @@ class Reconcile(unittest.TestCase):
         self.run_with(
             {"category": None, "head": "h", "reason": "closed"},
             present=["ready-to-merge", "review-in-progress"])
-        labels.reconcile("1")
+        self.assertIs(labels.reconcile("1"), True)
         self.assertEqual(self.added, [])
         self.assertEqual(sorted(self.removed), ["ready-to-merge", "review-in-progress"])
 
