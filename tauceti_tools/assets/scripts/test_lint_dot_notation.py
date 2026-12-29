@@ -908,6 +908,27 @@ class SharedFilesTests(unittest.TestCase):
                 code, output = self.assert_agrees(modules=scoped)
                 self.assertEqual((code, "checking every file" in output), expected)
 
+    def test_added_ownership_does_not_share_an_unchanged_files_baseline_entry(self):
+        # Private declarations in different modules can have the same name.
+        use = "namespace TauCeti.T0\nprivate def f (x : T0) := x\nend TauCeti.T0\n"
+        name = "TauCeti.T0.f"
+        for entries, new in (([name], 1), ([name, name], 0)):
+            with self.subTest(entries=len(entries)):
+                shutil.rmtree(self.repo)
+                self.source.mkdir(parents=True)
+                self.git("init", "-q")
+                self.commit(A=use)
+                (self.root / "baseline.txt").write_text(f"TauCeti/A.lean\t{json.dumps(entries)}\n")
+                (self.source / "B.lean").write_text(use + self.TYPE.format("Extra"))
+                code, output = self.assert_agrees(modules=["B"])
+                self.assertEqual((code, "checking every file" in output), (new, True))
+                self.assertIn(f"2 total, {len(entries)} grandfathered, {new} new", output)
+                full = io.StringIO()
+                with contextlib.redirect_stdout(full):
+                    self.assertEqual(lint.main(["--mathlib-root", str(self.mathlib), "--source-root", str(self.source),
+                                                "--baseline", str(self.root / "baseline.txt")]), new)
+                self.assertIn(f"{new} new", full.getvalue())
+
     def test_edits_git_does_not_report_still_change_ownership(self):
         def ignored(flag):
             self.git("update-index", flag, "TauCeti/Types.lean")
