@@ -392,7 +392,7 @@ def prefetch_ancestry(remote, refs, *, cache_dir, run_git=None):
         # Kept refs tell the next fetch what is already here.
         run_git(directory, ["fetch", "-q", "--no-tags", "--no-auto-maintenance", "--filter=tree:0", "origin",
                             *(f"+{ref}:refs/tauceti/prefetch/{ref.removeprefix('refs/')}" for ref in refs)],
-                env, PREFETCH_TIMEOUT, disk_cap=MAX_FETCH_BYTES, disk_held=_du(directory))
+                env, PREFETCH_TIMEOUT, disk_cap=MAX_ANCESTRY_BYTES, disk_held=_du(directory))
 
 
 def merge_base(remote, base, head, *, cache_dir=None, run_git=None):
