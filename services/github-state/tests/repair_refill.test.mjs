@@ -404,6 +404,27 @@ test('an uncertain SQLite alarm write loses its hint and retains ordinary durabl
  }finally{offset=0;Date.now=clock;await drainRepairs(f.state);await f.close();}
 });
 
+test('each SQLite alarm keeps its own meaning when another is set before it is handled',{skip:Boolean(process.env.TEST_POSTGRES_URL)},async()=>{
+ const f=await fixture(),clock=Date.now;let offset=0;try{
+  const c=f.state.getRepairCoordinator(),external=()=>c.snapshot().external_turns;Date.now=()=>clock()+offset;
+  const set=async(ms,continuation)=>{const at=Date.now()+ms;await f.state.setAlarm(at,false,continuation,true);return at;};
+  const deliver=async at=>{await f.state.alarm({scheduledTime:at,isRetry:false,retryCount:0});await drainRepairs(f.state);return external();};
+  // Delivery can begin while this object's clock is still just behind the alarm.
+  const own=await set(100,true);offset+=50;const deadline=await set(60000,false);offset+=150;
+  assert.equal(await deliver(own),0,'a due continuation is not external because a later deadline is set');
+  offset+=60000;const next=await set(100,true);
+  offset+=200;assert.equal(await deliver(deadline),1,'a due deadline stays external although a due continuation is set');
+  assert.equal(await deliver(next),1,'the continuation set meanwhile keeps its meaning');
+  const replaced=await set(5000,true);await set(1000,false);
+  assert.equal(await deliver(replaced),2,'a continuation replaced by an earlier alarm leaves no hint behind');
+  const late=await set(100,true);offset+=200;await set(1000,false);offset+=2000;
+  assert.equal(await deliver(late),3,'a continuation handled after a later deadline has passed serves that deadline');
+  const uncertain=await set(100,true),store=f.ctx.storage.setAlarm;f.ctx.storage.setAlarm=async()=>{throw Error('fixture alarm storage failure');};
+  await assert.rejects(set(60000,false));f.ctx.storage.setAlarm=store;offset+=200;
+  assert.equal(await deliver(uncertain),4,'a failed write leaves no hint for the alarm it may have replaced');
+ }finally{offset=0;Date.now=clock;await drainRepairs(f.state);await f.close();}
+});
+
 for(const hold of ['fenced','schema'])test('a consumed continuation while '+hold+' does not rearm due backlog every100ms',{skip:Boolean(process.env.TEST_POSTGRES_URL)},async()=>{
  const f=await fixture();try{
   await seed(f,2);const c=f.state.getRepairCoordinator();let expiry=0;f.state.expire=async()=>{expiry++;};

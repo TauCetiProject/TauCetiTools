@@ -34,6 +34,7 @@ const UNCHANGED_ENQUEUED_JOB=' WHERE priority IS NOT excluded.priority OR lane I
 const UNCHANGED_INGEST_JOB=' WHERE priority IS NOT excluded.priority OR due IS NOT excluded.due OR dirty IS NOT excluded.dirty OR generation IS NOT generation+excluded.generation OR lane IS NOT excluded.lane OR requested_at IS NOT excluded.requested_at';
 const UNCHANGED_META=' WHERE value IS NOT excluded.value';
 const INGEST_EVENT_TYPES=new Set(['pull_request','issues','issue_comment','pull_request_review_comment','pull_request_review','pull_request_review_thread','status','push','create','delete','repository','label','milestone','merge_group']);
+interface RepairAlarm {at:number;quota:boolean;continuation:boolean}
 interface RepairWait {job:any;due:number;attempts:number;reason:string;event:string;installationCapacity?:boolean;memberFailure?:boolean;failure?:{category:string,request_id?:string}}
 interface PreparedRefresh {job:any;q:Query;repo:any;started:number;response:Response|null;result:any;memberRetryAt?:number;preparedNext?:string;staged?:{key:string,expires:number};objects:Map<string,string>;encodings:Map<string,string>}
 // Explicit per-result parser/identity failures are distinct from quota waits,
@@ -150,7 +151,10 @@ export class RepositoryState extends DurableObject<Env> {
   private repairCoordinator?:RepairCoordinator;
   private quotaRestriction?:{category:string,retry_at:number,installation:string,quantum:RepairQuantum,dataProgress:number};
   private capacityWake?:{at:number,latest?:number,timer:ReturnType<typeof setTimeout>,resolve:()=>void};
-  private repairAlarm?:{at:number,quota:boolean,continuation:boolean};
+  private repairAlarm?:RepairAlarm;
+  // The alarm that a later one replaced. Its delivery may have begun already,
+  // and setting another alarm does not stop that.
+  private replacedAlarm?:RepairAlarm;
   private ordinaryAlarmAt?:number;
   private alarmSchedule=0;
   private availabilityFlight?:Promise<any>;
@@ -422,11 +426,12 @@ export class RepositoryState extends DurableObject<Env> {
     // A new input/demand wake can race an older continuation's alarm read.
     // Preserve its external meaning even if the continuation schedules earlier.
     if((continuation || quota) && owner.ordinaryAlarmAt!==undefined && owner.ordinaryAlarmAt<=Date.now()+100){continuation=false;quota=false;}
-    // Uncertain scheduling loses the optional tag and recovers as an ordinary
+    const prior=owner.repairAlarm,replaced=prior && prior.at<at?prior:owner.replacedAlarm;
+    // Uncertain scheduling loses the optional tags and recovers as an ordinary
     // external alarm; never misclassify an old durable wake using a failed write.
-    owner.repairAlarm=undefined;
+    owner.repairAlarm=owner.replacedAlarm=undefined;
     await this.ctx.storage.setAlarm(at);
-    if(owner.alarmSchedule===schedule)owner.repairAlarm={at,quota,continuation};
+    if(owner.alarmSchedule===schedule){owner.repairAlarm={at,quota,continuation};owner.replacedAlarm=replaced;}
   }
   private noteOrdinaryAlarm(at:number):void {
     if(this.store.backend!=='sqlite')return;
@@ -2885,22 +2890,28 @@ export class RepositoryState extends DurableObject<Env> {
       this.traceRepair('dispatch_complete',first);
     }
   }
-  async alarm(): Promise<void> {
-    if(this.retired()){await this.ctx.storage.deleteAlarm?.();this.owner.repairAlarm=undefined;this.owner.ordinaryAlarmAt=undefined;return;}
-    const owner=this.owner,tag=owner.repairAlarm;
-    const ordinaryDue=owner.store.backend==='sqlite' && owner.ordinaryAlarmAt!==undefined && owner.ordinaryAlarmAt<=Date.now()+100;
-    const continuation=!ordinaryDue && owner.store.backend==='sqlite' && tag?.continuation && tag.at<=Date.now() && owner.repairCoordinator;
+  async alarm(info?:AlarmInvocationInfo): Promise<void> {
+    if(this.retired()){await this.ctx.storage.deleteAlarm?.();this.owner.repairAlarm=this.owner.replacedAlarm=undefined;this.owner.ordinaryAlarmAt=undefined;return;}
+    const owner=this.owner;
+    // The arriving alarm is not always the last one set, so match its scheduled
+    // time; an unknown time is external. A direct call takes the last one if due.
+    const tag=info?[owner.repairAlarm,owner.replacedAlarm].find(alarm=>alarm?.at===info.scheduledTime)
+      :owner.repairAlarm && owner.repairAlarm.at<=Date.now()?owner.repairAlarm:undefined;
+    owner.replacedAlarm=undefined;
+    if(owner.repairAlarm===tag)owner.repairAlarm=undefined;
+    // One run can also stand for the pending alarm once that is due too.
+    const pending=owner.repairAlarm,deadlineDue=pending && !pending.quota && !pending.continuation && pending.at<=Date.now();
+    const externalDue=owner.store.backend==='sqlite' && (deadlineDue || owner.ordinaryAlarmAt!==undefined && owner.ordinaryAlarmAt<=Date.now()+100);
+    const continuation=!externalDue && owner.store.backend==='sqlite' && tag?.continuation && owner.repairCoordinator;
     if(owner.alarmFlight){
       if(continuation){
         await owner.alarmFlight;
-        if(owner.repairAlarm===tag)owner.repairAlarm=undefined;
         return owner.runContinuationAlarm();
       }
       void owner.repairCoordinator?.wake(true);return owner.alarmFlight;
     }
-    const quota=!ordinaryDue && owner.store.backend==='sqlite' && tag?.quota && tag.at<=Date.now() && owner.quotaRestriction?.category==='capacity';
+    const quota=!externalDue && owner.store.backend==='sqlite' && tag?.quota && owner.quotaRestriction?.category==='capacity';
     if(!continuation && !quota && owner.ordinaryAlarmAt!==undefined && owner.ordinaryAlarmAt<=Date.now()+100)owner.ordinaryAlarmAt=undefined;
-    owner.repairAlarm=undefined;
     const flight=continuation?owner.runContinuationAlarm():quota?owner.runQuotaAlarm():this.runSingleAlarm();owner.alarmFlight=flight;
     try{await flight;}finally{if(this.owner.alarmFlight===flight)this.owner.alarmFlight=undefined;}
   }
