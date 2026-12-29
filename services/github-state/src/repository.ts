@@ -2184,12 +2184,10 @@ export class RepositoryState extends DurableObject<Env> {
           if(!number)throw Error('malformed comment issue');
           if (await this.put('issue_comments',id,row,started,false,number)) {
             acceptedIDs.add(id);
-            // A newer complete history may already have dropped this comment.
-            // That removal advances observed, so put() rejects the older row;
-            // do not restore membership if the resource is gone or tombstoned.
-            const current=(await this.store.exec<any>('SELECT tombstone,observed FROM resources WHERE kind=? AND id=?','issue_comments',id)).toArray()[0];
-            if(current && !current.tombstone && !(current.observed>started))
-              await this.membership(queryKey({operation:'issue_comments',args:{number:decimalArgument(number)}}),id,true);
+            // put() already compared the pre-write observed fence. A newer
+            // full-history removal rejects the older row there. Do not re-read
+            // observed after put(), which writes Date.now() for this same delta.
+            await this.membership(queryKey({operation:'issue_comments',args:{number:decimalArgument(number)}}),id,true);
           }
           continue;
         }

@@ -2,6 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {build} from 'esbuild';
+import {drainRepairs} from './repair_background.mjs';
 
 const plugins=[{
  name:'durable-object-context',setup(builder){
@@ -95,6 +96,37 @@ test('an older comment delta cannot overwrite a newer webhook edit',async()=>{
  }finally{db.close();}
 });
 
+test('a missed create is published into a complete history and served by query',async()=>{
+ const {state,db,env}=await fixture();
+ try{
+  const key='issue_comments:{"number":7}',row=comment('recovered scoreboard','2026-12-28T11:20:19Z');
+  await db.prepare('INSERT INTO collections VALUES(?,?,?,?,?,?,?)').run(key,'issue_comments','{"number":7}',1,Date.now()-60000,1,null);
+  await state.put('pr','7',{number:7,state:'OPEN',headRefOid:'a'.repeat(40)});
+  const query=async()=> (await state.fetch(new Request('https://internal/query',{method:'POST',body:JSON.stringify({repository:'org/repo',operation:'issue_comments',args:{number:7}})}))).json();
+  const before=await query();
+  assert.equal(before.status,'ok');assert.equal(before.complete,true);assert.deepEqual(before.data,[]);
+  let reads=0;
+  env.INSTALLATIONS={idFromName:id=>id,get:()=>({fetch:async(url,init)=>{
+   reads++;
+   assert.equal(url,'https://internal/read');
+   const input=JSON.parse(init.body);
+   assert.equal(input.query.operation,'issue_comment_delta');
+   return Response.json({api:'core',data:[row]});
+  }})};
+  state.maintenance=async()=>{};state.startStorageMaintenance=()=>{};
+  const tick=await state.fetch(new Request('https://internal/tick',{method:'POST',body:JSON.stringify({repository:'org/repo'})}));
+  assert.equal(tick.status,200);
+  await state.runAlarm();await drainRepairs(state);
+  assert.equal(reads,1);
+  assert.equal((await db.prepare('SELECT COUNT(*) n FROM members WHERE collection=? AND id=?').get(key,row.id)).n,1);
+  const after=await query();
+  assert.equal(after.status,'ok');assert.equal(after.complete,true);
+  assert.deepEqual(after.data.map(c=>[c.id,c.body]),[[row.id,'recovered scoreboard']]);
+  const again=await query();
+  assert.deepEqual(again.data.map(c=>c.id),[row.id],'a later query still serves the recovered comment');
+ }finally{db.close();}
+});
+
 test('an older comment delta cannot restore a comment dropped by a newer full-history refresh',async()=>{
  const {state,db}=await fixture();
  try{
@@ -114,6 +146,28 @@ test('an older comment delta cannot restore a comment dropped by a newer full-hi
   assert.deepEqual(await state.rows({repository:'org/repo',operation:'issue_comments',args:{number:7}}),[]);
   release();await delta;
   assert.deepEqual(await state.rows({repository:'org/repo',operation:'issue_comments',args:{number:7}}),[],'a completed deletion must survive the older overlapping delta');
+  assert.equal((await db.prepare('SELECT COUNT(*) n FROM members WHERE collection=? AND id=?').get(key,row.id)).n,0);
+ }finally{db.close();}
+});
+
+test('a same-millisecond older comment delta cannot restore a comment dropped by a full-history refresh',async()=>{
+ const {state,db}=await fixture();
+ try{
+  const key='issue_comments:{"number":7}',row=comment('live scoreboard','2026-12-28T11:20:19Z');
+  await db.prepare('INSERT INTO collections VALUES(?,?,?,?,?,?,?)').run(key,'issue_comments','{"number":7}',1,Date.now(),1,null);
+  await state.put('pr','7',{number:7,state:'OPEN',headRefOid:'a'.repeat(40)});
+  await state.put('issue_comments',row.id,row,Date.now()-1000,false,'7');
+  await state.membership(key,row.id,true);
+  await state.enqueue({repository:'org/repo',operation:'issue_comment_delta'},0);
+  await state.enqueue({repository:'org/repo',operation:'issue_comments',args:{number:7}},0);
+  const deltaJob=await state.claim((await db.prepare("SELECT * FROM jobs WHERE key='issue_comment_delta:{}'").get()));
+  const history=await state.claim((await db.prepare('SELECT * FROM jobs WHERE key=?').get(key)));
+  const started=Date.now();
+  await db.prepare("UPDATE resources SET observed=? WHERE kind='issue_comments' AND id=?").run(started-1,row.id);
+  await state.refresh({...history,started},{api:'core',data:[]});
+  assert.deepEqual(await state.rows({repository:'org/repo',operation:'issue_comments',args:{number:7}}),[]);
+  await state.refresh({...deltaJob,started},{api:'core',data:[row]});
+  assert.deepEqual(await state.rows({repository:'org/repo',operation:'issue_comments',args:{number:7}}),[],'a same-millisecond older listing must not restore the removed comment');
   assert.equal((await db.prepare('SELECT COUNT(*) n FROM members WHERE collection=? AND id=?').get(key,row.id)).n,0);
  }finally{db.close();}
 });
