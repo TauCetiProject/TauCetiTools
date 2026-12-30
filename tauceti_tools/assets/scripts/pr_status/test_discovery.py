@@ -131,12 +131,12 @@ class DiscoveryTests(unittest.TestCase):
         state, checkpoint = Mock(), self.checkpoint()
         checkpoint['shared_discovery']['heads'].update({'9': 'c'*40, '10': 'd'*40})
         checkpoint['decisions'] = {'9': {'valid_until': 0}}
-        state.changes.return_value = 11, [dict(kind='reviews', id='5', parent='8')]
+        state.changes.return_value = 11, [dict(kind='issue_comments', id='5', parent='8')]
         reasons = {}
         discovery.discover(state, checkpoint, 'pin', repair_limit=1, reasons=reasons)
         self.assertEqual(reasons, {8: 'own', 9: 'expiry', 7: 'rotation'})
         state.changes.return_value = 12, [dict(kind='refs', id='refs/heads/main'),
-                                         dict(kind='reviews', id='6', parent='8')]
+                                         dict(kind='issue_comments', id='6', parent='8')]
         reasons = {}
         discovery.discover(state, checkpoint, 'pin', repair_limit=1, reasons=reasons)
         self.assertEqual(reasons, {8: 'own', 7: 'main', 9: 'main', 10: 'main'})
