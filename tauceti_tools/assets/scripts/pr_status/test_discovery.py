@@ -2,9 +2,10 @@
 
 import copy
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import discovery
+import shared
 from tauceti_tools.github_state import Unavailable
 
 
@@ -77,10 +78,11 @@ class DiscoveryTests(unittest.TestCase):
         state.changes.return_value = 101, [dict(revision=97, kind='pr', id='8')]
         self.assertEqual(discovery.discover(state, checkpoint, 'pin', repair_limit=0), ([8], []))
 
-    def test_main_and_policy_changes_invalidate_all_prs(self):
+    def test_a_main_move_queues_no_pr_while_a_policy_change_queues_all(self):
         state, checkpoint = Mock(), self.checkpoint()
         state.changes.return_value = 11, [dict(kind='refs', id='refs/heads/main')]
-        self.assertEqual(discovery.discover(state, checkpoint, 'pin', repair_limit=0), ([], [7, 8]))
+        self.assertEqual(discovery.discover(state, checkpoint, 'pin', repair_limit=0), ([], []))
+        self.assertEqual(checkpoint['shared_discovery']['revision'], 11)
         state.changes.return_value = 11, []
         self.assertEqual(discovery.discover(state, checkpoint, 'new-pin', repair_limit=0), ([], [7, 8]))
         self.assertEqual(checkpoint['shared_discovery']['policy'], 'new-pin')
@@ -118,13 +120,48 @@ class DiscoveryTests(unittest.TestCase):
         checkpoint['decisions'] = {'8': {'valid_until': 0}}
         self.assertEqual(discovery.discover(state, checkpoint, 'pin', repair_limit=1), ([], [7, 8]))
 
-    def test_own_activity_is_direct_while_main_moves_are_broad(self):
+    def stored(self, number, *, at, branch='math', labels=(), comments=()):
+        """The checkpoint record of a decision on PR ``number`` stored at time ``at``."""
+        pr = dict(number=number, head=dict(ref=branch), labels=[dict(name=name) for name in labels])
+        with patch.object(shared.time, 'time', return_value=at):
+            return dict(valid_until=shared.valid_until(pr, comments, 'org/repo'))
+
+    def test_a_main_move_adds_nothing_to_expiry_and_rotation(self):
+        state, checkpoint, now, hour = Mock(), self.checkpoint(), 1_800_000_000, 3600
+        checkpoint['shared_discovery'].update(repair_after=9, heads={str(n): f'{n:040x}' for n in range(7, 12)})
+        checkpoint['decisions'] = {'7': self.stored(7, at=now-2*hour), '8': self.stored(8, at=now-14*hour),
+                                   '9': self.stored(9, at=now-2*hour), '10': self.stored(10, at=now-2*hour),
+                                   '11': self.stored(11, at=now-9*hour)}
+        state.changes.return_value = 11, [dict(kind='refs', id='refs/heads/main')]
+        reasons = {}
+        with patch.object(discovery.time, 'time', return_value=now):
+            self.assertEqual(discovery.discover(state, checkpoint, 'pin', repair_limit=1, reasons=reasons),
+                             ([], [8, 10]))
+        self.assertEqual(reasons, {8: 'expiry', 10: 'rotation'})
+
+    def test_a_self_tested_bump_is_queued_by_every_run(self):
+        state, checkpoint, now = Mock(), self.checkpoint(), 1_800_000_000
+        state.changes.return_value = 10, []
+        for run in range(3):
+            checkpoint['decisions'] = {'7': self.stored(7, at=now, branch='bump-mathlib/x', labels=['self-tested']),
+                                       '8': self.stored(8, at=now, labels=['self-tested'])}
+            with self.subTest(run=run), patch.object(discovery.time, 'time', return_value=now+120):
+                self.assertEqual(discovery.discover(state, checkpoint, 'pin', repair_limit=0), ([], [7]))
+            now += 120
+
+    def test_a_pr_row_beside_a_main_move_is_that_prs_own_activity(self):
+        state, checkpoint, reasons = Mock(), self.checkpoint(), {}
+        state.changes.return_value = 12, [dict(kind='refs', id='refs/heads/main'), dict(kind='pr', id='8')]
+        self.assertEqual(discovery.discover(state, checkpoint, 'pin', repair_limit=0, reasons=reasons), ([8], []))
+        self.assertEqual(reasons, {8: 'own'})
+
+    def test_own_activity_is_direct_beside_a_main_move(self):
         state, checkpoint = Mock(), self.checkpoint()
         checkpoint['shared_discovery']['heads']['9'] = 'c'*40
         state.changes.return_value = 12, [dict(kind='refs', id='refs/heads/main'),
                                          dict(kind='issue_comments', id='42', parent='8'),
                                          dict(kind='collection', id='statuses:' + '{"sha": "%s"}' % ('c'*40))]
-        self.assertEqual(discovery.discover(state, checkpoint, 'pin', repair_limit=0), ([8, 9], [7]))
+        self.assertEqual(discovery.discover(state, checkpoint, 'pin', repair_limit=0), ([8, 9], []))
 
 
     def test_reasons_name_why_each_pr_was_queued(self):
@@ -139,7 +176,7 @@ class DiscoveryTests(unittest.TestCase):
                                          dict(kind='issue_comments', id='6', parent='8')]
         reasons = {}
         discovery.discover(state, checkpoint, 'pin', repair_limit=1, reasons=reasons)
-        self.assertEqual(reasons, {8: 'own', 7: 'main', 9: 'main', 10: 'main'})
+        self.assertEqual(reasons, {8: 'own', 9: 'expiry'})
 
     def test_reasons_tell_a_policy_change_from_a_reseed(self):
         state, checkpoint = Mock(), self.checkpoint()
