@@ -8440,6 +8440,2207 @@
     "due_evidence": [],
     "history": []
    }
+  },
+  {
+   "name": "rule-converted-marker-counts",
+   "design": "Fingerprint rules: a conversion carries a record to the fingerprint of the same text under the later rule",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "g1",
+      "fp_rule": 1,
+      "reviewer": "b"
+     }
+    ],
+    "classifications": [
+     {
+      "id": "c1",
+      "kind": "editorial",
+      "from_rule": 1,
+      "from_fp": "g1",
+      "to_rule": 2,
+      "to_fp": "f2"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "classification:c1",
+     "marker:7"
+    ],
+    "due_evidence": [],
+    "history": [
+     {
+      "fp_rule": 1,
+      "fp": "g1",
+      "evidence": "marker:7",
+      "carried": true
+     }
+    ]
+   }
+  },
+  {
+   "name": "rule-converted-credit-holds",
+   "design": "Fingerprint rules: a live credit converted holds",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false
+   },
+   "records": {
+    "credit_chains": [
+     {
+      "id": "ref/1/g1",
+      "fp": "g1",
+      "fp_rule": 1,
+      "state": "live",
+      "credits": [
+       {
+        "id": "x1",
+        "state": "live",
+        "confirmations": [],
+        "withdrawals": []
+       }
+      ]
+     }
+    ],
+    "classifications": [
+     {
+      "id": "c1",
+      "kind": "editorial",
+      "from_rule": 1,
+      "from_fp": "g1",
+      "to_rule": 2,
+      "to_fp": "f2"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "provisional",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "unconfirmed-credit",
+    "basis": [
+     "classification:c1",
+     "credit:x1"
+    ],
+    "due_evidence": [
+     "credit:x1"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "rule-converted-confirmed-credit-is-done",
+   "design": "Fingerprint rules: a confirmed credit converted counts",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false
+   },
+   "records": {
+    "credit_chains": [
+     {
+      "id": "ref/1/g1",
+      "fp": "g1",
+      "fp_rule": 1,
+      "state": "confirmed",
+      "credits": [
+       {
+        "id": "x1",
+        "state": "confirmed",
+        "confirmations": [
+         "k1"
+        ],
+        "withdrawals": []
+       }
+      ]
+     }
+    ],
+    "classifications": [
+     {
+      "id": "c1",
+      "kind": "editorial",
+      "from_rule": 1,
+      "from_fp": "g1",
+      "to_rule": 2,
+      "to_fp": "f2"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "confirmed-credit",
+    "basis": [
+     "classification:c1",
+     "confirmation:k1",
+     "credit:x1"
+    ],
+    "due_evidence": [
+     "credit:x1"
+    ],
+    "history": [
+     {
+      "fp_rule": 1,
+      "fp": "g1",
+      "evidence": "credit:x1",
+      "carried": true
+     }
+    ]
+   }
+  },
+  {
+   "name": "rule-converted-rejection-stands",
+   "design": "Fingerprint rules: a rejection converted still rejects",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "g1",
+      "fp_rule": 1,
+      "reviewer": "b"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "rejects",
+      "revision": "r2",
+      "fp": "g1",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     }
+    ],
+    "classifications": [
+     {
+      "id": "c1",
+      "kind": "editorial",
+      "from_rule": 1,
+      "from_fp": "g1",
+      "to_rule": 2,
+      "to_fp": "f2"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a1"
+    ],
+    "due_evidence": [],
+    "history": []
+   }
+  },
+  {
+   "name": "rule-converted-through-an-editorial-change-of-the-earlier-rule",
+   "design": "Fingerprint rules: changes classified under the earlier rule carry a record to a converted text",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "g0",
+      "fp_rule": 1,
+      "reviewer": "b"
+     }
+    ],
+    "classifications": [
+     {
+      "id": "c0",
+      "kind": "editorial",
+      "from_fp": "g0",
+      "to_fp": "g1",
+      "fp_rule": 1
+     },
+     {
+      "id": "c1",
+      "kind": "editorial",
+      "from_rule": 1,
+      "from_fp": "g1",
+      "to_rule": 2,
+      "to_fp": "f2"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "classification:c0",
+     "classification:c1",
+     "marker:7"
+    ],
+    "due_evidence": [],
+    "history": [
+     {
+      "fp_rule": 1,
+      "fp": "g0",
+      "evidence": "marker:7",
+      "carried": true
+     }
+    ]
+   }
+  },
+  {
+   "name": "rule-converted-then-strengthened-is-an-earlier-text",
+   "design": "Fingerprint rules: a converted text strengthened since is an earlier text, not an unconverted one",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "g0",
+      "fp_rule": 1,
+      "reviewer": "b"
+     }
+    ],
+    "classifications": [
+     {
+      "id": "c1",
+      "kind": "editorial",
+      "from_rule": 1,
+      "from_fp": "g0",
+      "to_rule": 2,
+      "to_fp": "f1"
+     },
+     {
+      "id": "c2",
+      "kind": "strengthened",
+      "from_fp": "f1",
+      "to_fp": "f2",
+      "fp_rule": 2
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "spec-changed",
+    "basis": [
+     "classification:c2",
+     "marker:7"
+    ],
+    "due_evidence": [
+     "marker:7"
+    ],
+    "history": [
+     {
+      "fp_rule": 1,
+      "fp": "g0",
+      "evidence": "marker:7",
+      "carried": false
+     }
+    ]
+   }
+  },
+  {
+   "name": "rule-strengthened-under-the-earlier-rule-is-an-earlier-text",
+   "design": "Fingerprint rules: a strengthened change of the earlier rule is not undone by the conversion of its end",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "g0",
+      "fp_rule": 1,
+      "reviewer": "b"
+     }
+    ],
+    "classifications": [
+     {
+      "id": "c0",
+      "kind": "strengthened",
+      "from_fp": "g0",
+      "to_fp": "g1",
+      "fp_rule": 1
+     },
+     {
+      "id": "c1",
+      "kind": "editorial",
+      "from_rule": 1,
+      "from_fp": "g1",
+      "to_rule": 2,
+      "to_fp": "f2"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "spec-changed",
+    "basis": [
+     "classification:c0",
+     "marker:7"
+    ],
+    "due_evidence": [
+     "marker:7"
+    ],
+    "history": [
+     {
+      "fp_rule": 1,
+      "fp": "g0",
+      "evidence": "marker:7",
+      "carried": false
+     }
+    ]
+   }
+  },
+  {
+   "name": "rule-unconverted-marker-is-due",
+   "design": "Fingerprint rules: a record nothing converts counts for nothing and is due",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "g1",
+      "fp_rule": 1
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "unconverted-record",
+    "basis": [
+     "marker:7"
+    ],
+    "due_evidence": [
+     "marker:7"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "rule-unconverted-same-digits-is-not-the-text",
+   "design": "Fingerprint rules: equal digits under two rules are two texts",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 1,
+      "reviewer": "b"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "unconverted-record",
+    "basis": [
+     "marker:7"
+    ],
+    "due_evidence": [
+     "marker:7"
+    ],
+    "history": [
+     {
+      "fp_rule": 1,
+      "fp": "f2",
+      "evidence": "marker:7",
+      "carried": false
+     }
+    ]
+   }
+  },
+  {
+   "name": "rule-unconverted-live-credit-holds-nothing-and-is-due",
+   "design": "Fingerprint rules: a live credit nothing converts holds nothing and is due",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false
+   },
+   "records": {
+    "credit_chains": [
+     {
+      "id": "ref/1/g1",
+      "fp": "g1",
+      "fp_rule": 1,
+      "state": "live",
+      "credits": [
+       {
+        "id": "x1",
+        "state": "live",
+        "confirmations": [],
+        "withdrawals": []
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "unconverted-record",
+    "basis": [
+     "credit:x1"
+    ],
+    "due_evidence": [
+     "credit:x1"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "rule-unconverted-marker-judged-against-the-current-text",
+   "design": "Fingerprint rules: an assessment of the current text settles an unconverted record",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "g1",
+      "fp_rule": 1
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 2,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a1",
+     "marker:7"
+    ],
+    "due_evidence": [],
+    "history": []
+   }
+  },
+  {
+   "name": "rule-unconverted-rejection-is-due",
+   "design": "Fingerprint rules: a verdict nothing converts is not dropped in silence",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 2,
+      "reviewer": "b"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "rejects",
+      "revision": "r2",
+      "fp": "g1",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "unconverted-record",
+    "basis": [
+     "marker:7"
+    ],
+    "due_evidence": [
+     "marker:7"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "rule-unconverted-incomplete-without-evidence-is-due",
+   "design": "Fingerprint rules: a verdict that names no evidence, nothing converting it, makes the section due",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 2,
+      "reviewer": "b"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "incomplete",
+      "revision": "r2",
+      "fp": "g1",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": []
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "unconverted-record",
+    "basis": [
+     "marker:7"
+    ],
+    "due_evidence": [],
+    "history": []
+   }
+  },
+  {
+   "name": "rule-unconverted-rejection-answered-by-a-later-verdict",
+   "design": "Fingerprint rules: a later verdict on the current text over the same evidence answers it",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 2,
+      "reviewer": "b"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "rejects",
+      "revision": "r2",
+      "fp": "g1",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "confirms",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 2,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a2",
+     "marker:7"
+    ],
+    "due_evidence": [],
+    "history": []
+   }
+  },
+  {
+   "name": "rule-unconverted-rejection-not-answered-without-material",
+   "design": "Fingerprint rules: a confirmation of evidence with no known material judges nothing, so it answers no earlier verdict",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "fp": "f2",
+      "fp_rule": 2,
+      "reviewer": "b"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "rejects",
+      "revision": "r2",
+      "fp": "g1",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "confirms",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 2,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "unconverted-record",
+    "basis": [
+     "marker:7"
+    ],
+    "due_evidence": [
+     "marker:7"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "rule-unconverted-rejection-not-answered-when-material-is-unplaced",
+   "design": "Fingerprint rules: a confirmation of evidence whose material cannot be placed answers no earlier verdict",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "elsewhere",
+      "fp": "f2",
+      "fp_rule": 2,
+      "reviewer": "b"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "rejects",
+      "revision": "r2",
+      "fp": "g1",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "confirms",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 2,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "unconverted-record",
+    "basis": [
+     "marker:7"
+    ],
+    "due_evidence": [
+     "marker:7"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "rule-unconverted-rejection-not-answered-before-the-material",
+   "design": "Fingerprint rules: a verdict on evidence that landed after it answers no earlier verdict",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r4",
+      "fp": "f2",
+      "fp_rule": 2,
+      "reviewer": "b"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "rejects",
+      "revision": "r2",
+      "fp": "g1",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "confirms",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 2,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "unconverted-record",
+    "basis": [
+     "marker:7"
+    ],
+    "due_evidence": [
+     "marker:7"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "rule-unconverted-rejection-answered-by-a-rejection-without-material",
+   "design": "Fingerprint rules: a rejection judges evidence unless its material is known to be later, so it answers an earlier verdict",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "fp": "f2",
+      "fp_rule": 2,
+      "reviewer": "b"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "rejects",
+      "revision": "r2",
+      "fp": "g1",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     },
+     {
+      "id": "a2",
+      "verdict": "rejects",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 2,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a2"
+    ],
+    "due_evidence": [],
+    "history": []
+   }
+  },
+  {
+   "name": "rule-unconverted-incomplete-without-evidence-not-answered-without-material",
+   "design": "Fingerprint rules: a verdict that names no evidence is not answered by one that judges none",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "fp": "f2",
+      "fp_rule": 2,
+      "reviewer": "b"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "incomplete",
+      "revision": "r2",
+      "fp": "g1",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": []
+     },
+     {
+      "id": "a2",
+      "verdict": "confirms",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 2,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "unconverted-record",
+    "basis": [
+     "marker:7"
+    ],
+    "due_evidence": [],
+    "history": []
+   }
+  },
+  {
+   "name": "rule-unconverted-incomplete-without-evidence-answered-by-a-later-verdict",
+   "design": "Fingerprint rules: a verdict that names no evidence is answered by a later one that judges some",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 2,
+      "reviewer": "b"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "incomplete",
+      "revision": "r2",
+      "fp": "g1",
+      "fp_rule": 1,
+      "independent": true,
+      "evidence": []
+     },
+     {
+      "id": "a2",
+      "verdict": "confirms",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 2,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a2",
+     "marker:7"
+    ],
+    "due_evidence": [],
+    "history": []
+   }
+  },
+  {
+   "name": "rule-unconverted-malformed-chain-is-due",
+   "design": "Fingerprint rules: an unreadable chain nothing converts is due and holds nothing",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false
+   },
+   "records": {
+    "credit_chains": [
+     {
+      "id": "ref/1/g1",
+      "fp": "g1",
+      "fp_rule": 1,
+      "state": "malformed",
+      "credits": []
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": true,
+    "reason": "unconverted-record",
+    "basis": [],
+    "due_evidence": [
+     "chain:ref/1/g1"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "context-same-is-not-due",
+   "design": "Context: the context audited is the current one",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false,
+    "context": "o2/l2"
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 2
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 2,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ],
+      "context": "o2/l2"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a1",
+     "marker:7"
+    ],
+    "due_evidence": [],
+    "history": []
+   }
+  },
+  {
+   "name": "context-changed-stays-done-and-is-due",
+   "design": "Context: a change of context suspends nothing and asks for an audit",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false,
+    "context": "o2/l2"
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 2
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 2,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ],
+      "context": "o1/l2"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "context-changed",
+    "basis": [
+     "assessment:a1",
+     "marker:7"
+    ],
+    "due_evidence": [
+     "marker:7"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "context-changed-then-reassessed",
+   "design": "Context: one confirmation in the current context is enough",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false,
+    "context": "o2/l2"
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 2
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 2,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ],
+      "context": "o1/l2"
+     },
+     {
+      "id": "a2",
+      "verdict": "confirms",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 2,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ],
+      "context": "o2/l2"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a1",
+     "assessment:a2",
+     "marker:7"
+    ],
+    "due_evidence": [],
+    "history": []
+   }
+  },
+  {
+   "name": "context-unrecorded-is-not-due",
+   "design": "Context: records that name no context say nothing about it",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false,
+    "context": "o2/l2"
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 2
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 2,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a1",
+     "marker:7"
+    ],
+    "due_evidence": [],
+    "history": []
+   }
+  },
+  {
+   "name": "context-not-given-is-not-compared",
+   "design": "Context: a list that gives no context asks for nothing",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 2
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 2,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ],
+      "context": "o1/l2"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a1",
+     "marker:7"
+    ],
+    "due_evidence": [],
+    "history": []
+   }
+  },
+  {
+   "name": "context-changed-ranks-last",
+   "design": "Context: any other reason comes first",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false,
+    "context": "o2/l2"
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 2,
+      "reviewer": "b",
+      "context": "o1/l1"
+     }
+    ],
+    "credit_chains": [
+     {
+      "id": "ref/2/f2",
+      "fp": "f2",
+      "fp_rule": 2,
+      "state": "confirmed",
+      "credits": [
+       {
+        "id": "x1",
+        "state": "confirmed",
+        "confirmations": [
+         "k1"
+        ],
+        "withdrawals": []
+       }
+      ]
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "confirmed-credit",
+    "basis": [
+     "confirmation:k1",
+     "credit:x1",
+     "marker:7"
+    ],
+    "due_evidence": [
+     "credit:x1"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "context-of-a-reviewed-marker",
+   "design": "Context: a reviewed landing carries the context it was written in",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false,
+    "context": "o2/l2"
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 2,
+      "reviewer": "b",
+      "context": "o1/l1"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "context-changed",
+    "basis": [
+     "marker:7"
+    ],
+    "due_evidence": [
+     "marker:7"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "context-of-a-conversion",
+   "design": "Context: a converted record takes the context of its text",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false,
+    "context": "o2/l2"
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "g1",
+      "fp_rule": 1,
+      "reviewer": "b"
+     }
+    ],
+    "classifications": [
+     {
+      "id": "c1",
+      "kind": "editorial",
+      "from_rule": 1,
+      "from_fp": "g1",
+      "to_rule": 2,
+      "to_fp": "f2",
+      "context": "o1/l1"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "context-changed",
+    "basis": [
+     "classification:c1",
+     "marker:7"
+    ],
+    "due_evidence": [
+     "marker:7"
+    ],
+    "history": [
+     {
+      "fp_rule": 1,
+      "fp": "g1",
+      "evidence": "marker:7",
+      "carried": true
+     }
+    ]
+   }
+  },
+  {
+   "name": "context-of-a-confirmation-before-its-declarations-changed",
+   "design": "Context: a confirmation given before the declarations changed is not one in the current context",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false,
+    "context": "o1/l1"
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 2,
+      "reviewer": "b"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 2,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ],
+      "context": "o1/l1"
+     },
+     {
+      "id": "a2",
+      "verdict": "confirms",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 2,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ],
+      "context": "o2/l2"
+     }
+    ],
+    "evidence": [
+     {
+      "kind": "marker",
+      "ref": "7",
+      "validity": "changed",
+      "checked_at": "r2"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "context-changed",
+    "basis": [
+     "assessment:a1",
+     "assessment:a2",
+     "marker:7"
+    ],
+    "due_evidence": [
+     "marker:7"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "context-of-a-reviewed-marker-before-its-declarations-changed",
+   "design": "Context: a reviewed landing whose declarations changed since does not speak for its own context",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false,
+    "context": "o1/l1"
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 2,
+      "reviewer": "b",
+      "context": "o1/l1"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a2",
+      "verdict": "confirms",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 2,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ],
+      "context": "o2/l2"
+     }
+    ],
+    "evidence": [
+     {
+      "kind": "marker",
+      "ref": "7",
+      "validity": "changed",
+      "checked_at": "r2"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": true,
+    "reason": "context-changed",
+    "basis": [
+     "assessment:a2",
+     "marker:7"
+    ],
+    "due_evidence": [
+     "marker:7"
+    ],
+    "history": []
+   }
+  },
+  {
+   "name": "context-of-a-confirmation-since-its-declarations-changed",
+   "design": "Context: the confirmation given since the declarations changed is in the current context",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false,
+    "context": "o2/l2"
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 2,
+      "reviewer": "b",
+      "context": "o1/l1"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 2,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ],
+      "context": "o1/l1"
+     },
+     {
+      "id": "a2",
+      "verdict": "confirms",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 2,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ],
+      "context": "o2/l2"
+     }
+    ],
+    "evidence": [
+     {
+      "kind": "marker",
+      "ref": "7",
+      "validity": "changed",
+      "checked_at": "r2"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a1",
+     "assessment:a2",
+     "marker:7"
+    ],
+    "due_evidence": [],
+    "history": []
+   }
+  },
+  {
+   "name": "context-of-a-confirmation-whose-declarations-were-restored",
+   "design": "Context: a later check that finds the declarations unchanged again restores the earlier confirmation's context",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false,
+    "context": "o1/l1"
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 2,
+      "reviewer": "b"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "confirms",
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 2,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ],
+      "context": "o1/l1"
+     },
+     {
+      "id": "a2",
+      "verdict": "confirms",
+      "revision": "r3",
+      "fp": "f2",
+      "fp_rule": 2,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ],
+      "context": "o2/l2"
+     }
+    ],
+    "evidence": [
+     {
+      "kind": "marker",
+      "ref": "7",
+      "validity": "changed",
+      "checked_at": "r2"
+     },
+     {
+      "kind": "marker",
+      "ref": "7",
+      "validity": "current",
+      "checked_at": "r4"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "done",
+    "unlocks_dependants": true,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a1",
+     "assessment:a2",
+     "marker:7"
+    ],
+    "due_evidence": [],
+    "history": []
+   }
+  },
+  {
+   "name": "context-changed-on-an-open-section-is-not-due",
+   "design": "Context: only a completed section is audited again for its context",
+   "spec": {
+    "key": "Alpha.1.1",
+    "fp": "f2",
+    "fp_rule": 2,
+    "archived": false,
+    "context": "o2/l2"
+   },
+   "records": {
+    "markers": [
+     {
+      "ref": "7",
+      "landing": "merged",
+      "verified": true,
+      "partial": false,
+      "revision": "r1",
+      "fp": "f2",
+      "fp_rule": 2,
+      "reviewer": "b"
+     }
+    ],
+    "assessments": [
+     {
+      "id": "a1",
+      "verdict": "rejects",
+      "revision": "r2",
+      "fp": "f2",
+      "fp_rule": 2,
+      "independent": true,
+      "evidence": [
+       {
+        "kind": "marker",
+        "ref": "7"
+       }
+      ],
+      "context": "o1/l1"
+     }
+    ],
+    "revisions": {
+     "r0": 0,
+     "r1": 1,
+     "r2": 2,
+     "r3": 3,
+     "r4": 4
+    }
+   },
+   "expected": {
+    "status": "open",
+    "unlocks_dependants": false,
+    "due_for_audit": false,
+    "reason": null,
+    "basis": [
+     "assessment:a1"
+    ],
+    "due_evidence": [],
+    "history": []
+   }
   }
  ]
 }
