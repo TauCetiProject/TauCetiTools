@@ -64,8 +64,9 @@ ensure_repo() {
     fi
     return 0
 }
-# Name the scratch repo explicitly: Codex shells set safe.bareRepository=explicit.
-g() { git --git-dir="$GITDIR" "$@"; }
+# Name the scratch repo explicitly: Codex shells set safe.bareRepository=explicit. Git still runs
+# inside it, so a relative CLAIM_GIT_URL is resolved from there.
+g() { git -C "$GITDIR" --git-dir=. "$@"; }
 
 empty_tree() { g hash-object -t tree -w /dev/null; }
 
