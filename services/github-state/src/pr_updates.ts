@@ -30,7 +30,8 @@ export function webhookPR(prior:any,row:any,body:any):any|null {
 // names keeps its stored form and cannot look like a change.
 export function keepLabels(prior:any,data:any):any {
   const names=(row:any)=>Array.isArray(row?.labels)?JSON.stringify(row.labels.map((l:any)=>l.name).sort()):undefined;
-  return names(prior)===names(data)?{...data,labels:prior?.labels}:data;
+  const stored=names(prior);
+  return stored!==undefined && stored===names(data)?{...data,labels:prior.labels}:data;
 }
 
 export function equivalentPR(a:any,b:any):boolean {

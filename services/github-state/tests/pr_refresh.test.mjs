@@ -445,3 +445,15 @@ test('a full read that differs from a racing webhook only in label form counts a
   assert.equal(reads,1);assert.equal((await f.store.exec('SELECT complete FROM collections WHERE key=?',key)).one().complete,1);
  }finally{await f.close();}
 });
+
+test('a full read that lacks the label a racing webhook added does not count as verified',async()=>{
+ const f=await fixture();try{
+  await f.state.put('pr','7',{...record(),labels:[{name:'area'}]},Date.now()-1000);await f.state.enqueue(q);
+  upstream(f,async()=>{await labelEvent(f,'labeled',REST(1,'first'));return {data:{...record(head,'2026-11-01T10:00:00Z'),labels:[{name:'area'}]},api:'graphql'};});
+  await f.state.refresh((await f.store.exec('SELECT * FROM jobs WHERE key=?',key)).one());
+  assert.equal((await f.store.exec('SELECT complete FROM collections WHERE key=?',key)).toArray()[0]?.complete ?? 0,0);
+  assert.equal((await f.store.exec('SELECT dirty FROM jobs WHERE key=?',key)).one().dirty,1);
+  const stored=JSON.parse((await f.store.exec("SELECT data FROM resources WHERE kind='pr' AND id='7'")).one().data);
+  assert.deepEqual(stored.labels.map(l=>l.name),['area','first']);
+ }finally{await f.close();}
+});
