@@ -67,13 +67,16 @@ def discover(service, checkpoint, policy, *, full=False, repair_limit=50, reason
     Returns ``(direct, broad)``, each sorted. ``direct`` holds PRs whose own resources
     changed (header, conversation comments, statuses). Reviews, review comments and
     changed files are skipped: no decision reads them here. ``broad`` holds the remaining
-    PRs dirtied only by blanket invalidation: a main move, a policy change or reseed,
-    an expired decision, or the rotating repair. A main move or hourly expiry dirties
-    every open PR, so callers assess ``direct`` first; otherwise a reviewed PR waits
-    behind the whole open inventory.
+    PRs, dirtied by a policy change or reseed, an expired decision, or the rotating
+    repair. A policy change or reseed dirties every open PR, so callers assess ``direct``
+    first; otherwise a reviewed PR waits behind the whole open inventory.
+
+    A main move queues nothing by itself. A conflict it causes arrives as the PR's own
+    activity, when the conflicts job writes its ``merge-conflict`` label; a merge base it
+    moves is found by the PR's next check, at the latest by the rotating repair.
 
     A ``reasons`` dict is filled with why each returned PR was queued: ``own``, or
-    for broad work the first of ``policy``, ``reseed``, ``main``, ``expiry`` and
+    for broad work the first of ``policy``, ``reseed``, ``expiry`` and
     ``rotation`` that applies.
     """
     previous = checkpoint.get('shared_discovery')
@@ -98,7 +101,7 @@ def discover(service, checkpoint, policy, *, full=False, repair_limit=50, reason
     for number, head in heads.items():
         by_head.setdefault(head, []).append(int(number))
     dirty = set(map(int, heads)) if all_dirty else set()
-    blanket, moved = set(dirty), set()
+    blanket = set(dirty)
     direct = set()
     for row in changed:
         kind, identity, parent = row.get('kind'), row.get('id', ''), row.get('parent')
@@ -125,9 +128,6 @@ def discover(service, checkpoint, policy, *, full=False, repair_limit=50, reason
                     direct.add(int(args['number']))
             elif operation == 'statuses':
                 direct.update(by_head.get(args.get('sha'), []))
-        elif kind == 'refs' and identity == 'refs/heads/main':
-            moved.update(map(int, heads))
-    dirty.update(moved)
     decisions = checkpoint.get('decisions', {})
     expired = {int(number) for number, record in decisions.items()
                if record.get('valid_until', 0) <= time.time() and number in heads}
@@ -144,8 +144,7 @@ def discover(service, checkpoint, policy, *, full=False, repair_limit=50, reason
         changed_policy = bool(before) and not full and before.get('policy') != policy
         for number in dirty - direct:
             reasons[number] = (('policy' if changed_policy else 'reseed') if number in blanket
-                               else 'main' if number in moved else 'expiry' if number in expired
-                               else 'rotation')
+                               else 'expiry' if number in expired else 'rotation')
         reasons.update(dict.fromkeys(direct, 'own'))
     checkpoint['shared_discovery'] = dict(revision=boundary, heads=heads, policy=policy,
                                         repair_after=rotating[-1] if rotating else 0)

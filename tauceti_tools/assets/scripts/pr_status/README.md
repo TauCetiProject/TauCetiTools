@@ -73,12 +73,12 @@ A shared-evidence batch ends with two JSON log lines. `pr-status-latency` gives,
 with their own activity (`fresh`) and for background rechecks, how many were assessed,
 the median, 95th-percentile and longest wait from the discovery that first queued a PR
 to its label check, and how many still wait and for how long. `pr-status-queue` counts,
-by why a PR was queued (`own`, `main`, `policy`, `reseed`, `expiry`, `rotation`), how
+by why a PR was queued (`own`, `policy`, `reseed`, `expiry`, `rotation`), how
 many this batch queued, assessed and relabelled.
 
 `--budget-seconds` stops new assessments before the workflow's token expires;
 the existing checkpoint retains the remaining work. With shared evidence, a batch
-also stops starting background rechecks (PRs dirtied only by a main move, an
+also stops starting background rechecks (PRs dirtied only by a policy change, an
 expired decision or the rotating repair) `--background-seconds` after its PRs
 with their own activity are done (default `BACKGROUND_SECONDS` in `batch.py`,
 180), so the next batch, and the next fresh label, comes sooner; the retained
@@ -92,6 +92,19 @@ after the PR whose event started the run, longest waiting first. A PR that earli
 batches did not reach keeps its place, and further activity does not move it. One
 whose evidence is unavailable goes behind the others already waiting, ahead of
 activity discovered later.
+
+A push to main queues no PR by itself. A conflict it causes reaches the label through the
+conflicts job, whose `merge-conflict` label change is the PR's own activity. TauCeti's own
+`merge-conflicts.yml` starts that job on every push to main; the packaged template has only
+the schedule. Any other effect, such as a moved merge base, waits for the PR's next check.
+The rotating repair checks 50 open PRs per batch, so it reaches every PR without any event;
+with 2,600 open PRs that takes about 53 batches. A stored decision
+is reused while its inputs are unchanged, for 10 to 14 hours depending on the PR number
+(`DECISION_HOURS` in `shared.py`), or until an `expires_at` in a comment if that is
+sooner. Self-tested `bump-mathlib/` PRs are queued again by every batch, because their
+pin guard compares against main's tip. So are `self-tested` PRs whose build status is a
+failure, because the run that reported it may still be finishing, and its end is no event
+in the change log.
 
 Restoration verifies the producing workflow and event through GitHub. A
 `pull_request_target` run executes trusted base code even when its recorded head

@@ -431,11 +431,13 @@ def assess(pr, repo=None, now=None):
         raise RuntimeError(f"No merge base for #{number} from the compare API")
     from tauceti_tools import self_tested as declarations
     # The decision key holds status states, not descriptions, so a cut-off build replaced by a
-    # real failure would keep its cached answer. A labelled failing head is always reassessed.
+    # real failure would keep its cached answer. Nor does the journal report the end of the run
+    # that posted the failure (`red_build`). A labelled failing head is always reassessed, and its
+    # decision is stored already expired, so that discovery queues the PR again in every batch.
     contested = (cheap is None and declarations.LABEL in declarations.label_names(current.get("labels"))
                  and declarations.red_build(statuses.get("build", "")))
     cached, key, signers = None, None, None
-    if core.transport is not None and core.transport.shared_evidence is not None and not contested:
+    if core.transport is not None and core.transport.shared_evidence is not None:
         from shared import decision_key
         from labels import STATUS_LABELS
         # A decision holds for its signer set: a membership change re-decides at once.
@@ -445,7 +447,8 @@ def assess(pr, repo=None, now=None):
                            [core.transport.policy, sorted(signers or ())], STATUS_LABELS, repo=repo)
         with core.transport.decision_lock:
             candidate = core.transport.decisions.get(str(number))
-            if candidate and candidate.get('key') == key and candidate.get('valid_until', 0) > time.time():
+            if (not contested and candidate and candidate.get('key') == key
+                    and candidate.get('valid_until', 0) > time.time()):
                 cached = candidate
                 core.transport.cache_hits += 1
     if cached is not None:
@@ -511,9 +514,9 @@ def assess(pr, repo=None, now=None):
     result["labels"] = [label['name'] for label in after.get('labels', [])]
     if key is not None and cached is None and routing_state(after) == routing_state(current):
         from shared import valid_until
+        until = time.time() if contested else valid_until(current, comments, repo)
         with core.transport.decision_lock:
-            core.transport.decisions[str(number)] = dict(key=key, valid_until=valid_until(current, comments, repo),
-                                                        result=dict(result))
+            core.transport.decisions[str(number)] = dict(key=key, valid_until=until, result=dict(result))
     return result
 
 

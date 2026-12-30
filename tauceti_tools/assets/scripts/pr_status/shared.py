@@ -10,6 +10,11 @@ import time
 from tauceti_tools.github_state import State, Unavailable
 
 
+# Hours a stored decision stands while its inputs are unchanged, spread by PR number so that
+# decisions stored in one sweep do not all expire together. (1, 1) expires every one hourly.
+DECISION_HOURS = (10, 14)
+
+
 def policy_identity(runner):
     """Bind cached decisions to the deployed reducer and pinned review sources."""
     digest = hashlib.sha256()
@@ -34,7 +39,8 @@ def decision_key(pr, comments, statuses, merge_base, policy, lifecycle, *, repo)
 
 
 def valid_until(pr, comments, repo):
-    deadline = time.time() + 3600
+    shortest, longest = DECISION_HOURS
+    deadline = time.time() + 3600 * (shortest + (longest - shortest) * (pr['number'] % 240) / 240)
     from tauceti_tools import self_tested
     if self_tested.requested(pr.get('labels'), pr['head'].get('ref', '')):
         if pr['head'].get('ref', '').startswith(self_tested.BUMP_BRANCH):

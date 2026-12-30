@@ -62,8 +62,8 @@ RUN_LOOKBACK = dt.timedelta(hours=7)
 # busy times some fifty PRs are touched in ten minutes, which one at a time would barely keep up with.
 # Only different PRs overlap; each label update is checkpointed before proceeding.
 PARALLEL = 4
-# Seconds a shared-evidence batch may spend on background rechecks (PRs dirtied only by a main
-# move, an expired decision or the rotating repair) once its PRs with their own activity are done.
+# Seconds a shared-evidence batch may spend on background rechecks (PRs dirtied only by a policy
+# change, an expired decision or the rotating repair) once its PRs with their own activity are done.
 # The batch then stops, deferred, so the next one starts sooner and a fresh review or push waits
 # less for its label; the retained background work resumes there. Raise it to the batch budget to
 # turn the cap off. Full sweeps (--all-open) are not capped.
@@ -515,7 +515,7 @@ def main(argv=None):
                     state['queued_reason'][str(number)] = reason
             active = state['active'] or dict(started_at=discovered, pending=[], completed={})
             # PRs with their own new activity (a review scoreboard, a build result, a push, a comment)
-            # move ahead of retained work: after a main move the retained queue holds every
+            # move ahead of retained work: after a policy change the retained queue holds every
             # open PR, and draining it takes several batches. After the PR whose event started
             # the run, the longest waiting go first: those that earlier batches left keep
             # their place, and further activity does not move them.

@@ -50,8 +50,9 @@ queue-control runners retain their current capacity and trust restrictions.
 
 The checkpoint retains pending PRs, retryable errors, quota holds by credential
 and API resource, and the last complete shared change boundary. Disposable
-decision caches bind the repository, head, merge base, policy, relevant labels,
-comments and statuses.
+decision caches bind the repository, head, merge base, policy, scoreboard signers,
+relevant labels, comments and statuses. They normally expire after 10 to 14 hours, spread
+by PR number; a push to main does not queue the open PRs again.
 Verified immutable comparisons and changed paths are reusable across restarts.
 Comment changes also name issues, and a closed PR's activity names it, so such
 numbers can enter the pending list. A later batch drops a retained number that

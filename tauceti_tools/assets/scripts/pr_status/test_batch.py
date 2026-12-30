@@ -139,7 +139,7 @@ class ResumeTests(unittest.TestCase):
         service.changes.assert_called_once_with(100)
 
 
-    def test_shared_direct_activity_overtakes_retained_main_invalidation(self):
+    def test_shared_direct_activity_overtakes_retained_background_work(self):
         service = SimpleNamespace(repository=batch.REPO, stats={}, _get=Mock(return_value={'revision': 100}),
                                   query=Mock(return_value={'data': [dict(number=n, headRefOid=str(n)*40)
                                                                    for n in (1, 2, 3, 4)]}),
@@ -153,7 +153,7 @@ class ResumeTests(unittest.TestCase):
             self.labels.side_effect = lambda n: (_ for _ in ()).throw(core.RateLimited('quota')) if n == '2' else None
             self.assertEqual(batch.main(self.args), 75)
             self.assertEqual(self.read()['active']['pending'], [2, 3, 4])
-            # Main moves again (broad) and PR 4's scoreboard changes (direct).
+            # PR 4's scoreboard changes (direct); the rotating repair covers the rest (broad).
             service.changes.return_value = (102, [dict(kind='refs', id='refs/heads/main'),
                                                   dict(kind='issue_comments', id='42', parent='4')])
             self.labels.side_effect = None
@@ -180,12 +180,13 @@ class ResumeTests(unittest.TestCase):
             self.assertEqual(self.read()['queued_reason'], {'2': 'reseed', '3': 'reseed'})
             latency = self.report(log, 'pr-status-latency: ')
             self.assertEqual((latency['background']['assessed'], latency['background']['unassessed']), (1, 2))
-            # Main moves and PR 3 is reviewed: 3 becomes fresh, 2 keeps its first reason.
+            # Main moves, which queues nothing, and PR 3 is reviewed: 3 becomes fresh, 2 keeps its
+            # first reason, and the rotating repair queues 1.
             self.labels.side_effect = lambda n: n == '3'
             self.assertEqual(batch.main(self.args), 0)
             self.assertEqual(self.report(log, 'pr-status-queue: '),
                              {'own': dict(queued=1, assessed=1, relabelled=1),
-                              'main': dict(queued=2, assessed=1, relabelled=0),
+                              'rotation': dict(queued=2, assessed=1, relabelled=0),
                               'reseed': dict(queued=0, assessed=1, relabelled=0)})
             latency = self.report(log, 'pr-status-latency: ')
             self.assertEqual((latency['fresh']['assessed'], latency['fresh']['unassessed']), (1, 0))
@@ -243,6 +244,24 @@ class ResumeTests(unittest.TestCase):
             self.assertEqual(batch.main(self.args), 0)
         latency = self.report(log, 'pr-status-latency: ')
         self.assertEqual((latency['fresh']['assessed'], latency['background']['assessed']), (1, 0))
+
+    def test_shared_checkpoint_with_prs_queued_by_a_main_move_is_resumed(self):
+        service = self.shared_service((1, 2))
+        with patch.dict(os.environ, TAUCETI_PR_STATUS_SHARED_EVIDENCE='true'), \
+             patch('shared.State', return_value=service), patch.object(batch, 'log') as log:
+            self.assertEqual(batch.main(self.args), 0)
+            # As left by a batch from when a main move queued every open PR.
+            saved = self.read()
+            saved.update(active=dict(started_at='2026-10-19T08:10:00Z', completed={}, pending=[1, 2], fresh=[]),
+                         queued_reason={'1': 'main', '2': 'main'})
+            self.path.write_text(json.dumps(saved))
+            self.assertEqual(batch.load_progress(self.path, None)['queued_reason'], {'1': 'main', '2': 'main'})
+            self.labels.reset_mock()
+            self.assertEqual(batch.main(self.args), 0)
+        self.assertEqual([c.args[0] for c in self.labels.call_args_list], ['1', '2'])
+        self.assertEqual(self.report(log, 'pr-status-queue: ')['main'], dict(queued=0, assessed=2, relabelled=0))
+        self.assertEqual(self.report(log, 'pr-status-latency: ')['background']['assessed'], 2)
+        self.assertEqual(self.read()['queued_reason'], {})
 
     def test_wait_summary_ranks_waits_and_reports_what_is_left(self):
         self.assertEqual(batch.wait_summary(list(range(1, 101)), [7, 900]),

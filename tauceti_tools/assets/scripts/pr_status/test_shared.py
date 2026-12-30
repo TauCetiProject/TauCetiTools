@@ -10,7 +10,9 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock, patch
 
-from shared import Evidence, State, Unavailable, affects
+import shared
+from labels import STATUS_LABELS
+from shared import Evidence, State, Unavailable, affects, decision_key, normalized_pr
 
 HEADER = dict(number=7, state='OPEN', isDraft=False, headRefOid='a'*40, headRefName='math',
               baseRefName='main', baseRefOid='b'*40, author={'login': 'peer'}, labels=[],
@@ -86,6 +88,55 @@ class EvidenceTests(unittest.TestCase):
         for row in [dict(kind='issue_comments', id='1'), dict(kind='issue_comments', id='1', parent=None)]:
             with self.assertRaisesRegex(Unavailable, 'change_parent_contract'):
                 affects(row, 7, 'a'*40)
+
+
+class DecisionLifetimeTests(unittest.TestCase):
+    NOW = 1_800_000_000
+
+    def hours(self, number=7, *, branch='math', labels=(), comments=()):
+        pr = dict(number=number, head=dict(ref=branch), labels=[dict(name=name) for name in labels])
+        with patch.object(shared.time, 'time', return_value=self.NOW):
+            return (shared.valid_until(pr, comments, 'org/repo') - self.NOW) / 3600
+
+    def test_decisions_stored_together_expire_apart_within_ten_to_fourteen_hours(self):
+        lifetimes = [self.hours(number) for number in range(70000, 70240)]
+        self.assertEqual(len(set(lifetimes)), 240)
+        self.assertTrue(all(10 <= hours <= 14 for hours in lifetimes), (min(lifetimes), max(lifetimes)))
+        self.assertGreater(max(lifetimes) - min(lifetimes), 3.9)
+        self.assertEqual(self.hours(70001), self.hours(70001))
+
+    def test_one_constant_restores_the_hourly_expiry(self):
+        with patch.object(shared, 'DECISION_HOURS', (1, 1)):
+            self.assertEqual({self.hours(number) for number in range(1, 300)}, {1})
+
+    def test_a_comments_expiry_shortens_the_lifetime_but_never_extends_it(self):
+        def comment(hours):
+            return dict(body='<!--x {"expires_at": %d}-->' % (self.NOW + hours*3600))
+        self.assertEqual(self.hours(comments=[comment(5), comment(3)]), 3)
+        self.assertEqual(self.hours(comments=[comment(48), comment(-1)]), self.hours())
+
+    def test_only_a_self_tested_bump_expires_at_once(self):
+        self.assertEqual(self.hours(branch='bump-mathlib/x', labels=['self-tested']), 0)
+        self.assertGreaterEqual(self.hours(branch='bump-mathlib/x'), 10)
+        self.assertGreaterEqual(self.hours(labels=['self-tested']), 10)
+
+    def test_every_input_but_mains_tip_and_the_status_labels_changes_the_key(self):
+        pr = normalized_pr(HEADER)
+        inputs = dict(pr=pr, comments=[dict(id='1', body='review')], statuses={'build': 'success'},
+                      merge_base='c'*40, policy=['pin', ['signer']])
+
+        def key(**changed):
+            return decision_key(**{**inputs, **changed}, lifecycle=STATUS_LABELS, repo='org/repo')
+        same = dict(pr, base=dict(pr['base'], sha='d'*40), labels=[dict(name='awaiting-review')])
+        self.assertEqual(key(pr=same), key())
+        for changed in (dict(pr=dict(pr, labels=[dict(name='merge-conflict')])), dict(pr=dict(pr, mergeable=False)),
+                        dict(pr=dict(pr, mergeable=None)), dict(pr=dict(pr, draft=True)),
+                        dict(pr=dict(pr, head=dict(pr['head'], sha='e'*40))),
+                        dict(pr=dict(pr, base=dict(pr['base'], ref='other'))), dict(comments=[]),
+                        dict(statuses={'build': 'failure'}), dict(merge_base='f'*40),
+                        dict(policy=['new', ['signer']]), dict(policy=['pin', ['signer', 'new']])):
+            with self.subTest(changed=changed):
+                self.assertNotEqual(key(**changed), key())
 
 
 class MissingEvidenceTests(unittest.TestCase):

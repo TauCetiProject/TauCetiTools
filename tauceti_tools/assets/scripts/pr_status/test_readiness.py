@@ -6,6 +6,8 @@ import time
 import importlib
 import json
 import os
+from pathlib import Path
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -311,7 +313,71 @@ class ReadEvidence(unittest.TestCase):
         self.assertNotIn('drop_self_tested', first)
         self.assertTrue(second['drop_self_tested'])
         self.assertEqual(second['category'], 'ci-failed')
-        self.assertEqual((api.cache_hits, api.decisions), (0, {}))
+        self.assertEqual(api.cache_hits, 0)
+        self.assertLessEqual(api.decisions['1']['valid_until'], time.time())
+
+    def test_a_failing_head_is_queued_until_its_run_ends_and_the_label_is_dropped(self):
+        import batch
+        import discovery
+        import self_tested
+        import shared
+        from transport import ReconciliationAPI
+        policy, number, key = 'e'*64, 1, 'f'*64
+        failure = {'repository': {'object': {'status': {'context': {
+            'state': 'FAILURE', 'description': 'sandboxed build, audit, or simp-NF lint failed',
+            'targetUrl': 'https://github.com/owner/repo/actions/runs/7', 'createdAt': '2026-11-24T01:00:00Z'}}}}}
+        with patch.object(shared.time, 'time', return_value=time.time() - 2*3600):
+            until = shared.valid_until(dict(number=number, head=dict(ref='math'), labels=[]), [], 'owner/repo')
+        older = {'1': dict(key=key, valid_until=until, result=dict(head=HEAD, category='awaiting-CI', eligible=False))}
+        for decisions in ({}, older):
+            with self.subTest(older_decision=bool(decisions)), tempfile.TemporaryDirectory() as directory:
+                current = copy.deepcopy(PR)
+                current.update(labels=[{'name': 'self-tested'}])
+                current['head']['ref'] = 'math'
+                run = dict(status='in_progress')
+                path = Path(directory) / 'state.json'
+                state = dict(version=1, watermark='2026-11-24T01:00:00Z', active=None, retry={}, blocked_until=0,
+                             decisions=copy.deepcopy(decisions),
+                             shared_discovery=dict(revision=10, heads={'1': 'a'*40}, policy=policy, repair_after=0))
+
+                def queued(*rows):
+                    """What the next batch queues, from the checkpoint this one leaves, without rotation."""
+                    path.write_text(json.dumps(state))
+                    state.update(batch.load_progress(path, None))
+                    journal = Mock()
+                    journal.changes.return_value = 11, list(rows)
+                    return discovery.discover(journal, state, policy, repair_limit=0)
+
+                def check():
+                    api = ReconciliationAPI(decisions=state['decisions'])
+                    api.shared_evidence, api.git_cache, api.policy = MagicMock(), 'verified-git-cache', policy
+                    with patch.object(readiness.core, 'transport', api):
+                        result = readiness.assess(number, repo='owner/repo')
+                    self.assertEqual(api.cache_hits, 0)
+                    return result
+
+                with patch.object(readiness, 'evidence', side_effect=lambda *a, **kw: (
+                        copy.deepcopy(current), [board()], dict(STATUSES, build='failure'))), \
+                     patch('tauceti_tools.git_inputs.merge_base', return_value=MERGE_BASE), \
+                     patch.object(readiness, 'diff_engine', return_value=SimpleNamespace(git_diff=Mock(return_value=PATHS))), \
+                     patch.object(readiness, 'diff_guards', return_value=([], '')), \
+                     patch.object(readiness, 'graphql_data', return_value=failure), \
+                     patch.object(readiness.core, 'gh_api', side_effect=lambda path, **kw:
+                                  '[]' if 'pr-build.yml/runs?' in path else json.dumps(run)), \
+                     patch.object(self_tested, 'decide', return_value=True):
+                    # The failure is reported while its run is still finishing, so it is no verdict yet.
+                    self.assertNotIn('drop_self_tested', check())
+                    for _ in range(2):  # No journal row announces the end of the run.
+                        self.assertEqual(queued(), ([], [1]))
+                        self.assertNotIn('drop_self_tested', check())
+                    self.assertEqual(queued(), ([], [1]))
+                    run.update(status='completed', conclusion='failure')
+                    self.assertTrue(check()['drop_self_tested'])
+                    # Removing the label is the PR's own activity; its ordinary decision then stands.
+                    current['labels'] = []
+                    self.assertEqual(queued(dict(kind='pr', id='1')), ([1], []))
+                    self.assertEqual(check()['category'], 'ci-failed')
+                    self.assertEqual(queued(), ([], []))
 
     def node(self):
         return {"number": 1, "state": "OPEN", "isDraft": False, "baseRefName": "main",
