@@ -112,7 +112,13 @@ returns a `State` with the status, whether dependants are unlocked, whether the 
 audit and why, the records that decided it, and completion recorded against earlier fingerprints.
 The reasons are the audit queue's, in its order, exported as `REASONS`: `malformed-chain`,
 `conflicting-assessments`, `unconfirmed-credit`, `expired-credit`, `unreviewed-marker`,
-`unknown-basis-marker`, `new-material`, `spec-changed`, `declaration-changed`, `confirmed-credit`.
+`unknown-basis-marker`, `unconverted-record`, `new-material`, `spec-changed`, `declaration-changed`,
+`confirmed-credit`, `context-changed`.
+Evidence is bound to the section's fingerprint. A record made under another fingerprint rule counts
+through a conversion, an editorial classification from one rule to the other; one that nothing converts
+counts for nothing and makes the section due as `unconverted-record`. A section that is done and was
+last judged beside other shared text (`context`) stays done, and is due as `context-changed`, behind
+every other reason.
 A live credit or a target marker holds the section across editorial fingerprint changes, and those
 texts share one credit expiry window: a credit that ever expired unconfirmed at one of them spends
 it, even when another credit of that pair was confirmed later or the credit itself was confirmed

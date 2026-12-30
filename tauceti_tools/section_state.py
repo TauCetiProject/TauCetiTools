@@ -9,7 +9,10 @@ anything that depends on time (a credit's expiry) arrives already decided in the
 library revisions are compared only through the positions the caller supplies.
 
 ``spec`` is a mapping with ``key`` (``Area.1.1``), ``fp`` and ``fp_rule`` (the section's current
-fingerprint and the rule that produced it) and ``archived`` (the roadmap is under ``Completed/``).
+fingerprint and the rule that produced it), ``archived`` (the roadmap is under ``Completed/``) and
+optional ``context``, the digest of the text the section inherits (its roadmap's opening, its layer's
+introduction and Dependencies), which rule 2 leaves out of the fingerprint. Contexts are compared as
+opaque strings, and only to ask for another audit: a change of context suspends nothing.
 
 ``records`` is a mapping of lists of plain mappings, every one about this section, each already
 parsed by the code that owns its format. Any list may be absent.
@@ -18,7 +21,8 @@ parsed by the code that owns its format. Any list may be absent.
   ``merged`` or ``closed``), ``verified`` (the landing was verified), ``partial``, optional ``fp``
   and ``fp_rule`` (the text the author worked against), optional ``recovered`` (``{fp, fp_rule}``
   at the recovered authoring revision of a marker that records none), optional ``reviewer`` (the
-  reviewer who compared the landing with the whole section), optional ``revision`` (where it landed).
+  reviewer who compared the landing with the whole section), optional ``revision`` (where it landed),
+  optional ``context`` (the context the author worked against).
   A marker recorded against a text that editorial changes carry to the current one counts as a
   marker for the current text; a recovered fingerprint must equal the current one.
 - ``credit_chains``: one per section-and-fingerprint pair: ``id``, ``fp``, ``fp_rule``, ``state``
@@ -33,13 +37,15 @@ parsed by the code that owns its format. Any list may be absent.
   credit at another of them holds nothing until it is confirmed. A strengthened text has its own.
 - ``assessments``: ``id``, ``verdict`` (``confirms``, ``rejects``, ``incomplete`` or
   ``not-assessed``), ``evidence`` (``[{kind, ref}]``, kind ``marker``, ``credit`` or ``mark``),
-  ``revision`` (R), ``fp``, ``fp_rule``; ``independent`` is accepted and does not change the result.
+  ``revision`` (R), ``fp``, ``fp_rule``, optional ``context``; ``independent`` is accepted and does not change the result.
   A rejection of a piece of evidence stands whatever other assessments say of it, and an
   ``incomplete`` verdict at R stands against any confirmation of material present at R. An
   assessment of the current text decides evidence recorded at an earlier text of the same section.
 - ``classifications``: fingerprint changes: ``id``, ``kind`` (``editorial`` or ``strengthened``),
   ``from_fp``, ``to_fp`` and either ``fp_rule`` or ``from_rule`` and ``to_rule``. A bulk entry for a
-  whole roadmap is passed as one record per section it covers.
+  whole roadmap is passed as one record per section it covers. A conversion between fingerprint rules
+  is an ``editorial`` record from ``from_rule`` to ``to_rule``, the two fingerprints of one text; its
+  optional ``context`` is the context of that text, taken for a record at ``from_fp`` that names none.
 - ``migrations``: reviewed migrations of old markers and saved marks: ``id``, ``evidence``
   (``{kind, ref}``), ``fp``, ``fp_rule``, ``partial``.
 - ``evidence``: facts per piece of evidence (``kind``, ``ref``): ``material_revision`` (the library
@@ -61,10 +67,18 @@ or two records with one id and different contents, raise ``ValueError``.
 The reasons: ``malformed-chain`` (a credit chain that cannot be read, or whose pair state its
 credits do not give), ``conflicting-assessments`` (below), ``unconfirmed-credit`` (a live
 credit), ``expired-credit`` (an expired credit, or one recorded after its window),
-``unreviewed-marker`` (a full landing with a known basis and no reviewer named), ``unknown-basis-marker``, ``new-material`` (evidence including
+``unreviewed-marker`` (a full landing with a known basis and no reviewer named),
+``unknown-basis-marker``, ``unconverted-record`` (below), ``new-material`` (evidence including
 material landed after an ``incomplete`` verdict's revision), ``spec-changed`` (completion against
-a text no editorial change carries to the current one), ``declaration-changed`` and
-``confirmed-credit`` (a confirmed credit no assessment has covered yet).
+a text no editorial change carries to the current one), ``declaration-changed``,
+``confirmed-credit`` (a confirmed credit no assessment has covered yet) and ``context-changed`` (the
+section is done, and every context recorded with what it rests on differs from the current one).
+
+Unconverted records. A text whose rule is not the current one, and from which no classification of
+either kind leads to a text of the current rule, cannot be compared with the current text. A completed
+landing, credit or unreadable chain at such a text, and a verdict on one, count for nothing and make
+the section due as ``unconverted-record``, until a conversion is recorded or an assessment of the
+current text judges the evidence.
 
 Conflicting assessments. Only assessments of the current text, or of a text editorial changes
 carry to it, take part. A ``confirms`` and a ``rejects`` or ``incomplete`` dispute each other when
@@ -115,10 +129,12 @@ REASONS = (
     "expired-credit",
     "unreviewed-marker",
     "unknown-basis-marker",
+    "unconverted-record",
     "new-material",
     "spec-changed",
     "declaration-changed",
     "confirmed-credit",
+    "context-changed",
 )
 VERDICTS = ("confirms", "rejects", "incomplete", "not-assessed")
 CREDIT_STATES = ("live", "confirmed", "expired", "unconfirmed", "withdrawn")
@@ -132,6 +148,7 @@ class Spec:
     fp: str
     fp_rule: int
     archived: bool = False
+    context: str | None = None
 
 
 @dataclass(frozen=True, order=True)
@@ -234,7 +251,7 @@ class _Graph:
     """Fingerprint changes. Completion moves only along edges classified editorial and nothing else."""
 
     def __init__(self, rows, current):
-        kinds, ids = {}, {}
+        kinds, ids, contexts = {}, {}, {}
         for row in _unique(rows, lambda r: _need(r, "id", str)).values():
             if row.get("fp_rule") is not None:
                 start = end = _need(row, "fp_rule", int)
@@ -243,18 +260,24 @@ class _Graph:
             edge = ((start, _need(row, "from_fp", str)), (end, _need(row, "to_fp", str)))
             kinds.setdefault(edge, set()).add(_choice(row, "kind", ("editorial", "strengthened")))
             ids.setdefault(edge, set()).add("classification:" + row["id"])
+            context = _need(row, "context", str, optional=True)
+            if context is not None:
+                contexts.setdefault(edge[0], set()).add(context)
         # An edge classified both ways carries nothing.
         self.editorial = {edge for edge, k in kinds.items() if k == {"editorial"}}
         self.cut = {edge for edge in kinds if edge not in self.editorial}
         self.ids = ids
+        self.contexts = contexts
         self.current = current
         self.equivalent = self._reach(current, backward=True)
+        self.readable = set().union(*(self._reach(v, True, kinds) for v in {current} | {
+            v for edge in kinds for v in edge if v[0] == current[0]}))
 
-    def _reach(self, start, backward=False):
+    def _reach(self, start, backward=False, edges=None):
         seen, todo = {start}, [start]
         while todo:
             node = todo.pop()
-            for a, b in self.editorial:
+            for a, b in self.editorial if edges is None else edges:
                 src, dst = (b, a) if backward else (a, b)
                 if src == node and dst not in seen:
                     seen.add(dst)
@@ -263,6 +286,15 @@ class _Graph:
 
     def carries(self, version):
         return version in self.equivalent
+
+    def unconverted(self, version):
+        """Whether `version` is of another rule and nothing leads from it to a text of the current one."""
+        return version is not None and version[0] != self.current[0] and version not in self.readable
+
+    def context(self, version, stated):
+        """The context a record at `version` was made in: the one it states, else its conversion's."""
+        known = self.contexts.get(version, set()) if stated is None else {stated}
+        return next(iter(known)) if len(known) == 1 else None
 
     def path(self, version):
         """Ids of the editorial classifications that carry `version` to the current text."""
@@ -288,6 +320,7 @@ class _Item:
     material: str | None = None
     validity: str = "current"
     checked_at: str | None = None
+    context: str | None = None
 
 
 def _pair_overall(states):
@@ -323,6 +356,7 @@ def _markers(rows, migrations, current):
                 items[key] = _Item(key, "provisional", basis, {key}, "unreviewed-marker", material)
         else:
             items[key] = _migrated(key, migrations.get(key, ()), material)
+        items[key].context = _need(row, "context", str, optional=True)
     return items
 
 
@@ -415,6 +449,7 @@ def _assessments(rows):
             "verdict": _choice(row, "verdict", VERDICTS),
             "version": _version(row),
             "revision": _need(row, "revision", str),
+            "context": _need(row, "context", str, optional=True),
             "evidence": {_evidence_key(e) for e in evidence},
         })
     return out
@@ -444,7 +479,7 @@ def carried_texts(classifications: list[dict], current: tuple[int, str]) -> froz
 def effective(spec, records) -> State:
     if isinstance(spec, dict):
         spec = Spec(_need(spec, "key", str), _need(spec, "fp", str), _need(spec, "fp_rule", int),
-                    bool(_need(spec, "archived", bool, optional=True)))
+                    bool(_need(spec, "archived", bool, optional=True)), _need(spec, "context", str, optional=True))
     if not isinstance(records, dict):
         raise ValueError("records must be a mapping")
     current = (spec.fp_rule, spec.fp)
@@ -466,10 +501,12 @@ def effective(spec, records) -> State:
     _apply_facts(items, _rows(records, "evidence"), revisions)
 
     found = {"count": set(), "hold": set(), "in-flight": set(), "due": set(), "none": set()}
-    decided, history, due_evidence = set(), [], {}
+    decided, history, due_evidence, contexts = set(), [], {}, {}
     for item in items.values():
         kind, support, due, deciders = _judge(item, assessments, graph, revisions, history)
         found[kind] |= support
+        if kind == "count":
+            contexts[item.key] = _contexts(item, support, assessments, graph)
         decided |= deciders
         for reason in due:
             due_evidence.setdefault(reason, set()).add(item.key)
@@ -481,6 +518,13 @@ def effective(spec, records) -> State:
     disputed = _conflicting(assessments, items, graph, revisions)
     if disputed:
         due_evidence["conflicting-assessments"] = disputed
+    unread = [a["evidence"] for a in _unconverted(assessments, graph, revisions)]
+    chains = {key for key, version in malformed.items() if graph.unconverted(version)}
+    if unread or chains:
+        due_evidence.setdefault("unconverted-record", set()).update(chains, *unread)
+    known = set().union(*contexts.values())
+    if spec.context is not None and known and spec.context not in known:
+        due_evidence["context-changed"] = set(contexts)
     earlier = {(c.fp_rule, c.fp) for c in history if not c.carried}
     if spec.archived:
         status, basis = "done", {"archived"}
@@ -499,6 +543,29 @@ def effective(spec, records) -> State:
     reason = next((r for r in REASONS if r in due_evidence), None)
     return State(status, status == "done", reason is not None, reason, tuple(sorted(basis)),
                  tuple(sorted(due_evidence.get(reason, ()))), tuple(sorted(set(history))))
+
+
+def _contexts(item, support, assessments, graph):
+    """The contexts recorded with what makes `item` count: its own when it is complete for the current
+    text, and those of the confirmations in `support`."""
+    found = {graph.context(a["version"], a["context"]) for a in assessments if a["id"] in support}
+    if item.standing == "complete" and graph.carries(item.basis):
+        found.add(graph.context(item.basis, item.context))
+    return found - {None}
+
+
+def _unconverted(assessments, graph, revisions):
+    """The verdicts on texts of another rule that nothing converts, less those that verdicts on the
+    current text, at no earlier a revision, answer by judging all the evidence they name."""
+    current = [a for a in assessments if graph.carries(a["version"]) and a["verdict"] != "not-assessed"]
+    out = []
+    for a in assessments:
+        if a["verdict"] == "not-assessed" or not graph.unconverted(a["version"]):
+            continue
+        later = [c["evidence"] for c in current if revisions.at_or_before(a["revision"], c["revision"])]
+        if not later or a["evidence"] - set().union(*later):
+            out.append(a)
+    return out
 
 
 def _judge(item, assessments, graph, revisions, history):
@@ -542,6 +609,8 @@ def _judge(item, assessments, graph, revisions, history):
         outcome, support, reason = "hold", set(item.support), item.reason
     elif item.standing == "lapsed" and graph.carries(item.basis):
         outcome, support, reason = "due", due, item.reason
+    elif graph.unconverted(item.basis):
+        outcome, support, reason = "due", due, "unconverted-record"
     elif item.standing == "complete":
         outcome, support, reason = "due", due, "spec-changed"
     else:
