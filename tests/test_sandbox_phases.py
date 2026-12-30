@@ -380,6 +380,80 @@ class WorkflowPhaseSteps(unittest.TestCase):
         legacy = 'Build exact candidate under bwrap with workflow-pinned audits, offline'
         self.assertEqual(graphs.step_phase(legacy), 'build, audits, lints')
 
+    def reported_classes(self, failures):
+        """The class each failed step's (name, log) gets in the database: collected as the log is
+        read, archived, and rebuilt from the archive."""
+        import sqlite3
+        from contextlib import closing
+        from unittest import mock
+
+        from tauceti_tools.collector import build_db, collect
+
+        jobs = []
+        for number, (step, log) in enumerate(failures):
+            job = {'id': number, 'name': 'pr-build / sandboxed-build', 'conclusion': 'failure', 'steps': [
+                {'n': 1, 'name': step, 'conclusion': 'failure',
+                 'started_at': '2026-12-30T03:27:36Z', 'completed_at': '2026-12-30T03:27:55Z'}]}
+            gh = mock.Mock()
+            if log is None:
+                gh.text.side_effect = OSError('logs expire after 90 days')
+            else:
+                gh.text.return_value = '\n'.join(f'2026-12-30T03:27:55.5Z {line}' for line in log)
+            with mock.patch('sys.stderr'):
+                jobs.append({**job, 'failure': collect.Enricher(gh, 'TauCeti').failure(job)})
+        run = {'repo': 'TauCeti', 'run_id': 1, 'run_attempt': 1, 'event': 'pull_request_target',
+               'trigger': 'pr', 'head_sha': 'a' * 40, 'workflow': '.github/workflows/pr-build.yml',
+               'conclusion': 'failure', 'created_at': '2026-12-30T03:00:00Z', 'jobs': jobs}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with mock.patch.multiple(build_db, ROOT=root, RECORDS=root / 'records', records=lambda kind: iter(
+                    [json.loads(json.dumps(run))] if kind == 'runs' else [])):
+                build_db.build(root / 'ci.sqlite')
+            with closing(sqlite3.connect(root / 'ci.sqlite')) as db:
+                rebuilt = [row[0] for row in db.execute('SELECT failure_class FROM jobs ORDER BY job_id')]
+        self.assertEqual(rebuilt, [job['failure']['class'] for job in jobs])
+        return rebuilt
+
+    def test_a_phase_failure_its_log_does_not_explain_is_reported_by_the_phase(self):
+        names = {step['env']['SANDBOX_PHASE']: step['name'] for step in self.phase_steps}
+        # The step that combines the outcomes starts in the second the phase ends, so its lines are read too.
+        end = ['##[error]Process completed with exit code 1.',
+               'sandboxed phase outcomes: success success success success failure skipped']
+        # The first four logs are from TauCeti Actions jobs 162419444985, 162423049098, 162453176058 and
+        # 162373162915, which was stopped at its 3000 s limit. The others are made up.
+        cases = [
+            ('lint-style', 'lint-style', [
+                'TauCeti/Geometry/Manifold/Riemannian/Synge/LocalReplacement/Auxiliary.lean:631: '
+                'line has 105 characters, more than 100', *end]),
+            ('lint-style', 'lint-style', [
+                'header-style: 1 source file(s) have malformed copyright headers.', *end]),
+            ('lint-env', 'lint-env', [
+                '::error::lint-env: 2 new violation(s); see the list above',
+                'LINT-ENV: FAIL — 2 new violation(s); see the list above', *end]),
+            ('audits', 'other', ['audit-driver: phase audit-import', *end]),
+            ('audits', 'other', [
+                'duplicate-declarations: TauCeti.a is declared in both TauCeti.A and TauCeti.B', *end]),
+            ('module-system', 'audit-module-system', [
+                'module-system: 1 of 9 TauCeti module(s) do not opt into the module system:', *end]),
+            ('finish', 'infra-cache', ['lakefile.toml no longer sets platformIndependent = true', *end]),
+            ('finish', 'infra-cache', ['error: failed to stage .lake/outputs.jsonl', *end]),
+            ('build', 'lean-error', ['error: build failed', *end]),
+            # A cause the log does name still wins.
+            ('lint-style', 'process-killed', ['error: Lean exited with code 137', *end]),
+            ('finish', 'timeout', ['error: operation timed out', *end]),
+            # Without a log only the step name is left.
+            ('lint-style', 'lint-style', None),
+            ('lint-env', 'lint-env', None),
+            ('audits', 'other', None),
+            ('module-system', 'audit-module-system', None),
+            ('finish', 'infra-cache', None),
+            ('build', 'build-unknown', None),
+        ]
+        reported = self.reported_classes([(names[phase], log) for phase, _, log in cases])
+        for (phase, expected, log), actual in zip(cases, reported):
+            with self.subTest(phase=phase, log=log):
+                self.assertEqual(actual, expected)
+
 
 if __name__ == '__main__':
     unittest.main()

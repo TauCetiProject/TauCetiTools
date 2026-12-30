@@ -10,7 +10,7 @@ import os
 
 import re
 
-CLASSIFIER_VERSION = 3
+CLASSIFIER_VERSION = 4
 
 # (class, regex on the first failing step's name). First match wins.
 STEP_RULES: list[tuple[str, str]] = [
@@ -18,6 +18,9 @@ STEP_RULES: list[tuple[str, str]] = [
     ("policy", r"^Reject option overrides and heartbeat instrumentation$"),
     ("policy", r"guard|Scope|shim|Attest|Validate the Lake-pin|Normalise|bump"),
     ("dot-notation", r"Dot-notation"),
+    ("lint-style", r"^Style lint under bwrap"),
+    ("lint-env", r"^Environment lint under bwrap"),
+    ("audit-module-system", r"^Check the module system under bwrap"),
     ("toolchain-incompat", r"Build the trusted environment-lint driver|watchdog toolchain"),
     ("infra-cache", r"Mathlib|Lake cache|oleans|Lake artifact|cache"),
     ("infra-setup", r"Install|Raise vm|Checkout|Set up|Resolve PR head"),
@@ -77,7 +80,8 @@ def classify(conclusion: str | None, failed_step: str | None, lines: list[str] |
         return "timeout"
     step = failed_step or ""
     # The sandboxed build: one step, or (pr-build's phases) one step per phase "... under bwrap".
-    if re.search(r"Build exact candidate|under bwrap|lake build|^Build$", step):
+    build = re.search(r"Build exact candidate|lake build|^Build$", step)
+    if build or "under bwrap" in step:
         # Old records contain successful module names such as KilledByRank and
         # ErrorBound. Filter them here too when rebuilding historical classifications.
         diagnostics = [ANSI.sub("", line).strip() for line in (lines or [])]
@@ -85,7 +89,9 @@ def classify(conclusion: str | None, failed_step: str | None, lines: list[str] |
         for cls, rx in LOG_RULES:
             if any(re.search(rx, line) for line in diagnostics):
                 return cls
-        return "build-unknown" if lines is None else "lean-error"
+        # A phase after the build is named for its own check, so STEP_RULES decide what its log does not.
+        if build:
+            return "build-unknown" if lines is None else "lean-error"
     for cls, rx in STEP_RULES:
         if re.search(rx, step):
             return cls
