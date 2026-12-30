@@ -155,6 +155,7 @@ def reconcile(pr):
     if status.get("scope_failure"):
         post_scope_failure(status["head"], status["scope_failure"])
     log(f"PR #{pr}@{status['head']}: {status['reason']} -> label={desired or '(none)'}")
+    return current != ({desired} if desired is not None else set())
 
 
 def post_scope_failure(head, description):

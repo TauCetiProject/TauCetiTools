@@ -69,6 +69,13 @@ attempt. The job summary reports the count and oldest observed waiting age. This
 age is a lower bound on request latency, not the PR's update age. A failed read or
 quota hold reports retained, unverified inventory rather than a zero backlog.
 
+A shared-evidence batch ends with two JSON log lines. `pr-status-latency` gives, for PRs
+with their own activity (`fresh`) and for background rechecks, how many were assessed,
+the median, 95th-percentile and longest wait from the discovery that first queued a PR
+to its label check, and how many still wait and for how long. `pr-status-queue` counts,
+by why a PR was queued (`own`, `main`, `policy`, `reseed`, `expiry`, `rotation`), how
+many this batch queued, assessed and relabelled.
+
 `--budget-seconds` stops new assessments before the workflow's token expires;
 the existing checkpoint retains the remaining work. With shared evidence, a batch
 also stops starting background rechecks (PRs dirtied only by a main move, an
