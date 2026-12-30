@@ -25,8 +25,16 @@ export function webhookPR(prior:any,row:any,body:any):any|null {
   return {...prior,...patch};
 }
 
+// Webhooks send whole label objects and append in event order; inventories send names in
+// GitHub's order. Only the set of names is a fact about the PR, so a list with the same
+// names keeps its stored form and cannot look like a change.
+export function keepLabels(prior:any,data:any):any {
+  const names=(row:any)=>Array.isArray(row?.labels)?JSON.stringify(row.labels.map((l:any)=>l.name).sort()):undefined;
+  return names(prior)===names(data)?{...data,labels:prior?.labels}:data;
+}
+
 export function equivalentPR(a:any,b:any):boolean {
   const normalize=(value:any):any=>Array.isArray(value)?value.map(normalize):value && typeof value==='object'
     ?Object.fromEntries(Object.keys(value).filter(k=>!k.startsWith('__tauceti_') && value[k]!==undefined).sort().map(k=>[k,normalize(value[k])])):value;
-  return JSON.stringify(normalize(a))===JSON.stringify(normalize(b));
+  return JSON.stringify(normalize(a))===JSON.stringify(normalize(keepLabels(a,b)));
 }

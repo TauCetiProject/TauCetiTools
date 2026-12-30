@@ -374,3 +374,74 @@ test('a committed refresh re-derives survey review facts that a stale projection
   assert.equal((await f.store.exec("SELECT number FROM survey_dirty WHERE number='7'")).toArray().length,0);
  }finally{await f.close();}
 });
+
+async function labelEvent(f,action,label){
+ const id=crypto.randomUUID();
+ f.objects.set(id,JSON.stringify({action,label,pull_request:{number:7,title:'title',state:'open',updated_at:'2026-11-01T10:00:00Z',head:{sha:head},base:{sha:'d'.repeat(40)}}}));
+ await f.state.ingest({repository:'org/repo',key:id,delivery:id,event:'pull_request',received:Date.now()+1});
+ // The next refresh must begin after this event to replace it.
+ await new Promise(resolve=>setTimeout(resolve,5));
+}
+const REST=(id,name)=>({id,node_id:'n'+id,url:'u',name,color:'ededed',default:false,description:null});
+async function labelled(run){
+ const f=await fixture();try{
+  const state=f.state,inventory='open_prs:{}';let rows=[{...record(),mergeable:'MERGEABLE',updatedAt:'2026-11-01T10:00:00Z',labels:[{name:'ready'},{name:'area'}]}],api='graphql';
+  upstream(f,async input=>input.query?.operation==='open_prs'?{data:rows,api}:{data:rows[0],api});
+  const refresh=async(key=inventory)=>{const result=await f.store.exec('SELECT * FROM jobs WHERE key=?',key);await state.refresh(result.one());};
+  const revisions=async()=>(await f.store.exec("SELECT revision FROM changes WHERE kind='pr' AND id='7' ORDER BY revision")).toArray().length;
+  const names=async()=>(await state.rows(q)).labels.map(l=>l.name).sort();
+  await state.enqueue({repository:'org/repo',operation:'open_prs'});await refresh();
+  const added=async write=>{const before=await revisions();await write();return await revisions()-before;};
+  await run({f,state,refresh,added,names,inventory,use:(labels,from='graphql',extra={})=>{rows=[{...rows[0],...extra,labels}];api=from;},
+   label:(action,label)=>labelEvent(f,action,label),
+   requeue:async(key,query)=>{await state.enqueue(query,0,Date.now(),true);await f.store.exec('UPDATE jobs SET started=NULL,due=0 WHERE key=?',key);}});
+ }finally{await f.close();}
+}
+const listing={repository:'org/repo',operation:'open_prs'};
+
+test('an inventory that repeats webhook labels in another form and order is not a change',()=>labelled(async t=>{
+ // The webhook appends the full object; GitHub then lists the names in its own order.
+ assert.equal(await t.added(()=>t.label('labeled',REST(1,'first'))),1);
+ t.use([{name:'first'},{name:'ready'},{name:'area'}]);
+ await t.requeue(t.inventory,listing);assert.equal(await t.added(()=>t.refresh()),0);
+ // The REST inventory supplies whole objects for the same names.
+ t.use([REST(1,'first'),REST(2,'ready'),REST(3,'area')],'core');
+ await t.requeue(t.inventory,listing);assert.equal(await t.added(()=>t.refresh()),0);
+ // So does the scalar read of one PR.
+ await t.requeue(key,q);assert.equal(await t.added(()=>t.refresh(key)),0);
+ // And a lifecycle webhook, whose snapshot replaces the row.
+ assert.equal(await t.added(()=>t.state.put('pr','7',{...record(),mergeable:'MERGEABLE',updatedAt:'2026-11-01T10:00:00Z',labels:[REST(3,'area'),REST(1,'first'),REST(2,'ready')]},Date.now(),false,'7',true)),0);
+ assert.deepEqual(await t.names(),['area','first','ready']);
+}));
+
+test('real label changes are recorded, including a removal undone by a second event',()=>labelled(async t=>{
+ assert.equal(await t.added(()=>t.label('unlabeled',REST(2,'ready'))),1);assert.deepEqual(await t.names(),['area']);
+ assert.equal(await t.added(()=>t.label('labeled',REST(2,'ready'))),1);assert.deepEqual(await t.names(),['area','ready']);
+ for(const labels of [[{name:'area'}],[{name:'area'},{name:'ready'}],[{name:'area'},{name:'renamed'}],[]]){
+  t.use(labels);await t.requeue(t.inventory,listing);assert.equal(await t.added(()=>t.refresh()),1);
+  assert.deepEqual(await t.names(),labels.map(l=>l.name).sort());
+ }
+}));
+
+test('another change with the same labels is still recorded',()=>labelled(async t=>{
+ t.use([{name:'area'},{name:'ready'}],'graphql',{mergeable:'CONFLICTING'});
+ await t.requeue(t.inventory,listing);assert.equal(await t.added(()=>t.refresh()),1);
+ assert.equal((await t.state.rows(q)).mergeable,'CONFLICTING');
+}));
+
+test('labels seen for the first time are recorded on a row that had none',()=>labelled(async t=>{
+ const {labels,...bare}=await t.state.rows(q);
+ await t.f.store.exec("UPDATE resources SET data=? WHERE kind='pr' AND id='7'",JSON.stringify(bare));
+ t.use([{name:'area'}]);await t.requeue(t.inventory,listing);assert.equal(await t.added(()=>t.refresh()),1);
+ assert.deepEqual(await t.names(),['area']);
+}));
+
+test('a full read that differs from a racing webhook only in label form counts as verified',async()=>{
+ const f=await fixture();try{
+  await f.state.put('pr','7',{...record(),labels:[{name:'area'}]},Date.now()-1000);await f.state.enqueue(q);
+  let reads=0;
+  upstream(f,async()=>{reads++;await labelEvent(f,'labeled',REST(1,'first'));return {data:{...record(head,'2026-11-01T10:00:00Z'),labels:[{name:'first'},{name:'area'}]},api:'graphql'};});
+  await f.state.refresh((await f.store.exec('SELECT * FROM jobs WHERE key=?',key)).one());
+  assert.equal(reads,1);assert.equal((await f.store.exec('SELECT complete FROM collections WHERE key=?',key)).one().complete,1);
+ }finally{await f.close();}
+});
