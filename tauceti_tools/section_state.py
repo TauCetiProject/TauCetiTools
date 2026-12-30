@@ -72,13 +72,16 @@ credit), ``expired-credit`` (an expired credit, or one recorded after its window
 material landed after an ``incomplete`` verdict's revision), ``spec-changed`` (completion against
 a text no editorial change carries to the current one), ``declaration-changed``,
 ``confirmed-credit`` (a confirmed credit no assessment has covered yet) and ``context-changed`` (the
-section is done, and every context recorded with what it rests on differs from the current one).
+section is done, and every context recorded with what it rests on differs from the current one; of
+evidence whose declarations changed, only the confirmations since then are read for this).
 
 Unconverted records. A text whose rule is not the current one, and from which no classification of
 either kind leads to a text of the current rule, cannot be compared with the current text. A completed
 landing, credit or unreadable chain at such a text, and a verdict on one, count for nothing and make
 the section due as ``unconverted-record``, until a conversion is recorded or an assessment of the
-current text judges the evidence.
+current text judges the evidence. A verdict is answered only by later assessments that speak to all
+the evidence it names, in the sense below: a confirmation of evidence whose material is not known to
+be at or before its revision answers nothing.
 
 Conflicting assessments. Only assessments of the current text, or of a text editorial changes
 carry to it, take part. A ``confirms`` and a ``rejects`` or ``incomplete`` dispute each other when
@@ -506,7 +509,7 @@ def effective(spec, records) -> State:
         kind, support, due, deciders = _judge(item, assessments, graph, revisions, history)
         found[kind] |= support
         if kind == "count":
-            contexts[item.key] = _contexts(item, support, assessments, graph)
+            contexts[item.key] = _contexts(item, support, assessments, graph, revisions)
         decided |= deciders
         for reason in due:
             due_evidence.setdefault(reason, set()).add(item.key)
@@ -518,7 +521,7 @@ def effective(spec, records) -> State:
     disputed = _conflicting(assessments, items, graph, revisions)
     if disputed:
         due_evidence["conflicting-assessments"] = disputed
-    unread = [a["evidence"] for a in _unconverted(assessments, graph, revisions)]
+    unread = [a["evidence"] for a in _unconverted(assessments, items, graph, revisions)]
     chains = {key for key, version in malformed.items() if graph.unconverted(version)}
     if unread or chains:
         due_evidence.setdefault("unconverted-record", set()).update(chains, *unread)
@@ -545,24 +548,43 @@ def effective(spec, records) -> State:
                  tuple(sorted(due_evidence.get(reason, ()))), tuple(sorted(set(history))))
 
 
-def _contexts(item, support, assessments, graph):
+def _speaks(assessment, item, revisions):
+    """Whether `assessment` judges the evidence `item` (None when no record describes it) that it names:
+    a confirmation when the material is known to be at or before its revision, another verdict unless
+    the material is known to be after it."""
+    known = revisions.at_or_before(item.material if item else None, assessment["revision"])
+    return known is True if assessment["verdict"] == "confirms" else known is not False
+
+
+def _upheld(item, confirms, revisions):
+    """Those of `confirms` made since the declarations of `item` changed: all of them when none did."""
+    return [a for a in confirms
+            if item.validity == "current" or revisions.at_or_before(item.checked_at, a["revision"])]
+
+
+def _contexts(item, support, assessments, graph, revisions):
     """The contexts recorded with what makes `item` count: its own when it is complete for the current
-    text, and those of the confirmations in `support`."""
-    found = {graph.context(a["version"], a["context"]) for a in assessments if a["id"] in support}
-    if item.standing == "complete" and graph.carries(item.basis):
+    text, and those of the confirmations in `support`. A change of its declarations leaves only the
+    confirmations made since."""
+    confirms = _upheld(item, [a for a in assessments if a["id"] in support], revisions)
+    found = {graph.context(a["version"], a["context"]) for a in confirms}
+    if item.validity == "current" and item.standing == "complete" and graph.carries(item.basis):
         found.add(graph.context(item.basis, item.context))
     return found - {None}
 
 
-def _unconverted(assessments, graph, revisions):
+def _unconverted(assessments, items, graph, revisions):
     """The verdicts on texts of another rule that nothing converts, less those that verdicts on the
-    current text, at no earlier a revision, answer by judging all the evidence they name."""
-    current = [a for a in assessments if graph.carries(a["version"]) and a["verdict"] != "not-assessed"]
+    current text, at no earlier a revision, answer by judging all the evidence they name. A verdict
+    that names no evidence is answered by one that judges some, or finds the section incomplete."""
+    judged = [(a, {key for key in a["evidence"] if _speaks(a, items.get(key), revisions)})
+              for a in assessments if graph.carries(a["version"]) and a["verdict"] != "not-assessed"]
     out = []
     for a in assessments:
         if a["verdict"] == "not-assessed" or not graph.unconverted(a["version"]):
             continue
-        later = [c["evidence"] for c in current if revisions.at_or_before(a["revision"], c["revision"])]
+        later = [keys for c, keys in judged if (keys or c["verdict"] == "incomplete")
+                 and revisions.at_or_before(a["revision"], c["revision"])]
         if not later or a["evidence"] - set().union(*later):
             out.append(a)
     return out
@@ -591,8 +613,7 @@ def _judge(item, assessments, graph, revisions, history):
 
     if rejects:
         return "none", set(), set(), {a["id"] for a in rejects}
-    restored = item.validity == "current" or any(
-        revisions.at_or_before(item.checked_at, a["revision"]) for a in confirms)
+    restored = item.validity == "current" or _upheld(item, confirms, revisions)
     due = {item.key}
     if not restored:
         outcome, support, reason = "due", due, "declaration-changed"
@@ -628,11 +649,6 @@ def _conflicting(assessments, items, graph, revisions):
     """The evidence named by every unsettled pair of a confirms and a rejects or incomplete verdict."""
     decided = [a for a in assessments if a["verdict"] != "not-assessed" and graph.carries(a["version"])]
 
-    def speaks(a, key):
-        item = items.get(key)
-        known = revisions.at_or_before(item.material if item else None, a["revision"])
-        return known is True if a["verdict"] == "confirms" else known is not False
-
     def later(s, a):
         return bool(revisions.at_or_before(a["revision"], s["revision"])) and not revisions.at_or_before(
             s["revision"], a["revision"])
@@ -648,7 +664,8 @@ def _conflicting(assessments, items, graph, revisions):
 
     pairs = [(c, x) for c in decided if c["verdict"] == "confirms"
              for x in decided if x["verdict"] != "confirms"
-             and any(speaks(c, key) and speaks(x, key) for key in c["evidence"] & x["evidence"])]
+             and any(_speaks(c, items.get(key), revisions) and _speaks(x, items.get(key), revisions)
+                     for key in c["evidence"] & x["evidence"])]
     memo = {}
 
     def active(pair):
