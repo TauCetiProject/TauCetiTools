@@ -53,18 +53,19 @@ ensure_repo() {
         git init -q --bare "$GITDIR"
     fi
     local configured
-    configured=$(git -C "$GITDIR" remote get-url origin 2>/dev/null) || {
+    configured=$(g remote get-url origin 2>/dev/null) || {
         [[ "${CLAIM_FIXED_REMOTE:-}" == "1" ]] && return 2
-        git -C "$GITDIR" remote add origin "$URL" || return 2
+        g remote add origin "$URL" || return 2
         return 0
     }
     if [[ "$configured" != "$URL" ]]; then
         [[ "${CLAIM_FIXED_REMOTE:-}" == "1" ]] && return 2
-        git -C "$GITDIR" remote set-url origin "$URL" || return 2
+        g remote set-url origin "$URL" || return 2
     fi
     return 0
 }
-g() { git -C "$GITDIR" "$@"; }
+# Name the scratch repo explicitly: Codex shells set safe.bareRepository=explicit.
+g() { git --git-dir="$GITDIR" "$@"; }
 
 empty_tree() { g hash-object -t tree -w /dev/null; }
 

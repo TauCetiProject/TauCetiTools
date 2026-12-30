@@ -203,6 +203,33 @@ class NativeClaims(unittest.TestCase):
         self.assertEqual(refused.returncode, 2)
         self.assertIn("is not allowed to push", refused.stderr, "a refused release keeps Forgejo's reason")
 
+    def test_claim_sh_works_when_git_needs_an_explicit_bare_repository(self):
+        remote = self.root / "remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+        env = {
+            **os.environ,
+            "CLAIM_REPO": "team/content",
+            "CLAIM_GIT_URL": "file://" + str(remote),
+            "CLAIM_GITDIR": str(self.root / "scratch.git"),
+            "TAUCETI_WORKER_ID": "this-worker",
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@t",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "safe.bareRepository",
+            "GIT_CONFIG_VALUE_0": "explicit",
+        }
+
+        def claim(*args):
+            return subprocess.run(["bash", str(script_path()), *args], env=env, capture_output=True, text=True)
+
+        for args in (("acquire", "v2/live", "600"), ("read", "v2/live"), ("list",), ("release", "v2/live")):
+            result = claim(*args)
+            self.assertEqual(result.returncode, 0, (args, result.stderr))
+            if args == ("list",):
+                self.assertIn("v2/live", result.stdout)
+
     def test_missing_push_access_or_actions_is_a_loud_configuration_error(self):
         claim = self.claim()
         for change, needle in [
