@@ -141,6 +141,90 @@ class LocalChecks(unittest.TestCase):
         # A Lake-pin change checks the whole library, as CI does.
         self.assertNotIn("--only-modules", full)
 
+    def shims(self, policy="ordinary"):
+        """Run the real shim check in local_checks' scope; its exit status, output and arguments."""
+        seen = []
+
+        def capture(name, *args, **kwargs):
+            command = [sys.executable, str(SCRIPTS / name), *map(str, args)]
+            done = subprocess.run(command, capture_output=True, text=True)
+            seen.append((done.returncode, done.stdout + done.stderr, args))
+
+        with patch.object(checks, "run", side_effect=capture):
+            checks.shims(self.root, checks.scope(self.root, self.base, policy), policy)
+        (result,) = seen
+        return result
+
+    def commit_shim_registry(self):
+        """A base whose registry tracks Old.lean, beside an unregistered shim the base let through."""
+        (self.root / "TauCeti/Old.lean").write_text("module\n/-! A temporary Mathlib shim. -/\n")
+        (self.root / "TauCeti/Missed.lean").write_text("module\n/-! A temporary Mathlib shim. -/\n")
+        entry = '[{"sources": ["TauCeti/Old.lean"], "modules": ["Mathlib.Absent"], "note": "n"}]\n'
+        (self.root / "TauCeti/mathlib-shims.json").write_text(entry)
+        self.git("add", ".")
+        self.git("commit", "-qm", "registry")
+        self.base = self.git("rev-parse", "HEAD")
+
+    def test_shims_scan_only_changed_sources(self):
+        self.commit_shim_registry()
+        (self.root / "TauCeti/A.lean").write_text("module\n-- edited\n")
+        status, output, args = self.shims()
+        self.assertIn("--changed-paths", args)
+        self.assertEqual(status, 0, output)  # Missed.lean is the base's, so it is not read again
+
+    def test_shims_reject_an_unregistered_shim_in_a_changed_source(self):
+        self.commit_shim_registry()
+        shim = "module\n/-! A temporary Mathlib shim. -/\n"
+        for name, tracked in (("A.lean", True), ("New.lean", False)):
+            with self.subTest(name):
+                (self.root / "TauCeti" / name).write_text(shim)
+                status, output, args = self.shims()
+                self.assertIn("--changed-paths", args)
+                self.assertEqual(status, 2, output)
+                self.assertIn(f"TauCeti/{name}", output)
+                self.assertNotIn("Missed.lean", output)
+                if tracked:
+                    self.git("checkout", "-q", "--", f"TauCeti/{name}")
+
+    def test_shims_scan_every_changed_source(self):
+        self.commit_shim_registry()
+        for name in ("A.lean", "New.lean", "Z.lean"):
+            (self.root / "TauCeti" / name).write_text("module\n/-! A temporary Mathlib shim. -/\n")
+        status, output, _ = self.shims()
+        self.assertEqual(status, 2, output)
+        for name in ("A.lean", "New.lean", "Z.lean"):
+            self.assertIn(f"TauCeti/{name}", output)
+
+    def test_shims_reject_a_source_dropped_from_the_registry(self):
+        self.commit_shim_registry()
+        (self.root / "TauCeti/mathlib-shims.json").write_text("[]\n")
+        status, output, args = self.shims()
+        self.assertIn("--changed-paths", args)
+        self.assertEqual(status, 2, output)
+        # The coverage scan's own message: the registry ratchet would also reject this, later.
+        self.assertIn("missing from TauCeti/mathlib-shims.json", output)
+        self.assertIn("TauCeti/Old.lean", output)
+
+    def test_shims_keep_the_full_scan_when_the_diff_is_not_enough(self):
+        self.commit_shim_registry()
+        with self.subTest("bump policy"):
+            status, output, args = self.shims("bump")
+            self.assertNotIn("--changed-paths", args)
+            self.assertIn("Missed.lean", output)
+        with self.subTest("path that is not one line"):
+            odd = self.root / "TauCeti/odd\nname.lean"
+            odd.write_text("module\n")
+            status, output, args = self.shims()
+            self.assertNotIn("--changed-paths", args)
+            self.assertIn("Missed.lean", output)
+            odd.unlink()
+        with self.subTest("dependency pin"):
+            (self.root / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")
+            self.git("add", "lean-toolchain")
+            status, output, args = self.shims()
+            self.assertNotIn("--changed-paths", args)
+            self.assertIn("Missed.lean", output)
+
     def test_scratch_directories_are_removed_on_failure_even_when_read_only(self):
         scratch_root = self.root / "scratch"
         scratch_root.mkdir()
