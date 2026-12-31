@@ -74,6 +74,53 @@ class LocalChecks(unittest.TestCase):
         self.assertEqual(calls.count("lint-style.sh"), 1)
         self.assertEqual(calls.count("local_lint.py"), 1)
 
+    def test_verify_reports_style_and_dot_notation_failures_before_the_build(self):
+        for failing in ("lint-style.sh", "lint-dot-notation.py"):
+            calls = []
+
+            def run(name, *args, failing=failing, calls=calls, **kwargs):
+                calls.append(name)
+                if name == failing:
+                    raise subprocess.CalledProcessError(1, name)
+
+            with (
+                self.subTest(failing=failing),
+                patch.object(checks, "run", side_effect=run),
+                patch.object(checks, "execute") as execute,
+                contextlib.redirect_stdout(io.StringIO()),
+                self.assertRaises(subprocess.CalledProcessError),
+            ):
+                checks.main(["verify"])
+            self.assertEqual(calls[-1], failing)
+            execute.assert_not_called()  # neither the build nor the module-system audit
+
+    def test_verify_keeps_the_style_scope_out_of_the_build_and_lint_modules_out_of_the_axiom_audit(self):
+        (self.root / "TauCeti/A.lean").write_text("module\n-- changed\n")
+        extra = self.root / "extra.txt"
+        extra.write_text("TauCeti.B\n")
+        lists, environments = {}, {}
+
+        def run(name, *args, env=None):
+            environments[name] = env
+            if name == "lint-style.sh":
+                lists[name] = Path(env["LINT_ONLY_MODULES"]).read_text().split()
+            elif "--modules" in args:
+                lists[name] = Path(args[args.index("--modules") + 1]).read_text().split()
+
+        with (
+            patch.object(checks, "run", side_effect=run),
+            patch.object(checks, "execute", return_value=0) as execute,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(checks.main(["verify", "--lint-modules", str(extra)]), 0)
+        self.assertEqual(lists["local_axioms.py"], ["TauCeti.A"])
+        self.assertEqual(lists["lint-style.sh"], ["TauCeti.A", "TauCeti.B"])
+        self.assertEqual(lists["local_lint.py"], ["TauCeti.A", "TauCeti.B"])
+        self.assertEqual(environments["lint-style.sh"]["LINT_CHANGED_ONLY"], "1")
+        for env in [environments["local_axioms.py"], *(call.kwargs["env"] for call in execute.call_args_list)]:
+            # Compare names only: a failure must not print the environment, which may hold secrets.
+            self.assertEqual({"LINT_CHANGED_ONLY", "LINT_ONLY_MODULES"} & set(env), set())
+
     def test_new_file_length_and_import_boundary(self):
         selected = checks.scope(self.root, self.base, "ordinary")
         with patch.object(checks, "run"):
