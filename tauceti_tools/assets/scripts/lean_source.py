@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import functools
 import hashlib
 import io
 import json
@@ -184,6 +185,8 @@ def _literal_can_start_after(char: str) -> bool:
                 0x2090 <= code <= 0x209c or 0x1d62 <= code <= 0x1d6a or code == 0x2c7c)
 
 
+# Several passes over a file each mask the same text, so keep the last results.
+@functools.lru_cache(maxsize=2)
 def strip_comments_and_strings(text: str, *, mask_strings: bool = True) -> str:
     """Mask comments and literals, preserving offsets and newlines.
 
@@ -1372,7 +1375,8 @@ def _main(argv: list[str] | None) -> int:
         print("lint-dot-notation: no merge-base sources to compare ownership against; "
               "checking every file")
         only = None
-    elif only is not None and base_owned != owned:
+    elif only is not None and not base_owned <= owned:
+        # Owned namespaces only exclude candidates, so additions cannot add findings to unchanged files.
         print("lint-dot-notation: this change alters which namespaces Tau Ceti owns; "
               "checking every file")
         only = None
@@ -1397,6 +1401,14 @@ def _main(argv: list[str] | None) -> int:
         print(f"lint-dot-notation: error: {error}", file=sys.stderr)
         return 2
     current = Counter(finding.declaration for finding in found)
+    if only is not None and base_owned != owned and current.keys() & known.keys():
+        # The baseline pools its entries by name, and private declarations in different modules can
+        # share one: an unchanged file may already use the entry that would cover this finding.
+        print("lint-dot-notation: this change adds namespaces Tau Ceti owns, and a changed module has "
+              "a finding named in the baseline; checking every file")
+        only = None
+        found = _find_violations_parallel(paths, namespace_names, owned)
+        current = Counter(finding.declaration for finding in found)
     new_counts = current - known
     new: list[Finding] = []
     for finding in found:
