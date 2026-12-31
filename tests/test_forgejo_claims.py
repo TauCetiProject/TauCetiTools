@@ -203,6 +203,74 @@ class NativeClaims(unittest.TestCase):
         self.assertEqual(refused.returncode, 2)
         self.assertIn("is not allowed to push", refused.stderr, "a refused release keeps Forgejo's reason")
 
+    def test_claim_sh_works_when_git_needs_an_explicit_bare_repository(self):
+        remote = self.root / "remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+        env = {
+            **os.environ,
+            "CLAIM_REPO": "team/content",
+            "CLAIM_GIT_URL": "file://" + str(remote),
+            "CLAIM_GITDIR": str(self.root / "scratch.git"),
+            "TAUCETI_WORKER_ID": "this-worker",
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@t",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "safe.bareRepository",
+            "GIT_CONFIG_VALUE_0": "explicit",
+        }
+
+        def claim(*args):
+            return subprocess.run(["bash", str(script_path()), *args], env=env, capture_output=True, text=True)
+
+        for args in (("acquire", "v2/live", "600"), ("read", "v2/live"), ("list",), ("release", "v2/live")):
+            result = claim(*args)
+            self.assertEqual(result.returncode, 0, (args, result.stderr))
+            if args == ("list",):
+                self.assertIn("v2/live", result.stdout)
+
+    def test_claim_sh_resolves_a_relative_remote_from_its_scratch_repository(self):
+        remote = self.root / "claims" / "remote.git"
+        caller = self.root / "elsewhere" / "work"
+        caller.mkdir(parents=True)
+        # What `../remote.git` would name from the caller's directory.
+        wrong = self.root / "elsewhere" / "remote.git"
+        for path in (remote, wrong):
+            subprocess.run(["git", "init", "-q", "--bare", str(path)], check=True)
+        scratch = self.root / "claims" / "scratch.git"
+        env = {
+            **os.environ,
+            "CLAIM_REPO": "team/content",
+            "CLAIM_GIT_URL": "../remote.git",
+            "CLAIM_GITDIR": str(scratch),
+            "TAUCETI_WORKER_ID": "this-worker",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "safe.bareRepository",
+            "GIT_CONFIG_VALUE_0": "explicit",
+        }
+
+        def claim(*args, **extra):
+            return subprocess.run(
+                ["bash", str(script_path()), *args], env={**env, **extra}, cwd=caller, capture_output=True, text=True
+            )
+
+        def refs(path):
+            command = ["git", "--git-dir", str(path), "for-each-ref", "--format=%(refname)"]
+            return subprocess.run(command, check=True, capture_output=True, text=True).stdout.split()
+
+        # First with a fresh scratch repository, then with its existing matching origin.
+        for key, extra in (("review/fresh", {}), ("review/fixed", {"CLAIM_FIXED_REMOTE": "1"})):
+            result = claim("acquire", key, "600", **extra)
+            self.assertEqual(result.returncode, 0, (key, result.stderr))
+            self.assertIn(f"refs/tauceti-claims/{key}", refs(remote))
+            self.assertEqual(refs(wrong), [])
+            lease = json.loads(claim("read", key, **extra).stdout)
+            self.assertEqual(lease["owner"], "this-worker")
+            result = claim("release", key, **extra)
+            self.assertEqual(result.returncode, 0, (key, result.stderr))
+            self.assertEqual(refs(remote), [])
+
     def test_missing_push_access_or_actions_is_a_loud_configuration_error(self):
         claim = self.claim()
         for change, needle in [
