@@ -142,13 +142,41 @@ is provisioned on first use, like the status labels.
 
 On TauCeti the same job also checks for imports made stale by moves or deletions
 on `main`. After reconciling labels, it takes a rotating window of at most 128
-mergeable PRs against `main`, skipping drafts, held and queued PRs. Each run checks one
-window, so a busy queue can take several runs to cover. The advisory comment
+mergeable PRs against `main`, skipping drafts, held and queued PRs. On a main
+push up to 32 slots prioritize previously observed imports of moved or removed
+modules. An optional Actions cache stores a rotation cursor, head IDs, pending bits and up to
+64 path digests per PR. A cache miss, a changed PR head, a comparison beyond
+the first 300 files, or a coalesced push may defer discovery to the rotating
+pass. Cache data cannot authorize a request. The advisory comment
 lists up to five missing modules and carries a marker for the full PR head.
 The bot checks its own comments and rechecks the head, base and labels before
-posting. This check never changes labels or approval. Only the serialized
+posting. By default this check never changes labels or approval. Only the serialized
 `merge-conflicts.yml` workflow on main posts import notices. Local runs and
 `--dry-run` only log import findings.
+
+The TauCeti repository supplies the cache and status triggers in its own
+workflows. Generic downstream templates retain their existing schedules.
+To request integration repair for selected workers, set the repository variable
+`STALE_IMPORT_REPAIR_AUTHORS` to a comma-separated list of GitHub logins. Leave
+it unset for notices only. The author must own the source repository. Held,
+queued, ready-to-merge or opted-out PRs get no new repair request. A new head
+with a missing import can renew the previous import request under an existing
+label, but cannot take over an unrelated request. The review App posts the
+dedicated import-repair and import-base markers. Older workers cannot
+interpret these as ordinary rebase requests. The sweep rechecks
+the head, base, ownership and labels, then adds `needs-rebase`. If the label write
+fails, a later scan must reproduce the missing import before retrying it.
+Enable only after installing matching Tools and Worker revisions on a host
+with branch claims. The worker rechecks its exclusive lease, authenticated
+request and label issuer, live branch, base and queue before publishing.
+Self-tested PRs and unsupported execution environments cannot use this route.
+PRs with prior conventional recovery or stalled requests stay advisory because
+queue admission can independently remove their recovery labels.
+Missing queue data permits only advisory notices. The snapshot is a short-lived
+read fence and cannot atomically lock queue admission. Comment creation and
+edits wake the existing serialized PR status reconciler. The sweep never
+pushes code or removes approval. After a push, the ordinary status reconciler
+can clear the label once the new head passes CI and has no current recovery request.
 
 [`stale_imports.py`](stale_imports.py) reads GitHub's test merge refs in a temporary
 bare repository without the App token. It checks both parents, fetches only the

@@ -8,6 +8,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 
+import import_index
 from lean_source import strip_comments_and_strings
 
 # Project templates rewrite the canonical, mixed-case repository name. This
@@ -178,6 +179,7 @@ def source_batches(git, rows):
 
 def scan_rows(git, fetch, rows):
     findings, headers = {}, {}
+    completed = []
     splits = iter(range(MAX_SPLITS))
     try:
         for batch, blobs in source_batches(git, rows):
@@ -190,8 +192,11 @@ def scan_rows(git, fetch, rows):
                     continue
                 if gaps:
                     findings[row["number"]] = gaps
+                if os.getenv("STALE_IMPORT_INDEX") and all(oid in headers for _, oid in sources):
+                    completed.append((row, import_index.fingerprints(sources, headers)))
     except TimeoutError:
         print("Import scan time budget exhausted; keeping completed checks", flush=True)
+    import_index.record(completed)
     return findings
 
 

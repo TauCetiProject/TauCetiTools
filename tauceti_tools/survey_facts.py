@@ -165,6 +165,40 @@ def rebase_heads(comments):
     return sorted(set(heads))
 
 
+def _latest_request(comments):
+    """Newest trusted request in chronological comment order, including superseding producers."""
+    for comment in reversed(comments or []):
+        if not isinstance(comment, dict) or not isinstance(comment.get("body"), str):
+            continue
+        login = (comment.get("user") or {}).get("login")
+        body = comment["body"]
+        if login not in SPEC["rebase_authors"] or not body.startswith("Merge-queue recovery for head `"):
+            continue
+        if login != "tauceti-review-bot[bot]":
+            break
+        lines = body.splitlines()
+        markers = [line for line in lines if line.startswith(
+            ("<!--tauceti-deprecation:", "<!--tauceti-import-repair:", "<!--tauceti-import-base:", "<!--tauceti-rebase:")
+        )]
+        if len(markers) != 2:
+            break
+        repair = re.fullmatch(r"<!--tauceti-import-repair:v1 ([a-f0-9]{40})-->", markers[0])
+        base = re.fullmatch(r"<!--tauceti-import-base:v1 ([a-f0-9]{40})-->", markers[1])
+        if repair and base and lines[0].startswith(f"Merge-queue recovery for head `{repair[1][:7]}`:"):
+            return "import", repair[1], base[1]
+        heads = rebase_heads([comment])
+        if len(heads) == 1 and markers[1] == f"<!--tauceti-deprecation:v1 {heads[0]}-->":
+            return "deprecation", heads[0], None
+        break
+    return None, None, None
+
+
+def latest_import_request(comments, *, base=None):
+    """Return the head only when the last authenticated handoff was ours."""
+    kind, head, requested_base = _latest_request(comments)
+    return head if kind == "import" and (base is None or requested_base == base) else None
+
+
 def deprecation_repair_finished(comments, head):
     """Only our old authenticated request may clear after a new head passes CI.
 
@@ -173,11 +207,8 @@ def deprecation_repair_finished(comments, head):
     """
     if head in rebase_heads(comments):
         return False
-    for comment in comments or []:
-        for old in rebase_heads([comment]):
-            if old != head and f"<!--tauceti-deprecation:v1 {old}-->" in comment["body"].splitlines():
-                return True
-    return False
+    kind, requested, _ = _latest_request(comments)
+    return kind is not None and head != requested
 
 
 def summarize(issue_comments, review_comments):
