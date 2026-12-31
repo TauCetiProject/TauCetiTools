@@ -359,8 +359,20 @@ def main(argv=None):
         modules.write_text("".join(module + "\n" for module in selected["modules"]))
         if args.modules:
             modules = args.modules.resolve()
+        lint_modules = modules
+        if args.lint_modules:
+            names = set(modules.read_text().splitlines()) | set(args.lint_modules.read_text().splitlines())
+            lint_modules = name / "lint-modules.txt"
+            lint_modules.write_text("".join(m + "\n" for m in sorted(names) if m))
         if args.phase in ("sources", "lint", "verify"):
             sources(root, selected)
+        # These two read only the sources, so they run before the build: `verify` then reports a long
+        # line without first building the library.
+        if args.phase in ("style", "lint", "verify"):
+            changed_only = "1" if selected["mode"] == "scoped" or deletions_only(selected) else "0"
+            run("lint-style.sh", env={**env, "LINT_CHANGED_ONLY": changed_only, "LINT_ONLY_MODULES": str(lint_modules)})
+        if args.phase in ("dot-notation", "lint", "verify"):
+            dot_notation(root, selected, lint_modules)
         if args.phase == "verify":
             execute(["lake", "build", "--iofail"], env=env)
         if args.phase in ("shim-expiry", "lint", "verify"):
@@ -369,18 +381,8 @@ def main(argv=None):
             run("local_axioms.py", "--modules", modules, "--root", LEAN_ROOT, env=env)
         if args.phase in ("test", "verify"):
             execute(["lake", "env", "lean", "--run", str(SCRIPTS / "ModuleSystem.lean")], env=env)
-        if args.lint_modules:
-            lint_modules = set(modules.read_text().splitlines()) | set(args.lint_modules.read_text().splitlines())
-            modules = name / "lint-modules.txt"
-            modules.write_text("".join(m + "\n" for m in sorted(lint_modules) if m))
-        if args.phase in ("style", "lint", "verify"):
-            changed_only = "1" if selected["mode"] == "scoped" or deletions_only(selected) else "0"
-            env.update(LINT_CHANGED_ONLY=changed_only, LINT_ONLY_MODULES=str(modules))
-            run("lint-style.sh", env=env)
-        if args.phase in ("dot-notation", "lint", "verify"):
-            dot_notation(root, selected, modules)
         if args.phase in ("environment", "lint", "verify"):
-            run("local_lint.py", "--modules", modules, env=env)
+            run("local_lint.py", "--modules", lint_modules, env=env)
     return 0
 
 
