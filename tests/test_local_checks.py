@@ -286,7 +286,8 @@ class LocalChecks(unittest.TestCase):
         with patch.object(tempfile, "tempdir", str(scratch_root)):
             with patch.object(checks, "run", side_effect=record):
                 checks.shims(self.root, selected, "ordinary")
-            self.assertEqual(seen, [["TauCeti", "mathlib-shims.json"]])  # no base.tar beside the tree
+            # No base.tar beside the tree.
+            self.assertEqual(seen, [["TauCeti", "changed-paths.txt", "mathlib-shims.json"]])
             with self.assertRaises(subprocess.CalledProcessError), checks.scratch("local-shims-") as directory:
                 checks.extract_tree(self.root, "0" * 40, "TauCeti", directory)
             with patch.object(checks, "run", side_effect=subprocess.CalledProcessError(1, "check")):
