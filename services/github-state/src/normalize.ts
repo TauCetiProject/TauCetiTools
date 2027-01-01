@@ -23,7 +23,7 @@ export function pr(n: any): any {
     updatedAt: n.updated_at, createdAt: n.created_at, headRefOid: n.head?.sha, headRefName: n.head?.ref,
     headRepositoryOwner: {login: n.head?.repo?.owner?.login || n.head?.user?.login || ''}, headRepository: {name: n.head?.repo?.name || ''},
     author: {login: n.user?.type === 'Bot' ? 'app/' + (n.user.login || '').replace(/\[bot\]$/, '') : n.user?.login || '', is_bot: n.user?.type === 'Bot'},
-    labels: n.labels || [], statusCheckRollup: [], additions: n.additions, deletions: n.deletions, changedFiles: n.changed_files,
+    labels: (n.labels || []).map((l: any) => ({name: l.name})), statusCheckRollup: [], additions: n.additions, deletions: n.deletions, changedFiles: n.changed_files,
     baseRefName: n.base?.ref, baseRefOid: n.base?.sha, url: n.html_url };
 }
 export function issue(n: any): any {

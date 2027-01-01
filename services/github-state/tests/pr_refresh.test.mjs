@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {fixture} from './pr_refresh_fixture.mjs';
+import {pr} from '../src/normalize.ts';
 const old='a'.repeat(40),head='b'.repeat(40),latest='c'.repeat(40);
 const q={repository:'org/repo',operation:'pr',args:{number:7}},key='pr:{"number":7}';
 const record=(sha=head,updatedAt='2026-11-01T09:23:46Z')=>({number:7,headRefOid:sha,baseRefOid:'d'.repeat(40),state:'OPEN',isDraft:false,updatedAt,labels:[]});
@@ -456,4 +457,30 @@ test('a full read that lacks the label a racing webhook added does not count as 
   const stored=JSON.parse((await f.store.exec("SELECT data FROM resources WHERE kind='pr' AND id='7'")).one().data);
   assert.deepEqual(stored.labels.map(l=>l.name),['area','first']);
  }finally{await f.close();}
+});
+
+test('webhook labels are stored as names only, and the inventory after each webhook adds no revision',()=>labelled(async t=>{
+ // One PR as GitHub's GraphQL inventory and as its webhooks describe it, both read by the real normaliser.
+ const at='2026-11-01T10:00:00Z',base='d'.repeat(40);
+ const node=(sha,mergeable,names)=>({number:7,title:'title',body:'',state:'OPEN',isDraft:false,mergeable,mergedAt:null,closedAt:null,updatedAt:at,createdAt:at,
+  headRefOid:sha,headRefName:'topic',baseRefName:'main',baseRefOid:base,url:'u',additions:1,deletions:1,changedFiles:1,headRepositoryOwner:{login:'contributor'},headRepository:{name:'repo'},
+  author:{login:'contributor',__typename:'User'},labels:{totalCount:names.length,nodes:names.map(name=>({name}))}});
+ const snapshot={title:'title',body:'',draft:false,merged_at:null,closed_at:null,created_at:at,html_url:'u',additions:1,deletions:1,changed_files:1,user:{login:'contributor',type:'User'},
+  head:{sha:latest,ref:'topic',repo:{name:'repo',owner:{login:'contributor'}}},base:{ref:'main',sha:base},labels:[REST(3,'area'),REST(1,'first'),REST(2,'ready')]};
+ const inventory=async(...row)=>{const {labels,...rest}=pr(node(...row));t.use(labels,'graphql',rest);await t.requeue(t.inventory,listing);return t.added(()=>t.refresh());};
+ const stored=async()=>JSON.parse((await t.f.store.exec("SELECT data FROM resources WHERE kind='pr' AND id='7'")).one().data).labels;
+ await inventory(head,'MERGEABLE',['ready','area']);
+ assert.equal(await t.added(()=>t.label('labeled',REST(1,'first'))),1);
+ assert.deepEqual(await stored(),[{name:'ready'},{name:'area'},{name:'first'}]);
+ assert.equal(await inventory(head,'MERGEABLE',['first','ready','area']),0);
+ // A push replaces the row with the webhook's own snapshot; mergeability is unknown until GitHub recomputes it.
+ assert.equal(await t.added(()=>event(t.f,'synchronize',latest,snapshot)),1);
+ await new Promise(resolve=>setTimeout(resolve,5));
+ assert.equal(await inventory(latest,'UNKNOWN',['first','ready','area']),0);
+ assert.deepEqual(await stored(),[{name:'ready'},{name:'area'},{name:'first'}]);
+}));
+
+test('REST reads and webhook snapshots keep only the label names',()=>{
+ assert.deepEqual(pr({number:7,state:'open',labels:[REST(1,'first')]}).labels,[{name:'first'}]);
+ assert.deepEqual(pr({number:7,state:'open'}).labels,[]);
 });

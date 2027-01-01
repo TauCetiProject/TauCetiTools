@@ -12,7 +12,7 @@ export function webhookPR(prior:any,row:any,body:any):any|null {
     case 'labeled': case 'unlabeled': {
       if(!body.label?.name)return null;
       patch.labels=(prior.labels || []).filter((l:any)=>l.name!==body.label.name);
-      if(body.action==='labeled')patch.labels.push(body.label);
+      if(body.action==='labeled')patch.labels.push({name:body.label.name});
       break;
     }
     case 'ready_for_review': case 'converted_to_draft':patch.isDraft=row.isDraft;break;
@@ -25,8 +25,8 @@ export function webhookPR(prior:any,row:any,body:any):any|null {
   return {...prior,...patch};
 }
 
-// Webhooks send whole label objects and append in event order; inventories send names in
-// GitHub's order. Only the set of names is a fact about the PR, so a list with the same
+// Label webhooks append in event order, inventories use GitHub's order, and older rows hold
+// whole label objects. Only the set of names is a fact about the PR, so a list with the same
 // names keeps its stored form and cannot look like a change.
 export function keepLabels(prior:any,data:any):any {
   const names=(row:any)=>Array.isArray(row?.labels)?JSON.stringify(row.labels.map((l:any)=>l.name).sort()):undefined;
