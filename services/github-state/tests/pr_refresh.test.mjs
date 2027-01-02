@@ -1,7 +1,9 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {fixture} from './pr_refresh_fixture.mjs';
-import {pr} from '../src/normalize.ts';
+import {build} from 'esbuild';
+const normalizer=await build({entryPoints:['src/normalize.ts'],bundle:true,platform:'node',format:'esm',write:false});
+const {pr}=await import('data:text/javascript;base64,'+Buffer.from(normalizer.outputFiles[0].text).toString('base64'));
 const old='a'.repeat(40),head='b'.repeat(40),latest='c'.repeat(40);
 const q={repository:'org/repo',operation:'pr',args:{number:7}},key='pr:{"number":7}';
 const record=(sha=head,updatedAt='2026-11-01T09:23:46Z')=>({number:7,headRefOid:sha,baseRefOid:'d'.repeat(40),state:'OPEN',isDraft:false,updatedAt,labels:[]});
@@ -484,3 +486,12 @@ test('REST reads and webhook snapshots keep only the label names',()=>{
  assert.deepEqual(pr({number:7,state:'open',labels:[REST(1,'first')]}).labels,[{name:'first'}]);
  assert.deepEqual(pr({number:7,state:'open'}).labels,[]);
 });
+
+test('a label event reduces whole labels in an older row to their names',()=>labelled(async t=>{
+ const row=await t.state.rows(q),stored=async()=>JSON.parse((await t.f.store.exec("SELECT data FROM resources WHERE kind='pr' AND id='7'")).one().data).labels;
+ const whole=()=>t.f.store.exec("UPDATE resources SET data=? WHERE kind='pr' AND id='7'",JSON.stringify({...row,labels:[REST(2,'ready'),REST(3,'area')]}));
+ await whole();assert.equal(await t.added(()=>t.label('labeled',REST(1,'first'))),1);
+ assert.deepEqual(await stored(),[{name:'ready'},{name:'area'},{name:'first'}]);
+ await whole();assert.equal(await t.added(()=>t.label('unlabeled',REST(2,'ready'))),1);
+ assert.deepEqual(await stored(),[{name:'area'}]);
+}));

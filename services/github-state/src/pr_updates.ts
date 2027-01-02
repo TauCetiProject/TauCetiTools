@@ -11,7 +11,7 @@ export function webhookPR(prior:any,row:any,body:any):any|null {
   switch(body.action){
     case 'labeled': case 'unlabeled': {
       if(!body.label?.name)return null;
-      patch.labels=(prior.labels || []).filter((l:any)=>l.name!==body.label.name);
+      patch.labels=(prior.labels || []).filter((l:any)=>l.name!==body.label.name).map((l:any)=>({name:l.name}));
       if(body.action==='labeled')patch.labels.push({name:body.label.name});
       break;
     }
