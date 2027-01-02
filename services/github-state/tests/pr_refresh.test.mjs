@@ -1,6 +1,9 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {fixture} from './pr_refresh_fixture.mjs';
+import {build} from 'esbuild';
+const normalizer=await build({entryPoints:['src/normalize.ts'],bundle:true,platform:'node',format:'esm',write:false});
+const {pr}=await import('data:text/javascript;base64,'+Buffer.from(normalizer.outputFiles[0].text).toString('base64'));
 const old='a'.repeat(40),head='b'.repeat(40),latest='c'.repeat(40);
 const q={repository:'org/repo',operation:'pr',args:{number:7}},key='pr:{"number":7}';
 const record=(sha=head,updatedAt='2026-11-01T09:23:46Z')=>({number:7,headRefOid:sha,baseRefOid:'d'.repeat(40),state:'OPEN',isDraft:false,updatedAt,labels:[]});
@@ -374,3 +377,121 @@ test('a committed refresh re-derives survey review facts that a stale projection
   assert.equal((await f.store.exec("SELECT number FROM survey_dirty WHERE number='7'")).toArray().length,0);
  }finally{await f.close();}
 });
+
+async function labelEvent(f,action,label){
+ const id=crypto.randomUUID();
+ f.objects.set(id,JSON.stringify({action,label,pull_request:{number:7,title:'title',state:'open',updated_at:'2026-11-01T10:00:00Z',head:{sha:head},base:{sha:'d'.repeat(40)}}}));
+ await f.state.ingest({repository:'org/repo',key:id,delivery:id,event:'pull_request',received:Date.now()+1});
+ // The next refresh must begin after this event to replace it.
+ await new Promise(resolve=>setTimeout(resolve,5));
+}
+const REST=(id,name)=>({id,node_id:'n'+id,url:'u',name,color:'ededed',default:false,description:null});
+async function labelled(run){
+ const f=await fixture();try{
+  const state=f.state,inventory='open_prs:{}';let rows=[{...record(),mergeable:'MERGEABLE',updatedAt:'2026-11-01T10:00:00Z',labels:[{name:'ready'},{name:'area'}]}],api='graphql';
+  upstream(f,async input=>input.query?.operation==='open_prs'?{data:rows,api}:{data:rows[0],api});
+  const refresh=async(key=inventory)=>{const result=await f.store.exec('SELECT * FROM jobs WHERE key=?',key);await state.refresh(result.one());};
+  const revisions=async()=>(await f.store.exec("SELECT revision FROM changes WHERE kind='pr' AND id='7' ORDER BY revision")).toArray().length;
+  const names=async()=>(await state.rows(q)).labels.map(l=>l.name).sort();
+  await state.enqueue({repository:'org/repo',operation:'open_prs'});await refresh();
+  const added=async write=>{const before=await revisions();await write();return await revisions()-before;};
+  await run({f,state,refresh,added,names,inventory,use:(labels,from='graphql',extra={})=>{rows=[{...rows[0],...extra,labels}];api=from;},
+   label:(action,label)=>labelEvent(f,action,label),
+   requeue:async(key,query)=>{await state.enqueue(query,0,Date.now(),true);await f.store.exec('UPDATE jobs SET started=NULL,due=0 WHERE key=?',key);}});
+ }finally{await f.close();}
+}
+const listing={repository:'org/repo',operation:'open_prs'};
+
+test('an inventory that repeats webhook labels in another form and order is not a change',()=>labelled(async t=>{
+ // The webhook appends the full object; GitHub then lists the names in its own order.
+ assert.equal(await t.added(()=>t.label('labeled',REST(1,'first'))),1);
+ t.use([{name:'first'},{name:'ready'},{name:'area'}]);
+ await t.requeue(t.inventory,listing);assert.equal(await t.added(()=>t.refresh()),0);
+ // The REST inventory supplies whole objects for the same names.
+ t.use([REST(1,'first'),REST(2,'ready'),REST(3,'area')],'core');
+ await t.requeue(t.inventory,listing);assert.equal(await t.added(()=>t.refresh()),0);
+ // So does the scalar read of one PR.
+ await t.requeue(key,q);assert.equal(await t.added(()=>t.refresh(key)),0);
+ // And a lifecycle webhook, whose snapshot replaces the row.
+ assert.equal(await t.added(()=>t.state.put('pr','7',{...record(),mergeable:'MERGEABLE',updatedAt:'2026-11-01T10:00:00Z',labels:[REST(3,'area'),REST(1,'first'),REST(2,'ready')]},Date.now(),false,'7',true)),0);
+ assert.deepEqual(await t.names(),['area','first','ready']);
+}));
+
+test('real label changes are recorded, including a removal undone by a second event',()=>labelled(async t=>{
+ assert.equal(await t.added(()=>t.label('unlabeled',REST(2,'ready'))),1);assert.deepEqual(await t.names(),['area']);
+ assert.equal(await t.added(()=>t.label('labeled',REST(2,'ready'))),1);assert.deepEqual(await t.names(),['area','ready']);
+ for(const labels of [[{name:'area'}],[{name:'area'},{name:'ready'}],[{name:'area'},{name:'renamed'}],[]]){
+  t.use(labels);await t.requeue(t.inventory,listing);assert.equal(await t.added(()=>t.refresh()),1);
+  assert.deepEqual(await t.names(),labels.map(l=>l.name).sort());
+ }
+}));
+
+test('another change with the same labels is still recorded',()=>labelled(async t=>{
+ t.use([{name:'area'},{name:'ready'}],'graphql',{mergeable:'CONFLICTING'});
+ await t.requeue(t.inventory,listing);assert.equal(await t.added(()=>t.refresh()),1);
+ assert.equal((await t.state.rows(q)).mergeable,'CONFLICTING');
+}));
+
+test('labels seen for the first time are recorded on a row that had none',()=>labelled(async t=>{
+ const {labels,...bare}=await t.state.rows(q);
+ await t.f.store.exec("UPDATE resources SET data=? WHERE kind='pr' AND id='7'",JSON.stringify(bare));
+ t.use([{name:'area'}]);await t.requeue(t.inventory,listing);assert.equal(await t.added(()=>t.refresh()),1);
+ assert.deepEqual(await t.names(),['area']);
+}));
+
+test('a full read that differs from a racing webhook only in label form counts as verified',async()=>{
+ const f=await fixture();try{
+  await f.state.put('pr','7',{...record(),labels:[{name:'area'}]},Date.now()-1000);await f.state.enqueue(q);
+  let reads=0;
+  upstream(f,async()=>{reads++;await labelEvent(f,'labeled',REST(1,'first'));return {data:{...record(head,'2026-11-01T10:00:00Z'),labels:[{name:'first'},{name:'area'}]},api:'graphql'};});
+  await f.state.refresh((await f.store.exec('SELECT * FROM jobs WHERE key=?',key)).one());
+  assert.equal(reads,1);assert.equal((await f.store.exec('SELECT complete FROM collections WHERE key=?',key)).one().complete,1);
+ }finally{await f.close();}
+});
+
+test('a full read that lacks the label a racing webhook added does not count as verified',async()=>{
+ const f=await fixture();try{
+  await f.state.put('pr','7',{...record(),labels:[{name:'area'}]},Date.now()-1000);await f.state.enqueue(q);
+  upstream(f,async()=>{await labelEvent(f,'labeled',REST(1,'first'));return {data:{...record(head,'2026-11-01T10:00:00Z'),labels:[{name:'area'}]},api:'graphql'};});
+  await f.state.refresh((await f.store.exec('SELECT * FROM jobs WHERE key=?',key)).one());
+  assert.equal((await f.store.exec('SELECT complete FROM collections WHERE key=?',key)).toArray()[0]?.complete ?? 0,0);
+  assert.equal((await f.store.exec('SELECT dirty FROM jobs WHERE key=?',key)).one().dirty,1);
+  const stored=JSON.parse((await f.store.exec("SELECT data FROM resources WHERE kind='pr' AND id='7'")).one().data);
+  assert.deepEqual(stored.labels.map(l=>l.name),['area','first']);
+ }finally{await f.close();}
+});
+
+test('webhook labels are stored as names only, and the inventory after each webhook adds no revision',()=>labelled(async t=>{
+ // One PR as GitHub's GraphQL inventory and as its webhooks describe it, both read by the real normaliser.
+ const at='2026-11-01T10:00:00Z',base='d'.repeat(40);
+ const node=(sha,mergeable,names)=>({number:7,title:'title',body:'',state:'OPEN',isDraft:false,mergeable,mergedAt:null,closedAt:null,updatedAt:at,createdAt:at,
+  headRefOid:sha,headRefName:'topic',baseRefName:'main',baseRefOid:base,url:'u',additions:1,deletions:1,changedFiles:1,headRepositoryOwner:{login:'contributor'},headRepository:{name:'repo'},
+  author:{login:'contributor',__typename:'User'},labels:{totalCount:names.length,nodes:names.map(name=>({name}))}});
+ const snapshot={title:'title',body:'',draft:false,merged_at:null,closed_at:null,created_at:at,html_url:'u',additions:1,deletions:1,changed_files:1,user:{login:'contributor',type:'User'},
+  head:{sha:latest,ref:'topic',repo:{name:'repo',owner:{login:'contributor'}}},base:{ref:'main',sha:base},labels:[REST(3,'area'),REST(1,'first'),REST(2,'ready')]};
+ const inventory=async(...row)=>{const {labels,...rest}=pr(node(...row));t.use(labels,'graphql',rest);await t.requeue(t.inventory,listing);return t.added(()=>t.refresh());};
+ const stored=async()=>JSON.parse((await t.f.store.exec("SELECT data FROM resources WHERE kind='pr' AND id='7'")).one().data).labels;
+ await inventory(head,'MERGEABLE',['ready','area']);
+ assert.equal(await t.added(()=>t.label('labeled',REST(1,'first'))),1);
+ assert.deepEqual(await stored(),[{name:'ready'},{name:'area'},{name:'first'}]);
+ assert.equal(await inventory(head,'MERGEABLE',['first','ready','area']),0);
+ // A push replaces the row with the webhook's own snapshot; mergeability is unknown until GitHub recomputes it.
+ assert.equal(await t.added(()=>event(t.f,'synchronize',latest,snapshot)),1);
+ await new Promise(resolve=>setTimeout(resolve,5));
+ assert.equal(await inventory(latest,'UNKNOWN',['first','ready','area']),0);
+ assert.deepEqual(await stored(),[{name:'ready'},{name:'area'},{name:'first'}]);
+}));
+
+test('REST reads and webhook snapshots keep only the label names',()=>{
+ assert.deepEqual(pr({number:7,state:'open',labels:[REST(1,'first')]}).labels,[{name:'first'}]);
+ assert.deepEqual(pr({number:7,state:'open'}).labels,[]);
+});
+
+test('a label event reduces whole labels in an older row to their names',()=>labelled(async t=>{
+ const row=await t.state.rows(q),stored=async()=>JSON.parse((await t.f.store.exec("SELECT data FROM resources WHERE kind='pr' AND id='7'")).one().data).labels;
+ const whole=()=>t.f.store.exec("UPDATE resources SET data=? WHERE kind='pr' AND id='7'",JSON.stringify({...row,labels:[REST(2,'ready'),REST(3,'area')]}));
+ await whole();assert.equal(await t.added(()=>t.label('labeled',REST(1,'first'))),1);
+ assert.deepEqual(await stored(),[{name:'ready'},{name:'area'},{name:'first'}]);
+ await whole();assert.equal(await t.added(()=>t.label('unlabeled',REST(2,'ready'))),1);
+ assert.deepEqual(await stored(),[{name:'area'}]);
+}));

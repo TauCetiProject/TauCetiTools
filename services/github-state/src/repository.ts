@@ -3,7 +3,7 @@ import { repositoryHealth } from './repository_health';
 import { DurableObject } from 'cloudflare:workers';
 import { Env, EventPointer, matchesETag, Query, Result, digest, json, queryKey, repository, retired as retiredRepository, stub, validateQuery, parseGitHub, CI_EVENTS, NOT_MIRRORED, publicQuery, stagingStateKey, stagedPageKey } from './protocol';
 import { comment, issue, pr, status } from './normalize';
-import { equivalentPR, webhookPR } from './pr_updates';
+import { equivalentPR, keepLabels, webhookPR } from './pr_updates';
 import { batchLimit } from './catalog';
 import { Lane, LANES, laneAt, settings } from './reconciliation';
 import { RepairCoordinator, RepairGroup, RepairIdentity, RepairQuantum, RepairEffect, repairPath } from './repair_coordinator';
@@ -746,6 +746,7 @@ export class RepositoryState extends DurableObject<Env> {
     if (old?.updated && updated===old.updated && old.tombstone && !deleted) return false;
     if(kind==='pr' && old && data?.headRefOid) {
       const prior=await this.decode(old.data);
+      data=keepLabels(prior,data);
       if(prior.headRefOid===data.headRefOid && prior.baseRefOid===data.baseRefOid)
         data={...prior,...Object.fromEntries(Object.entries(data).filter(([,v])=>v!==undefined))};
       else if(data.mergeable===undefined) data={...data,mergeable:'UNKNOWN'};
